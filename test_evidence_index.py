@@ -83,7 +83,10 @@ class IndexTests(unittest.TestCase):
             with patch.dict(os.environ,{"GITHUB_ACTIONS":"false"}):
                 db=open_index(path)
                 db.close()
-                self.assertEqual(path.stat().st_mode&0o777,0o600)
+                from wse.privacy import is_private
+                self.assertTrue(is_private(path))
+                if os.name!="nt":
+                    self.assertEqual(path.stat().st_mode&0o777,0o600)
             with patch.dict(os.environ,{"GITHUB_ACTIONS":"true"}):
                 with self.assertRaises(RuntimeError):
                     open_index(path)

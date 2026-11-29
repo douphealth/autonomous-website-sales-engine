@@ -1,1 +1,5 @@
 overturemaps==2.1.1
+duckdb==2.0.1
+tzdata==2026.6
+# Optional: visual-regression diffs of generated sites
+pillow==13.0.0
