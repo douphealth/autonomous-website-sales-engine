@@ -8,3 +8,9 @@ data/
 *.geojson
 *.geojsonseq
 *.jsonl
+
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
