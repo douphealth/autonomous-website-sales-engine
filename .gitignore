@@ -1,0 +1,10 @@
+__pycache__/
+.venv/
+.env*
+output/
+data/
+*.csv
+*.parquet
+*.geojson
+*.geojsonseq
+*.jsonl
