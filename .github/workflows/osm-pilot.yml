@@ -1,0 +1,50 @@
+name: Free OSM verification pilot
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'osm_crosscheck.py'
+      - 'test_osm_crosscheck.py'
+      - '.github/workflows/osm-pilot.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: osm-verification-pilot
+  cancel-in-progress: true
+jobs:
+  crosscheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Test matching safeguards
+        run: python -m unittest -v
+      - name: Install data readers
+        run: |
+          python -m pip install -r requirements.txt osmium==4.3.2
+          python -m pip check
+      - name: Download one Ohio snapshot
+        timeout-minutes: 5
+        run: |
+          curl --fail --silent --show-error --location --retry 1 --max-time 240 -o "$RUNNER_TEMP/ohio.osm.pbf" https://download.geofabrik.de/north-america/us/ohio-261118.osm.pbf
+      - name: Cross-check candidates (aggregate only)
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          python osm_crosscheck.py --osm "$RUNNER_TEMP/ohio.osm.pbf" | tee /tmp/osm-summary.json
+          {
+            echo '### Free OSM cross-check'
+            echo '~~~json'
+            cat /tmp/osm-summary.json
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove raw snapshot
+        if: always()
+        run: rm -f "$RUNNER_TEMP/ohio.osm.pbf"
