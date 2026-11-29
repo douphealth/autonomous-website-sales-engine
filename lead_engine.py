@@ -104,10 +104,18 @@ def select(rows: Iterable[dict], *, minimum: float = 0.75, limit: int = 100,
         raise ValueError("Invalid threshold or limit")
     counts: Counter = Counter()
     best_by_id: dict[str, Candidate] = {}
+    website_ids: set[str] = set()
+    website_contacts: set[tuple[str, str]] = set()
     for row in rows:
         counts["scanned"] += 1
         item, reason = assess(row, minimum, release, region)
         counts[reason] += 1
+        if reason == "website_listed":
+            if row.get("id"):
+                website_ids.add(str(row["id"]))
+            positive, _ = assess({**row, "websites": []}, minimum, release, region)
+            if positive:
+                website_contacts.add(contact_key(positive))
         if item:
             existing = best_by_id.get(item.id)
             if existing is not None:
@@ -118,6 +126,9 @@ def select(rows: Iterable[dict], *, minimum: float = 0.75, limit: int = 100,
     selected = []
     for item in sorted(best_by_id.values(), key=rank):
         key = contact_key(item)
+        if item.id in website_ids or key in website_contacts:
+            counts["conflicting_website_record"] += 1
+            continue
         if key in seen_contacts:
             counts["duplicate_contact"] += 1
             continue
