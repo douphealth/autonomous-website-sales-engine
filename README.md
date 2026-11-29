@@ -1,11 +1,18 @@
 # Autonomous Website Sales Engine
 
-Independent Python project, no Lovable. Phase 1: Columbus, Ohio-area plumbers and electricians with no website listed in Overture. A missing website is NOT proof that a business lacks a website. Verify identity, operations and official sites independently before outreach or site generation.
+Independent Python project, no Lovable. Phase 2 expands Overture discovery from Columbus to six approximate Ohio metro markets. It separates candidate discovery, provisional website triage and human-confirmed first-party evidence. Missing website data, DNS or search results never prove website absence.
 
 ## Run
 
-Python 3.11+; `python -m pip install -r requirements.txt`; `python -m unittest -v`; `python lead_engine.py` prints counts. Local-only export: `python lead_engine.py --output output/candidates.csv`. No raw records or credentials in GitHub Actions or Git. The bounding box is an approximate metro pilot, not a municipal boundary. Default minimum confidence 0.75, target 100; flags allow different US regions/bounding boxes. Category matching is a heuristic; source confidence measures existence, not conversion probability.
+Python 3.11+; `python -m pip install -r requirements.txt`; `python -m unittest -v`.
+- `python lead_engine.py`: original Columbus pilot.
+- `python market_pipeline.py --target 100 --limit 250`: six Ohio markets, global deduplication, aggregate metrics.
+- `python market_pipeline.py --output output/candidates.csv`: local private export, never in GitHub Actions.
+- `python website_review.py --input output/candidates.csv`: zero-cost email-domain hints, no external requests.
+- `python website_review.py --input output/candidates.csv --search-budget 100 --show`: optional transient Brave Web Search triage. Set BRAVE_API_KEY securely in your local environment; explicitly authorize costs and accept provider terms first. No API key, raw lead export or search response belongs in Git or public CI.
 
-## Provenance and privacy
+The default source existence confidence is 0.75. Bounding boxes are approximate metro areas, not municipal boundaries. Counts may include overlapping source rows; lead IDs and contact identities are globally deduplicated. A source confidence score does not measure purchase probability. Search request budgets include failures, and the run stops on provider errors. Search results are not retained and must not be redirected to a persistent log; Brave storage rights require separate authorization. Directory and social results are not treated as first-party sites. Review actual business identity, operation and official-site ownership independently; never claim that search silence proves no site. No automatic outreach or impersonation.
 
-Overture release 2026-11-18.0, schema v2.0.0; [Places documentation](https://docs.overturemaps.org/guides/places/), [attribution/licensing](https://docs.overturemaps.org/attribution/). Source metadata retained in local exports. Review applicable source licenses before redistribution. No automatic outreach, public lead lists or business impersonation. CI reports only aggregated counts. A synthetic test pass does not validate live extraction. Insufficient candidates are reported rather than fabricated. No claims of verified website absence until independent review.
+## Sources and terms
+
+Overture release 2026-11-18.0, schema v2.0.0; [Places documentation](https://docs.overturemaps.org/guides/places/), [attribution/licensing](https://docs.overturemaps.org/attribution/). Source-level metadata retained in local exports. Check licenses before redistribution. [Brave Search API](https://brave.com/search/api/) and [terms](https://api-dashboard.search.brave.com/terms-of-service). The optional search provider is not enabled in CI. Review applicable laws and provider terms before marketing use. Synthetic unit tests do not establish live provider availability or verified lead count. CI runs real discovery and prints aggregates only; insufficient results are reported, never fabricated.
