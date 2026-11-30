@@ -12,13 +12,15 @@ concurrency:
 jobs:
   unit:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     env:
       PYTHONDONTWRITEBYTECODE: '1'
+      # Never read a stray .env in CI; the app tests set their own isolated environment.
+      WSE_DOTENV: ''
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -27,10 +29,34 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-      - name: Install pinned dependencies
-        run: python -m pip install -r requirements.txt
+          cache-dependency-path: requirements*.txt
+      - name: Install pinned dependencies (engine, campaign app, dev tools)
+        run: python -m pip install -r requirements.txt -r requirements-app.txt -r requirements-dev.txt
       - name: Offline unit tests (synthetic data only, no network, no secrets)
         run: python -m unittest -v
+      - name: Offline pytest suite (legacy tests plus the campaign app; no Redis or PostgreSQL needed)
+        run: python -m pytest -q -p no:cacheprovider
+      - name: Lint the campaign app (ruff)
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=()
+          for p in wse/app api scripts tests/app; do
+            if [ -e "$p" ]; then paths+=("$p"); fi
+          done
+          python -m ruff check "${paths[@]}"
+      - name: Type-check the campaign app (mypy, strict)
+        shell: bash
+        run: |
+          set -euo pipefail
+          paths=(wse/app tests/app)
+          if [ -e api ]; then paths+=(api); fi
+          python -m mypy "${paths[@]}"
+      - name: Migrations render for PostgreSQL (offline, no database)
+        shell: bash
+        env:
+          DATABASE_URL: postgresql+asyncpg://ci@localhost:5432/ci
+        run: python -m alembic upgrade head --sql > /dev/null
       - name: Secret and raw-data guard
         shell: bash
         run: |

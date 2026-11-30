@@ -1,0 +1,63 @@
+# Tool configuration only. The repository is not packaged (there is no [project] table):
+# the legacy engine runs from the checkout, and the campaign app adds wse/app and api.
+# Legacy code is not held to ruff/mypy; the checked paths are wse/app, api, scripts/*.py and tests/app.
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+# Keep collection away from private data, build output and vendored trees.
+norecursedirs = [".*", "*.egg", "build", "dist", "node_modules", "venv", "__pycache__",
+                 "data", "output", "site-shell", "docs"]
+filterwarnings = [
+    # Deprecations raised from the new app code fail; third-party and legacy warnings stay visible.
+    "error::DeprecationWarning:wse\\.app",
+    "error::PendingDeprecationWarning:wse\\.app",
+    # An un-awaited coroutine or an exception swallowed in a finalizer is a bug in async code.
+    "error:coroutine .* was never awaited:RuntimeWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = ["data", "output", "site-shell", "node_modules", "dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "ASYNC", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests assert, use fixed fake secrets and temp paths, and may spawn tools by name.
+"tests/**/*.py" = ["S101", "S105", "S106", "S107", "S108", "S311", "S603", "S607"]
+# Alembic revisions are generated-style DDL listings.
+"wse/app/migrations/versions/*.py" = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["wse", "api", "tests"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "fastapi.Depends", "fastapi.Query", "fastapi.Header", "fastapi.Body", "fastapi.Path",
+    "fastapi.Form", "fastapi.File", "fastapi.Cookie", "fastapi.Security",
+]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+show_error_codes = true
+
+# Legacy modules are type-checked only as dependencies of the app; their errors are not reported.
+[[tool.mypy.overrides]]
+module = ["wse", "wse.*", "tests", "tests.*"]
+ignore_errors = true
+
+# Strict for the campaign app, its API and its tests (the more specific pattern wins).
+[[tool.mypy.overrides]]
+module = ["wse.app", "wse.app.*", "api", "api.*", "tests.app", "tests.app.*"]
+ignore_errors = false
+
+# Third-party libraries without (complete) type information.
+[[tool.mypy.overrides]]
+module = ["arq", "arq.*", "aiodns", "aiodns.*", "pycares", "pycares.*"]
+ignore_missing_imports = true

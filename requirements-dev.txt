@@ -1,0 +1,16 @@
+# Test and lint tools for the campaign app (install together with requirements-app.txt),
+# pinned with their direct dependencies to the versions CI is tested with.
+pytest==9.2.0
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+Pygments==2.21.0
+colorama==0.4.6; sys_platform == "win32"
+pytest-asyncio==1.5.0
+ruff==0.17.6
+mypy==2.4.1
+mypy_extensions==1.2.0
+pathspec==1.1.1
+librt==0.17.0; platform_python_implementation != "PyPy"
+ast_serialize==0.13.1
+typing_extensions==4.16.0
