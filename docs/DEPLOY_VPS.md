@@ -42,7 +42,7 @@ are kept.
 
 ## Day-to-day
 
-- Logs: `docker compose --project-directory /opt/sales-engine/deploy/vps logs -f engine`
+- Logs: `docker compose --project-directory /opt/sales-engine/deploy/vps logs -f engine` (reads `.env` through the link the installer creates)
 - Status: `docker compose --project-directory /opt/sales-engine/deploy/vps ps`
 - Backups: the engine writes a daily SQLite backup into its data volume (`backups/`, newest 14 kept); the
   System page shows them and has "Back up now". They live on the same server: copy them elsewhere for

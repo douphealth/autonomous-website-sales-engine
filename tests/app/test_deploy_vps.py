@@ -47,6 +47,10 @@ def test_install_script_never_prints_or_replaces_the_access_key() -> None:
     script = (VPS / "install.sh").read_text(encoding="utf-8")
     assert "\r" not in script, "install.sh must keep LF line endings"
     assert script.startswith("#!/usr/bin/env bash\n") and "set -euo pipefail" in script
+    # The update rewrites this file while it runs: everything lives in main(), read in full before it starts,
+    # and the script re-runs itself after the update so the new version does the rest.
+    assert script.rstrip().endswith('main "$@"') and "\nmain() {\n" in script
+    assert 'exec bash "$APP_DIR/deploy/vps/install.sh"' in script and "WSE_INSTALL_UPDATED=1" in script
     assert 'if [ ! -f "$ENV_FILE" ]; then' in script  # existing secrets are kept
     assert "umask 077" in script and 'chmod 600 "$ENV_FILE"' in script
     # The documented status and log commands need the settings next to the compose file.
