@@ -47,7 +47,7 @@ from ..states import InvalidTransition, LeadState, ReasonCode, can_transition, t
 from . import guards
 from .channels import DryRunChannel, OutboundMessage, OutreachChannel, build_channels, e164
 from .errors import ChannelError, OutreachNotEligible
-from .templates import RenderedMessage, pitch_context, render, render_email
+from .templates import VARIANT_WELCOME, RenderedMessage, pitch_context, render, render_email
 from .tokens import LINK_TOKEN, unsubscribe_url
 
 log = logging.getLogger("wse.app.outreach")
@@ -341,12 +341,20 @@ async def approve(session: AsyncSession, message_ids: Iterable[str]) -> int:
     return _rowcount(result)
 
 
+def not_welcome() -> Any:
+    """SQL condition: the message is not the after-sale welcome email (a pitch, follow-up, SMS or call task)."""
+    return or_(OutreachMessage.variant.is_(None), OutreachMessage.variant != VARIANT_WELCOME)
+
+
 async def cancel_pending(session: AsyncSession, lead_id: str, *, reason: str, min_touch: int = 1) -> int:
-    """Cancel unsent QUEUED/APPROVED messages of a lead (touch >= ``min_touch``). Does not commit."""
+    """Cancel unsent QUEUED/APPROVED pitch messages of a lead (touch >= ``min_touch``). Does not commit.
+
+    The after-sale welcome email is left alone (a payment cancels the pitches, not the welcome); its send still
+    checks suppression, so an opt-out stops it too."""
     result = await session.execute(
         update(OutreachMessage).where(
             OutreachMessage.lead_id == lead_id, OutreachMessage.status.in_(guards.PENDING_STATUSES),
-            OutreachMessage.sent_at.is_(None), OutreachMessage.touch >= min_touch)
+            OutreachMessage.sent_at.is_(None), OutreachMessage.touch >= min_touch, not_welcome())
         .values(status=OutreachStatus.CANCELLED, error=reason[:500]).execution_options(synchronize_session=False))
     return _rowcount(result)
 
@@ -645,6 +653,11 @@ async def _cancel_reason(session: AsyncSession, message: OutreachMessage, lead: 
         return "lead_missing"
     if hit is not None and hit != SuppressionKind.DOMAIN:  # a domain-only match blocks for review instead
         return "suppressed"
+    if message.variant == VARIANT_WELCOME:
+        # The after-sale welcome goes to a paying customer (any state the payment left the lead in).
+        paid = await session.scalar(select(ConversionEvent.id).where(
+            ConversionEvent.lead_id == lead.id, ConversionEvent.kind == ConversionKind.PAYMENT).limit(1))
+        return None if paid is not None else "not_a_customer"
     if message.touch == 1:
         if lead.state == LeadState.OUTREACH_QUEUED:
             return None
@@ -780,10 +793,11 @@ async def _send_one(session: AsyncSession, settings: Settings, message_id: str,
         problems.append("the address's domain is suppressed (held for review)")
     if channel == Channel.SMS and not await guards.sms_consent(session, lead, message.to_address):
         problems.append("no recorded SMS consent (TCPA)")
+    welcome = message.variant == VARIANT_WELCOME
     if live:
         problems += guards.live_send_problems(message, settings, names=[lead.name])
-        if message.touch == 1 and await guards.active_sequence_conflict(session, lead, message.to_address, channel,
-                                                                       live_only=True):
+        if message.touch == 1 and not welcome and await guards.active_sequence_conflict(
+                session, lead, message.to_address, channel, live_only=True):
             problems.append("another live sequence exists for this address or business domain")
     if problems:
         if await _cas(session, message.id, status=OutreachStatus.BLOCKED, error="; ".join(problems)[:2000]):
@@ -849,9 +863,10 @@ async def _send_one(session: AsyncSession, settings: Settings, message_id: str,
     if touch > 1:
         reason_code = ReasonCode.FOLLOW_UP
     try:
-        await transition(session, lead, LeadState.PITCHED, reason_code,
-                         detail={"message_id": message_id, "touch": touch,
-                                 "dry_run": sent_status == OutreachStatus.SENT_DRY_RUN})
+        if not welcome:  # the welcome goes to a customer: the lead stays where the payment put it
+            await transition(session, lead, LeadState.PITCHED, reason_code,
+                             detail={"message_id": message_id, "touch": touch,
+                                     "dry_run": sent_status == OutreachStatus.SENT_DRY_RUN})
     except InvalidTransition:  # the lead moved on during the send (for example an opt-out arrived)
         log.info("lead moved during send; message recorded without a state change")
     await session.commit()
@@ -866,7 +881,7 @@ async def _send_one(session: AsyncSession, settings: Settings, message_id: str,
 __all__ = [
     "FOLLOWUP_AFTER_DAYS", "LIVE_KEY_SUFFIX", "MAX_TOUCHES", "STALE_CLAIM_AFTER", "STOP_EVENT_KINDS", "SendReport",
     "WARMUP_START", "WARMUP_STEP", "approve", "cancel_pending", "has_stop_event", "idempotency_key",
-    "latest_preview", "live_contact_made", "queue_after_rehearsal", "queue_outreach", "release_stale_claims",
-    "rerender",
+    "latest_preview", "live_contact_made", "not_welcome", "queue_after_rehearsal", "queue_outreach",
+    "release_stale_claims", "rerender",
     "resolve_unknown_delivery", "reverify_pending", "schedule_followups", "send_due", "sequence_key", "warmup_cap",
 ]

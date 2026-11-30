@@ -9,7 +9,9 @@
 * :func:`handle_stripe_event`: verifies ``Stripe-Signature`` with the engine's verifier
   (:func:`wse.sales.payments.verify_signature`, https://docs.stripe.com/webhooks/signature); a paid
   ``checkout.session.completed`` (or ``checkout.session.async_payment_succeeded``) records a PAYMENT
-  ConversionEvent (``external_id = "stripe:" + event id``) and moves the lead to CLOSED/PAID. Replays are no-ops.
+  ConversionEvent (``external_id = "stripe:" + event id``) and moves the lead to CLOSED/PAID (when the state
+  machine allows). After the sale it queues the customer's welcome email (:mod:`.aftersale`; DRY_RUN aware, every
+  send gate applies) and alerts the owner once the transaction commits. Replays are no-ops.
 """
 from __future__ import annotations
 
@@ -28,9 +30,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ... import config as engine_config
 from ...sales.payments import verify_signature
-from ..models import BusinessLead, ConversionEvent, ConversionKind
+from ..alerts import Alert, notify_after_commit
+from ..models import BusinessLead, ConversionEvent, ConversionKind, OutreachStatus
 from ..settings import Settings
 from ..states import InvalidTransition, LeadState, ReasonCode, transition
+from .aftersale import queue_welcome
 from .errors import ChannelError, ConfigError, WebhookAuthError
 from .orchestrator import latest_preview
 from .templates import preview_url_for
@@ -211,15 +215,40 @@ async def handle_stripe_event(session: AsyncSession, raw_body: bytes | str, sign
             session.add(record)
     except IntegrityError:
         return PaymentResult(status="duplicate", event_id=event_id)
+    amount = _amount_text(obj.get("amount_total"), obj.get("currency"))
     if lead is None:
         log.warning("stripe payment without a matching lead (recorded for review)")
+        notify_after_commit(session, settings, Alert(
+            "payment", "Payment received", f"A payment{amount} arrived that matches no lead. Check it in Stripe."))
         return PaymentResult(status="unmatched", event_id=event_id)
     moved = False
     try:
         moved = await transition(session, lead, LeadState.CLOSED, ReasonCode.PAID, detail={"event": external_id})
     except InvalidTransition:
         log.warning("payment recorded; lead state does not allow CLOSED")
+    # After the sale: a welcome email (every send gate applies) and an open "deliver their website" item until the
+    # owner marks it delivered (wse.app.outreach.aftersale).
+    details = obj.get("customer_details")
+    customer_email = details.get("email") if isinstance(details, dict) else None
+    if not isinstance(customer_email, str):
+        customer_email = obj.get("customer_email") if isinstance(obj.get("customer_email"), str) else None
+    welcome = await queue_welcome(session, lead, settings, customer_email=customer_email)
+    next_step = ("A welcome email is waiting for your approval." if welcome is not None
+                 and welcome.status == OutreachStatus.QUEUED else
+                 "A welcome email is queued." if welcome is not None else
+                 "There is no email address for them: contact them by phone.")
+    notify_after_commit(session, settings, Alert(
+        "payment", "Payment received",
+        f"{lead.name} paid{amount}. {next_step} Build their website, then mark it delivered in the dashboard."))
     return PaymentResult(status="paid", event_id=event_id, lead_id=lead.id, lead_moved=moved)
+
+
+def _amount_text(amount: Any, currency: Any) -> str:
+    """" (99.00 USD)" for Stripe's minor units, or "" when unknown."""
+    if not isinstance(amount, int) or isinstance(amount, bool) or amount < 0:
+        return ""
+    code = str(currency or "").upper()[:3]
+    return f" {amount / 100:,.2f} {code}".rstrip() if code else f" {amount / 100:,.2f}"
 
 
 __all__ = ["CheckoutResult", "PaymentResult", "client_reference", "create_checkout", "handle_stripe_event",

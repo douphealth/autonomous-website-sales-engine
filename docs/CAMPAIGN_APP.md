@@ -74,7 +74,7 @@ Creating a campaign enqueues its pipeline at once. Jobs are registered with `@jo
 |---|---|
 | `campaign_run` (`campaign_run:<campaign_id>`) | `CREATED -> RUNNING`; discovery once (geocode, sources, merge, upsert, liveness gate); then every actionable lead with bounded concurrency: verify → (no site) build preview with the claim link `PUBLIC_BASE_URL/claim/<slug>` → enrich → queue outreach (email when a usable address exists, SMS only with recorded consent, otherwise a manual call task when there is a phone). Leads that discovery flagged for re-verification are re-checked first. A lead whose step fails is isolated and recorded; the campaign becomes `COMPLETED` when no lead is pending, `FAILED` (with a secret-free error) when discovery fails for good. |
 | `preview_rebuild` (`preview_rebuild:<lead_id>`) | builds a new preview version and continues the lead's pipeline when it passes QA |
-| `scheduler_tick` (fixed id) | every `SCHEDULER_INTERVAL_S` (default 60 s): re-enqueue `CREATED`/`RUNNING` campaigns (runs due verify retries and finishes campaigns), draft due follow-ups, send approved due messages per campaign (dry run or live as the settings and the campaign say) |
+| `scheduler_tick` (fixed id) | every `SCHEDULER_INTERVAL_S` (default 60 s): re-enqueue `CREATED`/`RUNNING` campaigns (runs due verify retries and finishes campaigns), draft due follow-ups (approved at once for autopilot campaigns with auto-approve), settle interrupted sends, send approved due messages per campaign (dry run or live as the settings and the campaign say), run the autopilot, make the daily SQLite backup and prune old events once a day; it starts from the effective settings (dashboard values over the environment) |
 
 Deterministic job ids make a duplicate enqueue a no-op while the job is queued or running, on both queues. Failing jobs are retried `MAX_RETRIES` times with jittered exponential backoff (`BACKOFF_BASE_S`, capped at 300 s); `PermanentJobError` fails at once. A suppressed lead found at preview time is disqualified (`SUPPRESSED`) and never retried. Every step goes through the state machine, so running a job twice changes nothing the first run did not.
 
@@ -98,11 +98,68 @@ Pitching is a separate, explicit operator action (`POST /api/campaigns/{id}/pitc
 | `POST /api/messages/approve` | approve queued messages (never call tasks) |
 | `POST /api/messages/{id}/resolve` | settle a "delivery unknown" failure as delivered or not delivered |
 | `POST /api/messages/{id}/call-outcome` | record a manual call: reached, no answer, interested, not interested, do not contact |
-| `GET /api/leads/{id}` | lead detail: transitions, evidence, preview versions, messages, conversions |
+| `GET /api/leads/{id}` | lead detail: transitions, evidence, preview versions, messages, conversions (with what the prospect wrote) |
 | `POST /api/leads/{id}/rebuild-preview` | queue a rebuild (for example after changing `PREVIEW_BASE_URL`) |
+| `POST /api/leads/{id}/reply-outcome` | `{outcome: handled \| won \| not_interested \| opted_out, note?}`: what came of a reply (closes its inbox item; 409 when it does not fit the lead's state) |
+| `POST /api/leads/{id}/opt-out` | `{note?}`: an unsubscribe request received by hand (any state; suppresses the lead, its addresses and phone) |
+| `POST /api/leads/{id}/delivered` | `{note?}`: a paying customer's website was delivered (closes "New customer: deliver their website") |
+| `GET`/`PATCH /api/settings`, `GET /api/setup` | dashboard-managed settings (secrets write-only) and the setup checklist |
+| `GET`/`PATCH /api/autopilot`, `POST /api/autopilot/run-now` | autopilot configuration, status, queue and history; start the next due campaigns now |
+| `GET /api/system`, `POST /api/system/test-alert`, `POST /api/system/backup` | engine health, recent errors, a test alert, a backup now |
+| `GET /api/overview`, `/api/activity`, `/api/attention`, `/api/leads`, `/api/messages`, `/api/revenue` | the dashboard's read-only insights across campaigns |
+| `GET /config.json` (public) | `{"api_url": ""}`: the dashboard served by the engine talks to its own origin |
 | `GET /api/campaigns/{id}/export?format=csv\|json` | every lead as a download (CSV formula-injection safe) |
 | `POST /api/webhooks/reply`, `POST /api/webhooks/stripe` (public, signed) | inbound replies, bounces and complaints; Stripe payments |
 | `GET /`, `/static/*`, `/preview/{slug}/…`, `/claim/{slug}`, `GET`/`POST /u/{token}` (public) | UI, previews, claim page, one-click unsubscribe |
+
+## Phase 7: autopilot, dashboard settings and what still needs you
+
+### Autopilot (`wse/app/autopilot.py`)
+
+One configuration (`PATCH /api/autopilot`): areas, trades, `max_leads_per_campaign` (60), `max_running` (1-3), `daily_new_campaigns` (1-20), `refresh_days` (1-180, 30), `pitch_after_complete` (on), `auto_approve` (off) and `paid_budget_usd_per_day` (0). Every scheduler tick, in the API process or the ARQ worker, runs `autopilot_tick` under a lease (compare-and-set on `system_state`, 10 min), so two processes never tick at once and a tick killed half way leaves nothing half-written.
+
+* **Starting.** While fewer than `max_running` autopilot campaigns run and fewer than `daily_new_campaigns` started today (UTC), the next due area x trade pair starts: never searched first, in the configured order, then the oldest last search older than `refresh_days`. A pair whose last campaign **failed** (often a short network outage) is retried after 1 h, then 6 h, then 24 h, never later than `refresh_days`, and the status says so. Campaigns are created like `POST /api/campaigns` with `limits.max_leads`, a hidden `limits["_autopilot"]` marker and an `autopilot_runs` row in the same transaction, then enqueued (a lost enqueue is resumed by the next tick).
+* **Refreshing.** Discovery of an autopilot campaign skips businesses an earlier campaign of the same trade already holds in that area (matched on the dedupe key and every source id), except leads that ended unconfirmed (`LOW_CONFIDENCE`, `UNRESOLVED`), so a refresh verifies, previews and pitches only new businesses and spends nothing on known ones.
+* **Pitching.** When an autopilot campaign completes and `pitch_after_complete` is on, it is pitched: **live only when DRY_RUN is off and every live blocker is clear**, otherwise as a practice run (`dry_run`). Its first touches are approved when `auto_approve` is on or REQUIRE_APPROVAL is off; otherwise they wait for the owner. Each run is claimed with a compare-and-set on `autopilot_runs.outcome` (`pitching`), so a campaign is pitched once; a pitch that crashed is retried after 30 min. Outcomes: `pitched` (live), `rehearsed` (practice mode), `blocked` (live wanted but blocked), `completed` (pitching off), `failed`, `cancelled`.
+* **Going live after practising.** Once DRY_RUN is off and nothing blocks live sending, every `rehearsed` or `blocked` campaign is pitched again, live: the live pitch queues a live first touch for each business that was only rehearsed, so businesses found while practising are contacted (history: "You are live: pitching N campaigns rehearsed in practice mode for real now"). New campaigns are then created live, so the pipeline's duplicate check ignores practice history.
+* **Resumed campaigns.** A failed or cancelled autopilot campaign the owner resumes is handled like a new one when it completes (history entry, pitch, approval).
+* **Follow-ups and welcome emails.** With `auto_approve` on, the scheduler approves the follow-ups (touch 2 and later) and after-sale welcome emails of autopilot campaigns right after drafting them (`approve_drafts`), in the mode the campaign sends in; messages put back for a human and leads whose website claim is being re-checked still wait.
+* **Paid budget.** Google Places, Brave, Serper and Hunter are used by autopilot campaigns only while today's paid cost of autopilot campaigns (verification evidence and discovery cost) is below `paid_budget_usd_per_day`. With 0 the campaign limits exclude the Google source and every run drops the paid keys and web search; with a budget each run re-checks it and drops them once it is spent (a run already working may finish its batch, so the budget can be exceeded by one run's lookups). Hunter reports no price per lookup, so it follows the same on/off switch without being counted in dollars. AI copywriting is outside the budget. Setup shows a warning when a search key is saved but the budget is 0.
+* **History** (`app_events`, `source="autopilot"`): started, completed, failed, pitched, blocked, budget, paused, resumed; events written in one tick keep the order they were written in. Failures are kept as recent errors (`GET /api/system`) and never stop the loop.
+
+### Settings in the dashboard (`wse/app/settings_store.py`)
+
+Effective settings = environment and `.env`, with the dashboard's values (`app_settings`) on top. Not editable from the dashboard: `DATABASE_URL`, `REDIS_URL`, `API_TOKEN`, `CORS_ORIGINS`, `SECRET_KEY` (a wrong value could lock the owner out, and they need a restart anyway). Secrets are Fernet-encrypted with a key derived from `SECRET_KEY`, or read from `<data dir>/secret.key`, created on first use inside a private staging folder and owner-only before the key is written; a `secret.key` that another account owns or can read is refused, never adopted. Secrets are write-only and audit rows hold the changed keys only.
+
+How a change reaches every process, with no restart: `PATCH /api/settings` refreshes the API process at once and other API processes re-read within 2 s; every `campaign_run`, `preview_rebuild` and `scheduler_tick` job (in-process queue or ARQ worker) layers the dashboard values on when it starts. A run job already working keeps the values it started with until it ends; the scheduler starts a new run for each running campaign every tick. A worker on another machine needs the same `SECRET_KEY` to read saved secrets.
+
+Turning Practice mode (DRY_RUN) off is refused with 409 and the blockers until everything live sending needs is in place with the new values applied.
+
+### Alerts, backups and system health
+
+* **Alerts** (`ALERT_WEBHOOK_URL`, a secret): one JSON POST (`title`, `message`, `text`, `content`, `kind`, `url`, `allowed_mentions`) on a reply, a payment, a failed campaign, live sending blocked for the autopilot and a failed backup; an ntfy topic link gets ntfy's JSON publishing format. Business names are escaped for Slack and Discord (no mention pings, no masked links). The link must be https, or plain http on the owner's own network; loopback, link-local, metadata and reserved addresses are refused when it is saved and again (after resolving the name, with the connection pinned to the checked address) before every post. The link never reaches a log: the request logs of httpx and httpcore are redacted during the post, and the worker keeps them at WARNING. A failed alert is kept as a recent error ("Alerts are not reaching you") and turns the Setup alerts step into a warning until a test alert gets through.
+* **Backups**: SQLite only, once a day (claimed once across processes) and on demand, into `<data dir>/backups/`, newest 14 kept. `secret.key` is not in the backup: keep a copy of it (or `SECRET_KEY`) with the backups. PostgreSQL is skipped with a clear status. Old error and backup events are pruned once a day on any database.
+* **System** (`GET /api/system`): uptime, database kind and size, queue, last scheduler tick, autopilot state, backups and up to 20 recent secret-free errors.
+
+### After a sale
+
+A recorded Stripe payment closes the lead, cancels its unsent pitches, alerts the owner and queues one welcome email (`welcome:<lead id>`: the site is being prepared; reply with the domain you want and any changes; no promises of timing or results). It goes through every normal gate (dry run, approval, send window, daily cap, suppression, footer) and is sent even when the campaign was cancelled, because the customer paid. "New customer: deliver their website" stays in the Inbox until the owner presses *Mark delivered* (`POST /api/leads/{id}/delivered`, idempotent). A sale made outside Stripe is recorded with the reply outcome `won`, which opens the same item (no welcome email: the owner is already in touch).
+
+### What still needs you
+
+The engine finds, verifies, builds, pitches, follows up and records payments on its own. These steps need a person, and each shows up in the Inbox (`GET /api/attention`) when it is due:
+
+| Inbox item | What to do |
+|---|---|
+| `approval`: emails waiting for approval | Approve the batch (REQUIRE_APPROVAL is on by default; the autopilot's *Approve messages automatically* covers its own pitches, follow-ups and welcome emails). |
+| `reply`: a prospect replied | Answer them from your own inbox, then record what came of it: *handled*, *won*, *not interested* or *unsubscribe*. |
+| `call`: businesses to call | Phone-only businesses (no cold SMS): call, then record reached, interested, not interested, do not contact or no answer. |
+| `new_customer`: deliver their website | Build and publish the paying customer's site on their domain, then press *Mark delivered*. |
+| `delivery_unknown`: a send whose outcome is unknown | Check your email provider's log, then mark it delivered or not delivered (never retried automatically). |
+| `campaign_failed` | Read the reason; resume the campaign (the autopilot retries a failed area and trade on its own after 1 h, 6 h, 24 h). |
+| `setup`: going live is blocked | Finish the Setup steps it lists. |
+
+Once, at the start: fill in Setup (business details, email sender with its webhook, payments, a public https address for the engine, for example a Cloudflare Tunnel), choose areas and trades for the autopilot, and switch Practice mode off when Setup says you are ready. An unsubscribe request that reaches you by hand (a reply in your own inbox, a call) is recorded on the business's page (`POST /api/leads/{id}/opt-out`); one that arrives through the unsubscribe link or the reply webhook is applied automatically.
 
 ## Security model
 

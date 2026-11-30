@@ -33,13 +33,15 @@ NODE = shutil.which("node")
 
 UI_FILES = {
     "index.html", "app.css", "app.js", "favicon.svg",
-    "js/api.js", "js/campaign.js", "js/dom.js", "js/helpers.js", "js/lead.js", "js/outreach.js",
+    "js/api.js", "js/autopilot.js", "js/campaign.js", "js/campaigns.js", "js/charts.js", "js/connect.js",
+    "js/dom.js", "js/helpers.js", "js/inbox.js", "js/lead.js", "js/leads.js", "js/outreach.js", "js/overview.js",
+    "js/revenue.js", "js/scale.js", "js/setup.js", "js/system.js", "js/welcome.js", "js/widgets.js",
 }
 JS_FILES = sorted(p for p in UI_FILES if p.endswith(".js"))
 CONTENT_TYPES = {".js": "javascript", ".css": "text/css", ".svg": "image/svg+xml"}
 
-#: Contract D: every (method, path) the UI may call. Path parameters are written {id}.
-CONTRACT = {
+#: Contract D (phase 6): every (method, path) the campaign UI calls. Path parameters are written {id}.
+CONTRACT_PHASE6 = {
     ("GET", "/api/health"), ("GET", "/api/config"),
     ("GET", "/api/campaigns"), ("POST", "/api/campaigns"),
     ("GET", "/api/campaigns/{id}"), ("GET", "/api/campaigns/{id}/leads"),
@@ -50,6 +52,18 @@ CONTRACT = {
     ("POST", "/api/messages/{id}/call-outcome"), ("GET", "/api/leads/{id}"),
     ("POST", "/api/leads/{id}/rebuild-preview"),
 }
+#: The phase 7 shared contract: dashboard settings, setup, autopilot, after-sale, system and insights.
+CONTRACT_PHASE7 = {
+    ("GET", "/api/settings"), ("PATCH", "/api/settings"), ("GET", "/api/setup"),
+    ("GET", "/api/autopilot"), ("PATCH", "/api/autopilot"), ("POST", "/api/autopilot/run-now"),
+    ("POST", "/api/leads/{id}/delivered"),
+    ("GET", "/api/system"), ("POST", "/api/system/test-alert"), ("POST", "/api/system/backup"),
+    ("GET", "/api/overview"), ("GET", "/api/activity"), ("GET", "/api/attention"), ("GET", "/api/leads"),
+    ("GET", "/api/messages"), ("GET", "/api/revenue"),
+    # What came of a reply (closes its inbox item) and an unsubscribe received by hand (phase 7 review fixes).
+    ("POST", "/api/leads/{id}/reply-outcome"), ("POST", "/api/leads/{id}/opt-out"),
+}
+CONTRACT = CONTRACT_PHASE6 | CONTRACT_PHASE7
 
 SVG_NAMESPACE = "http://www.w3.org/2000/svg"
 LOOPBACK_HOST = re.compile(r"^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?$", re.I)
@@ -157,7 +171,7 @@ def test_no_external_urls_outside_comments(rel: str) -> None:
         assert "@import" not in text and not re.search(r"url\(\s*['\"]?(?!data:)", text), rel
 
 
-def test_api_paths_come_only_from_routes_and_match_contract_d() -> None:
+def test_api_paths_come_only_from_routes_and_match_the_contract() -> None:
     routes = ui_routes()
     assert set(routes.values()) == CONTRACT
     code = without_comments("js/api.js", read("js/api.js"))
@@ -837,8 +851,8 @@ test('client refuses a response that is not an event stream', async () => {
   await assert.rejects(new ApiClient({}).stream(ID, {}), ApiError);
 });
 
-test('ROUTES are GET or POST paths under /api', () => {
-  for (const spec of Object.values(ROUTES)) assert.match(spec, /^(GET|POST) \/api\/[a-z{}/-]*$/);
+test('ROUTES are GET, POST or PATCH paths under /api', () => {
+  for (const spec of Object.values(ROUTES)) assert.match(spec, /^(GET|POST|PATCH) \/api\/[a-z{}/-]*$/);
 });
 """
 

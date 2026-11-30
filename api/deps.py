@@ -16,15 +16,20 @@ from wse.app.outreach.channels import OutreachChannel
 from wse.app.pipeline import PipelineDeps
 from wse.app.queue import JobQueue
 from wse.app.settings import Settings
+from wse.app.settings_store import SettingsStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 @dataclass
 class AppState:
-    """Everything a request handler needs, created once per app in the lifespan."""
+    """Everything a request handler needs, created once per app in the lifespan.
 
-    settings: Settings
+    ``settings`` is the effective configuration: ``base_settings`` (environment and .env) with the owner's dashboard
+    values on top, kept fresh by ``store`` (:class:`wse.app.settings_store.SettingsStore`; the app re-reads it at
+    most every two seconds and at once after ``PATCH /api/settings``)."""
+
+    base_settings: Settings
     session_factory: async_sessionmaker[AsyncSession]
     queue: JobQueue
     #: "inprocess" or "arq"
@@ -43,6 +48,11 @@ class AppState:
     #: Set when the server starts shutting down (SIGINT/SIGTERM under uvicorn): open event streams end at once.
     shutdown: asyncio.Event = field(default_factory=asyncio.Event)
     extras: dict[str, Any] = field(default_factory=dict)
+    store: SettingsStore | None = None
+
+    @property
+    def settings(self) -> Settings:
+        return self.store.current() if self.store is not None else self.base_settings
 
 
 def get_state(request: Request) -> AppState:

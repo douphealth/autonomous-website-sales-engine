@@ -517,3 +517,567 @@ export function campaignSignature(c) {
   if (!c || typeof c !== 'object') return '';
   return JSON.stringify([c.status, c.funnel, c.stages, c.messages, c.cost_usd, c.disqualified_by_reason, c.error]);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Runtime configuration (config.json) and connecting to the engine
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * The engine address a deployment may preset in config.json: an https:// origin, or a plain-http
+ * loopback origin for testing. Anything else (paths, credentials, other schemes, plain http to
+ * another host) is ignored, so a bad config.json can only fall back to asking the owner.
+ */
+export function presetApiUrl(value) {
+  if (typeof value !== 'string') return '';
+  const text = value.trim();
+  if (!text || text.length > 300) return '';
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return '';
+  }
+  if (url.username || url.password || url.search || url.hash || !url.hostname) return '';
+  if (url.pathname !== '/' && url.pathname !== '') return '';
+  if (url.protocol === 'https:') return url.origin;
+  if (url.protocol === 'http:' && isLoopbackHost(url.hostname)) return url.origin;
+  return '';
+}
+
+/** {apiUrl} from the parsed body of config.json (any shape; unknown keys are ignored). */
+export function parseRuntimeConfig(body) {
+  const value = body && typeof body === 'object' && !Array.isArray(body) ? body.api_url : '';
+  return { apiUrl: presetApiUrl(value) };
+}
+
+/** The http(s) origin of a page address, or '' (used in the engine's CORS_ORIGINS setting). */
+export function pageOriginOf(pageOrigin) {
+  try {
+    const url = new URL(String(pageOrigin ?? ''));
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : '';
+  } catch {
+    return '';
+  }
+}
+
+/** The exact CORS_ORIGINS line the engine needs so a dashboard at pageOrigin may call it. */
+export function corsOriginsLine(pageOrigin) {
+  const origin = pageOriginOf(pageOrigin);
+  return origin ? `CORS_ORIGINS=${origin}` : 'CORS_ORIGINS=';
+}
+
+// PowerShell that edits the engine settings file (.env) in the current folder. The engine reads the
+// LAST line for a key, so appending "CORS_ORIGINS=<this dashboard>" would silently drop every
+// address already allowed. These commands instead read the CORS_ORIGINS line in effect (the last
+// one), add this dashboard's origin to the addresses it lists, and write the file back with one
+// line per key (UTF-8 through .NET, so Windows PowerShell 5.1 and PowerShell 7 behave the same).
+// A missing .env is created empty first, so the command works in a folder that has none yet.
+const PS_READ_ENV = String.raw`if (-not (Test-Path .env)) { New-Item -ItemType File .env | Out-Null }; $f = (Resolve-Path .env).Path; $lines = @([IO.File]::ReadAllLines($f))`;
+
+function psMergeCors(origin) {
+  return String.raw`$cors = @(@($lines | Where-Object { $_ -match '^\s*(export\s+)?CORS_ORIGINS\s*=' } | Select-Object -Last 1 | ForEach-Object { (($_ -split '=', 2)[1] -replace '\s+#.*$', '' -replace '[\x22\x27]', '') -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) + '${origin}' | Select-Object -Unique)`;
+}
+
+function psWriteEnv(keys, extraLines) {
+  const pattern = `^\\s*(export\\s+)?(${keys.join('|')})\\s*=`;
+  const added = extraLines.map((line) => ` + ${line}`).join('');
+  return `[IO.File]::WriteAllLines($f, [string[]](@($lines | Where-Object { $_ -notmatch '${pattern}' })${added}))`;
+}
+
+const PS_CORS_LINE = "('CORS_ORIGINS=' + ($cors -join ','))";
+
+/**
+ * The PowerShell lines that save a new access key and add this dashboard to CORS_ORIGINS in .env,
+ * keeping the addresses already allowed. key must be URL-safe (accessKeyFromBytes).
+ */
+export function envSetupCommands({ pageOrigin, key } = {}) {
+  const origin = pageOriginOf(pageOrigin);
+  const safeKey = /^[A-Za-z0-9_-]+$/.test(String(key ?? '')) ? String(key) : '';
+  const keys = [safeKey ? 'API_TOKEN' : null, origin ? 'CORS_ORIGINS' : null].filter(Boolean);
+  if (!keys.length) return [];
+  const extra = [safeKey ? `'API_TOKEN=${safeKey}'` : null, origin ? PS_CORS_LINE : null].filter(Boolean);
+  return [PS_READ_ENV, origin ? psMergeCors(origin) : null, psWriteEnv(keys, extra)].filter(Boolean);
+}
+
+/** One PowerShell line that adds pageOrigin to CORS_ORIGINS in .env (keeping the others), or ''. */
+export function corsFixCommand(pageOrigin) {
+  const origin = pageOriginOf(pageOrigin);
+  return origin ? envSetupCommands({ pageOrigin: origin }).join('; ') : '';
+}
+
+/** The first-run PowerShell commands: install, create .env, save the key and allow this dashboard. */
+export function installCommands({ pageOrigin, key } = {}) {
+  return [
+    'py -3.12 -m venv .venv',
+    '.\\.venv\\Scripts\\python.exe -m pip install -r requirements.txt -r requirements-app.txt',
+    'if (-not (Test-Path .env)) { Copy-Item .env.example .env }',
+    ...envSetupCommands({ pageOrigin, key }),
+  ].join('\n');
+}
+
+/** A random access key (base64url, no padding) from the given random bytes. */
+export function accessKeyFromBytes(bytes) {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  let out = '';
+  for (const b of bytes || []) out += alphabet[Number(b) & 63];
+  return out;
+}
+
+/**
+ * What a connection attempt found, in plain words. probe is what api.js#probeConnection saw:
+ * {kind, status?, hadKey?, base?, pageOrigin?, detail?}. Returns {ok, kind, title, message, fix}
+ * where fix is an optional exact value to set on the engine (for example the CORS_ORIGINS line).
+ */
+export function describeProbe(probe) {
+  const p = probe && typeof probe === 'object' ? probe : {};
+  const where = p.base ? hostOf(p.base) : 'this computer';
+  const out = (kind, title, message, fix = '', hint = '') => ({ ok: kind === 'ok', kind, title, message, fix, hint });
+  switch (p.kind) {
+    case 'ok':
+      return out('ok', 'Connected', `Your engine at ${where} answered and accepted the access key.`);
+    case 'mixed_content':
+      return out('mixed_content', 'This address cannot be used from this page',
+        'This dashboard is served over a secure (https) address, so your browser blocks a plain http:// '
+        + 'address on another computer. Use the https:// address of a tunnel to your engine instead.');
+    case 'invalid_address':
+      return out('invalid_address', 'Check the address', p.detail || 'That is not a valid address.');
+    case 'unreachable':
+      return out('unreachable', 'Your engine did not answer',
+        `Nothing answered at ${where}. Make sure the engine is running (the PowerShell window with it must `
+        + 'stay open), that the address and port are right, and, if your browser asks to allow access to '
+        + 'devices on your local network, choose Allow.');
+    case 'cors': {
+      // Adding to CORS_ORIGINS, never replacing it: other dashboards the owner already allowed keep working.
+      const origin = pageOriginOf(p.pageOrigin);
+      if (!origin) {
+        return out('cors', 'Your engine is running but does not allow this dashboard yet',
+          `The engine at ${where} answered, but it does not list this dashboard's address in CORS_ORIGINS `
+          + '(the engine settings file, .env). Add the address of this page there and restart the engine.');
+      }
+      return out('cors', 'Your engine is running but does not allow this dashboard yet',
+        `The engine at ${where} answered, but this dashboard's address (${origin}) is not in its CORS_ORIGINS `
+        + 'setting yet. In a PowerShell window in the engine folder, run this command, then restart the engine. '
+        + 'It adds this address and keeps every address already allowed.',
+        corsFixCommand(origin),
+        `Or edit the settings file (.env) yourself: add ${origin} to the end of the CORS_ORIGINS line, separated `
+        + `from any address already there by a comma. If there is no such line, add ${corsOriginsLine(origin)}`);
+    }
+    case 'not_engine':
+      return out('not_engine', 'That is not a Sales Engine',
+        `Something answered at ${where}, but it is not the Sales Engine. Check the address and the port.`);
+    case 'needs_key':
+      return out('needs_key', 'Enter your access key',
+        'Your engine is protected with an access key (API_TOKEN). Enter the same value here.');
+    case 'wrong_key':
+      return out('wrong_key', 'The access key was not accepted',
+        'Your engine refused this key. Copy the API_TOKEN value from the engine settings (the .env file) again, '
+        + 'without spaces.');
+    case 'loopback_only':
+      return out('loopback_only', 'Your engine only accepts this computer',
+        'Your engine has no access key yet, so it only answers the computer it runs on. Set API_TOKEN in the '
+        + 'engine settings (the .env file), restart it, and enter the same key here.');
+    case 'server_error':
+      return out('server_error', 'Your engine had a problem',
+        `The engine answered with an error${p.status ? ` (HTTP ${p.status})` : ''}. Restart it, and check the `
+        + 'PowerShell window for a message.');
+    default:
+      return out('unknown', 'Could not connect', p.detail || 'Something went wrong while connecting.');
+  }
+}
+
+function hostOf(base) {
+  try {
+    return new URL(base).host;
+  } catch {
+    return String(base);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hash routes: #/overview, #/campaigns/<id>, #/outreach/calls, ... with an optional /lead/<id>
+// ---------------------------------------------------------------------------------------------
+
+export const PAGES = ['overview', 'inbox', 'autopilot', 'campaigns', 'leads', 'outreach', 'revenue', 'setup',
+  'system'];
+
+/**
+ * Parse a location hash. Returns {page, id, tab, lead, canonical} where id is a campaign id (only
+ * for campaigns), tab is a sub-view ("calls" for outreach), lead is a lead id to open in the
+ * drawer, and canonical is the hash to show (old "#/c/<id>/l/<id>" links are rewritten).
+ */
+export function parseRoute(hash) {
+  const raw = String(hash ?? '').replace(/^#/, '');
+  const parts = raw.split('/').filter(Boolean);
+  let lead = null;
+  const leadAt = parts.indexOf('lead');
+  if (leadAt >= 0) {
+    lead = isId(parts[leadAt + 1]) ? parts[leadAt + 1] : null;
+    parts.splice(leadAt);
+  }
+  let page = parts[0] || 'overview';
+  let id = null;
+  let tab = null;
+  if (page === 'c') {
+    // Phase 6 links: #/c/<campaign>[/l/<lead>]
+    page = 'campaigns';
+    id = isId(parts[1]) ? parts[1] : null;
+    if (parts[2] === 'l' && isId(parts[3])) lead = parts[3];
+  } else if (page === 'campaigns') {
+    id = isId(parts[1]) ? parts[1] : null;
+  } else if (page === 'outreach') {
+    tab = parts[1] === 'calls' ? 'calls' : null;
+  }
+  if (!PAGES.includes(page)) page = 'overview';
+  return { page, id, tab, lead, canonical: routeHash({ page, id, tab, lead }) };
+}
+
+/** The hash for a route object (the inverse of parseRoute). */
+export function routeHash({ page = 'overview', id = null, tab = null, lead = null } = {}) {
+  let hash = `#/${PAGES.includes(page) ? page : 'overview'}`;
+  if (page === 'campaigns' && isId(id)) hash += `/${id}`;
+  if (page === 'outreach' && tab === 'calls') hash += '/calls';
+  if (isId(lead)) hash += `/lead/${lead}`;
+  return hash;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Numbers for the overview: money, deltas, windows
+// ---------------------------------------------------------------------------------------------
+
+/** Money from integer cents: "$1,250.00" (currency code from the API; USD when unknown). */
+export function formatMoney(cents, currency = 'USD', locale = 'en-US') {
+  const n = Number(cents);
+  if (cents === null || cents === undefined || !Number.isFinite(n)) return '–';
+  const code = typeof currency === 'string' && /^[A-Za-z]{3}$/.test(currency) ? currency.toUpperCase() : 'USD';
+  try {
+    return new Intl.NumberFormat(locale, { style: 'currency', currency: code }).format(n / 100);
+  } catch {
+    return `${(n / 100).toFixed(2)} ${code}`;
+  }
+}
+
+/** Short numbers for tiles: 950, 1.2k, 34k, 1.5M. */
+export function compactNumber(value) {
+  const n = Number(value);
+  if (value === null || value === undefined || !Number.isFinite(n)) return '–';
+  const abs = Math.abs(n);
+  if (abs < 1000) return String(Math.round(n));
+  if (abs < 10000) return `${(n / 1000).toFixed(1).replace(/\.0$/, '')}k`;
+  if (abs < 1e6) return `${Math.round(n / 1000)}k`;
+  return `${(n / 1e6).toFixed(1).replace(/\.0$/, '')}M`;
+}
+
+/**
+ * Sums of series[key] over the last `size` entries and the `size` entries before them
+ * (series oldest first). Missing or non-numeric values count as 0.
+ */
+export function windowSums(series, key, size = 7) {
+  const list = Array.isArray(series) ? series : [];
+  const values = list.map((row) => {
+    const n = Number(row && row[key]);
+    return Number.isFinite(n) ? n : 0;
+  });
+  const n = Math.max(1, Math.floor(Number(size) || 7));
+  const current = values.slice(-n).reduce((a, b) => a + b, 0);
+  const previous = values.slice(-2 * n, -n).reduce((a, b) => a + b, 0);
+  return { current, previous };
+}
+
+/**
+ * How current compares with previous: {direction: "up" | "down" | "flat", pct (whole percent or
+ * null when previous is 0), diff}.
+ */
+export function delta(current, previous) {
+  const c = Number(current) || 0;
+  const p = Number(previous) || 0;
+  const diff = c - p;
+  const direction = diff > 0 ? 'up' : diff < 0 ? 'down' : 'flat';
+  const pct = p > 0 ? Math.round((diff / p) * 100) : null;
+  return { direction, pct, diff };
+}
+
+/** A share between 0 and 1 as a whole percentage string, or "–" when unknown. */
+export function formatRate(rate) {
+  const n = Number(rate);
+  if (rate === null || rate === undefined || !Number.isFinite(n)) return '–';
+  const pct = Math.max(0, Math.min(1, n)) * 100;
+  return `${pct > 0 && pct < 1 ? pct.toFixed(1) : Math.round(pct)}%`;
+}
+
+/** "Good morning" / "Good afternoon" / "Good evening" for a local hour. */
+export function greeting(date = new Date()) {
+  const hour = date instanceof Date ? date.getHours() : Number(date);
+  if (hour >= 5 && hour < 12) return 'Good morning';
+  if (hour >= 12 && hour < 18) return 'Good afternoon';
+  return 'Good evening';
+}
+
+/** "1 lead" / "3 leads" (formatted count). */
+export function plural(n, singular, pluralForm = `${singular}s`) {
+  const count = Number(n) || 0;
+  return `${formatCount(count)} ${count === 1 ? singular : pluralForm}`;
+}
+
+const ACTIVITY_NOUNS = {
+  campaign_started: ['campaign started', 'campaigns started'],
+  campaign_completed: ['campaign finished', 'campaigns finished'],
+  campaign_failed: ['campaign stopped with a problem', 'campaigns stopped with a problem'],
+  lead_qualified: ['business found without a website', 'businesses found without a website'],
+  preview_built: ['preview website built', 'preview websites built'],
+  email_sent: ['email sent', 'emails sent'],
+  email_sent_dry_run: ['practice email written (dry run)', 'practice emails written (dry run)'],
+  reply: ['reply', 'replies'],
+  payment: ['payment', 'payments'],
+  opt_out: ['opt-out', 'opt-outs'],
+  call_outcome: ['call logged', 'calls logged'],
+};
+const ACTIVITY_ORDER = ['payment', 'reply', 'lead_qualified', 'preview_built', 'email_sent', 'email_sent_dry_run',
+  'campaign_started', 'campaign_completed', 'campaign_failed', 'call_outcome', 'opt_out'];
+
+/**
+ * Plain sentences about the activity items newer than `since` (ISO), most important first:
+ * ["2 replies", "14 businesses found without a website", ...]. Autopilot notes are not counted.
+ */
+export function summarizeSince(items, since) {
+  const cutoff = since ? new Date(since).getTime() : Number.NEGATIVE_INFINITY;
+  const counts = {};
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || typeof item.kind !== 'string' || !ACTIVITY_NOUNS[item.kind]) continue;
+    const at = new Date(item.at).getTime();
+    if (!Number.isFinite(at) || at <= cutoff) continue;
+    counts[item.kind] = (counts[item.kind] || 0) + 1;
+  }
+  return ACTIVITY_ORDER.filter((kind) => counts[kind])
+    .map((kind) => plural(counts[kind], ACTIVITY_NOUNS[kind][0], ACTIVITY_NOUNS[kind][1]));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dashboard-managed settings
+// ---------------------------------------------------------------------------------------------
+
+/** Map of setting key -> field from GET /api/settings groups. */
+export function settingsIndex(data) {
+  const out = new Map();
+  const groups = data && Array.isArray(data.groups) ? data.groups : [];
+  for (const group of groups) {
+    for (const field of Array.isArray(group && group.fields) ? group.fields : []) {
+      if (field && typeof field.key === 'string') out.set(field.key, { ...field, group: group.key });
+    }
+  }
+  return out;
+}
+
+/** True for the values the engine reads as "on". */
+export function truthy(value) {
+  if (value === true) return true;
+  if (typeof value === 'number') return value !== 0;
+  return typeof value === 'string' && ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase());
+}
+
+/**
+ * The value to send for a setting field from what the owner entered: {value} (string, number,
+ * boolean or null to clear) or {error}. Empty text clears a non-secret field; an empty secret
+ * means "keep the saved one" ({skip: true}).
+ */
+export function settingValue(field, raw) {
+  const type = field && field.type;
+  if (type === 'bool') return { value: truthy(raw) };
+  const text = typeof raw === 'string' ? raw.trim() : raw === null || raw === undefined ? '' : String(raw).trim();
+  if (type === 'secret') return text ? { value: text } : { skip: true };
+  if (!text) return { value: null };
+  if (type === 'number') {
+    const n = Number(text);
+    if (!Number.isFinite(n)) return { error: 'Enter a number.' };
+    return { value: n };
+  }
+  if (type === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text)) return { error: 'Enter an email address.' };
+  if (type === 'url' && !safeHttpUrl(text)) return { error: 'Enter a full address starting with https://' };
+  return { value: text };
+}
+
+/** Field errors from a 422 body {detail: [{loc: ["values", KEY], msg}]} as a Map key -> message. */
+export function fieldErrors(body, prefix = 'values') {
+  const out = new Map();
+  const detail = body && Array.isArray(body.detail) ? body.detail : [];
+  for (const item of detail) {
+    const loc = Array.isArray(item && item.loc) ? item.loc.map(String) : [];
+    const at = loc.indexOf(prefix);
+    const key = at >= 0 ? loc[at + 1] : loc.filter((p) => p !== 'body')[0];
+    if (key && !out.has(key)) out.set(key, typeof item.msg === 'string' ? item.msg : 'This value is not valid.');
+  }
+  return out;
+}
+
+/** Steps from a setup item's "how" text: lines or numbered sentences, trimmed, non-empty. */
+export function splitSteps(how) {
+  if (Array.isArray(how)) return how.map((s) => String(s).trim()).filter(Boolean);
+  const text = typeof how === 'string' ? how.trim() : '';
+  if (!text) return [];
+  // "1. Do this 2. Then that" on one line is split at each number; other text only at line breaks.
+  const pieces = /^1[.)]\s/.test(text) ? text.split(/\r?\n|\s(?=\d{1,2}[.)]\s)/) : text.split(/\r?\n/);
+  return pieces.map((s) => s.replace(/^\s*(?:\d{1,2}[.)]|[-*•])\s+/, '').trim()).filter(Boolean);
+}
+
+/**
+ * A region the owner typed for the autopilot plan: {value} (trimmed, inner whitespace collapsed)
+ * or {error}. existing (array) is checked case-insensitively for duplicates.
+ */
+export function checkRegion(text, existing = []) {
+  const value = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!value) return { error: 'Type a city, county or ZIP code first.' };
+  if (value.length > 120) return { error: 'Keep each region under 120 characters.' };
+  const bbox = parseBbox(value);
+  if (bbox && bbox.error) return { error: bbox.error };
+  const list = Array.isArray(existing) ? existing : [];
+  if (list.some((r) => String(r).toLowerCase() === value.toLowerCase())) return { error: 'That region is already in the plan.' };
+  if (list.length >= 50) return { error: 'The plan holds up to 50 regions.' };
+  return { value };
+}
+
+// The engine words go-live blockers for operators ("set RESEND_API_KEY or SMTP_HOST"). The
+// dashboard shows them in plain language, with the Setup step that fixes each one. Unknown text
+// is shown as it is, so a new blocker is never hidden.
+const BLOCKER_RULES = [
+  { test: /DRY_RUN/, text: 'Practice mode (dry run) is on. Switch it off below when everything else is ready.', step: 'go_live' },
+  { test: /OPERATOR_BUSINESS_NAME/, text: 'Add your business name.', step: 'business' },
+  { test: /OPERATOR_POSTAL_ADDRESS/, text: 'Add a real postal address. The law requires it in every marketing email.', step: 'business' },
+  { test: /OPERATOR_REPLY_EMAIL/, text: 'Add the email address where replies should go.', step: 'business' },
+  { test: /RESEND_API_KEY|SMTP_HOST|sending channel/i, text: 'Connect a way to send email (Resend or your own mailbox).', step: 'email' },
+  { test: /REPLY_WEBHOOK_SECRET/, text: 'Add a reply secret (Advanced settings) so replies, bounces and unsubscribes reach the engine. With Resend, paste the signing secret of your Resend webhook (it starts with whsec_); press Generate only if you do not use Resend.', step: 'group:advanced' },
+  { test: /PUBLIC_BASE_URL/, text: 'Put the engine online at a public https address, so links in your emails work for everyone.', step: 'engine_online' },
+  { test: /PREVIEW_BASE_URL|previews are not publicly reachable/i, text: 'Publish the preview websites at a public https address, so business owners can open them.', step: 'engine_online' },
+];
+
+/**
+ * {text, step, original} for one go-live blocker: plain words plus where to fix it: a Setup step
+ * key, "group:<settings group key>", or null.
+ */
+export function friendlyBlocker(raw) {
+  const original = String(raw ?? '').trim();
+  for (const rule of BLOCKER_RULES) {
+    if (rule.test.test(original)) return { text: rule.text, step: rule.step, original };
+  }
+  return { text: original, step: null, original };
+}
+
+/** Plain, de-duplicated blocker sentences; dropDryRun leaves out the "dry run is on" one. */
+export function friendlyBlockers(list, { dropDryRun = false } = {}) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(list) ? list : []) {
+    const b = friendlyBlocker(raw);
+    if (!b.text || (dropDryRun && /DRY_RUN/.test(b.original)) || seen.has(b.text)) continue;
+    seen.add(b.text);
+    out.push(b);
+  }
+  return out;
+}
+
+// Settings that can never clear a go-live blocker. When a save turns practice mode off with only
+// these changed and Setup already says live is not ready, the dashboard lists what is missing
+// straight away instead of asking "Go live?" first and then reporting the engine's refusal.
+const LIVE_NEUTRAL_KEYS = new Set(['DRY_RUN', 'REQUIRE_APPROVAL', 'DAILY_SEND_CAP']);
+
+/**
+ * The go-live blockers that make this save fail for sure, from the last GET /api/setup: [] when the
+ * save does not turn DRY_RUN off, when Setup is unknown or ready, or when the save changes other
+ * settings too (they might clear a blocker, so the engine decides).
+ */
+export function knownLiveBlockers(values, setup) {
+  if (!values || typeof values !== 'object' || values.DRY_RUN !== false) return [];
+  if (!setup || typeof setup !== 'object' || setup.live_ready !== false) return [];
+  if (Object.keys(values).some((key) => !LIVE_NEUTRAL_KEYS.has(key))) return [];
+  const list = (Array.isArray(setup.live_blockers) ? setup.live_blockers : [])
+    .map((b) => String(b ?? '').trim()).filter(Boolean);
+  return list.length ? list : ['Finish the steps in Setup first.'];
+}
+
+/**
+ * What the go-live confirmation says about reviewing emails before they go out. requireApproval
+ * is the REQUIRE_APPROVAL setting (true, false, or null when unknown); autopilot is the
+ * GET /api/autopilot document (or null). Autopilot approves its own pitches when its auto_approve
+ * is on, whatever REQUIRE_APPROVAL says. Returns {text, reviewed (every batch waits for the
+ * owner), autopilotApproves, offerTurnOff (turning auto_approve off would bring the review back)}.
+ */
+export function approvalNotice({ requireApproval = null, autopilot = null } = {}) {
+  const autoApprove = Boolean(autopilot && typeof autopilot === 'object' && autopilot.auto_approve);
+  const enabled = Boolean(autopilot && typeof autopilot === 'object' && autopilot.enabled);
+  if (requireApproval === false) {
+    return { reviewed: false, autopilotApproves: autoApprove, offerTurnOff: false,
+      text: 'Approval is switched off (Safety switches): every pitch is sent without your review.' };
+  }
+  if (autoApprove) {
+    return { reviewed: false, autopilotApproves: true, offerTurnOff: true, text: enabled
+      ? 'Autopilot approves its own pitches automatically: they are sent without your review.'
+      : 'Autopilot is set to approve its own pitches automatically: once it is on, they are sent without your review.' };
+  }
+  if (requireApproval === true) {
+    return { reviewed: true, autopilotApproves: false, offerTurnOff: false, text: 'Every batch still waits for your approval.' };
+  }
+  return { reviewed: false, autopilotApproves: false, offerTurnOff: false,
+    text: 'Check the Safety switches to see whether batches wait for your approval.' };
+}
+
+/** Joins names as "A", "A and B", "A, B and C". */
+function listWords(names) {
+  if (names.length < 2) return names.join('');
+  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+}
+
+/** The daily budget the hint suggests: about 400 Brave searches at $0.005 each. */
+export const SUGGESTED_PAID_BUDGET_USD = 2;
+
+/**
+ * Why a saved paid search key does nothing for autopilot: its campaigns use Brave, Serper and
+ * Google Places only within the paid budget per day, and 0 switches them off. names lists the
+ * configured paid providers ("Brave", "Serper", "Google Places"); '' when there is nothing to say.
+ */
+export function paidKeyBudgetHint(names, budget) {
+  const list = (Array.isArray(names) ? names : []).map((n) => String(n ?? '').trim()).filter(Boolean);
+  const n = Number(budget);
+  if (!list.length || (Number.isFinite(n) && n > 0)) return '';
+  const subject = list.length === 1 ? `Your ${list[0]} key is` : `Your ${listWords(list)} keys are`;
+  const search = list.some((name) => name === 'Brave' || name === 'Serper');
+  return `${subject} not used by autopilot while its paid search budget is $0. Set a daily budget, for example `
+    + `$${SUGGESTED_PAID_BUDGET_USD} (about 400 Brave searches), so autopilot `
+    + `${search ? 'can confirm which businesses really have no website' : 'can use it'}.`;
+}
+
+/** What kind of email or SMS a message is: {text, customer} ("First email", "Follow-up 2", the welcome email). */
+export function emailKindLabel(message) {
+  const m = message && typeof message === 'object' ? message : {};
+  if (m.variant === 'welcome') return { text: 'Welcome email (new customer)', customer: true };
+  const touch = Number(m.touch);
+  const followUp = Number.isFinite(touch) && touch > 1 ? Math.floor(touch) - 1 : 0;
+  return { text: followUp ? `Follow-up ${followUp}` : 'First email', customer: false };
+}
+
+/** How many of the messages (GET /api/messages items) whose id is in ids are after-sale welcome emails. */
+export function welcomeEmailsIn(messages, ids) {
+  const wanted = ids instanceof Set ? ids : new Set(Array.isArray(ids) ? ids : []);
+  let count = 0;
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (m && typeof m === 'object' && m.variant === 'welcome' && wanted.has(m.id)) count += 1;
+  }
+  return count;
+}
+
+/**
+ * The approval dialog's line about welcome emails in a batch: they go to customers who paid, not
+ * to cold prospects, so the owner should know before approving them ('' when there are none).
+ */
+export function welcomeApprovalNote(count) {
+  const n = Math.max(0, Math.floor(Number(count) || 0));
+  if (!n) return '';
+  return n === 1
+    ? 'This batch includes a welcome email to a new customer who has paid. Read it in Outreach first if you want to check it.'
+    : `This batch includes ${n} welcome emails to new customers who have paid. Read them in Outreach first if you want to check them.`;
+}
+
+/** A random secret as lowercase hex (bytes from the browser's cryptographic generator). */
+export function randomSecret(byteCount = 32) {
+  const n = Math.max(16, Math.min(64, Math.floor(Number(byteCount) || 32)));
+  const bytes = new Uint8Array(n);
+  globalThis.crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}

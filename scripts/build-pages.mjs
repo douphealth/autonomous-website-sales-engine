@@ -10,7 +10,12 @@
 //   index.html                 the control plane (api/static/index.html)
 //   static/...                 its stylesheet, scripts and icon, at the same /static/ paths that
 //                              FastAPI serves them on
-//   _headers                   noindex, no-referrer, DENY framing, nosniff and a strict CSP
+//   config.json                {"api_url": "<engine address>"}: the value of WSE_API_URL when it is
+//                              an https:// origin (or http://localhost / 127.0.0.1 for testing),
+//                              else "". With an address preset, the dashboard only asks for the
+//                              access key. Never a secret: it is public, like every file here.
+//   _headers                   noindex, no-referrer, DENY framing, nosniff and a strict CSP;
+//                              config.json is revalidated on every load (no-cache)
 //   robots.txt                 disallow everything
 //   404.html                   a real "Not found" page (no single-page-app fallback)
 //
@@ -23,6 +28,7 @@
 // (a URL pattern line followed by indented "Name: value" lines; at most 2,000 characters a line).
 //
 // Usage: npm run build   (or: node scripts/build-pages.mjs) -> <repo>/dist
+//        WSE_API_URL=https://engine.example.com npm run build   (preset the engine address)
 import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,13 +44,52 @@ const PUBLISH = {
   'app.js': 'static/app.js',
   'favicon.svg': 'static/favicon.svg',
   'js/api.js': 'static/js/api.js',
+  'js/autopilot.js': 'static/js/autopilot.js',
   'js/campaign.js': 'static/js/campaign.js',
+  'js/campaigns.js': 'static/js/campaigns.js',
+  'js/charts.js': 'static/js/charts.js',
+  'js/connect.js': 'static/js/connect.js',
   'js/dom.js': 'static/js/dom.js',
   'js/helpers.js': 'static/js/helpers.js',
+  'js/inbox.js': 'static/js/inbox.js',
   'js/lead.js': 'static/js/lead.js',
+  'js/leads.js': 'static/js/leads.js',
   'js/outreach.js': 'static/js/outreach.js',
+  'js/overview.js': 'static/js/overview.js',
+  'js/revenue.js': 'static/js/revenue.js',
+  'js/scale.js': 'static/js/scale.js',
+  'js/setup.js': 'static/js/setup.js',
+  'js/system.js': 'static/js/system.js',
+  'js/welcome.js': 'static/js/welcome.js',
+  'js/widgets.js': 'static/js/widgets.js',
 };
+// Files the build writes itself (not copied from api/static).
+const GENERATED = ['config.json', '_headers', 'robots.txt', '404.html'];
 const MAX_BYTES = 512 * 1024;
+
+/**
+ * The engine address to preset in config.json: an https:// origin (no path, query, fragment or
+ * credentials), or a plain-http loopback origin for local testing. Anything else returns '' with
+ * the reason, so a typo can never point the dashboard at an unexpected or insecure address.
+ */
+export function presetApiUrl(raw) {
+  const text = String(raw ?? '').trim();
+  if (!text) return { url: '', reason: '' };
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    return { url: '', reason: 'it is not a valid URL' };
+  }
+  if (url.username || url.password) return { url: '', reason: 'it contains credentials' };
+  if (url.search || url.hash) return { url: '', reason: 'it has a query string or fragment' };
+  if (url.pathname !== '/' && url.pathname !== '') return { url: '', reason: 'it has a path (use the origin only)' };
+  const host = url.hostname.toLowerCase();
+  const loopback = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+  if (url.protocol === 'https:') return { url: url.origin, reason: '' };
+  if (url.protocol === 'http:' && loopback) return { url: url.origin, reason: '' };
+  return { url: '', reason: 'only https:// addresses (or http://localhost for testing) are allowed' };
+}
 
 // connect-src and frame-src allow http: and https: because the operator's API (and the preview
 // pages it serves) can be on localhost or on any tunnel host; everything else is same-origin.
@@ -68,6 +113,9 @@ const HEADERS = `/*
   X-Frame-Options: DENY
   Cross-Origin-Opener-Policy: same-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=()
+
+/config.json
+  Cache-Control: no-cache
 `;
 
 const ROBOTS = 'User-agent: *\nDisallow: /\n';
@@ -163,6 +211,16 @@ files['_headers'] = HEADERS;
 files['robots.txt'] = ROBOTS;
 files['404.html'] = NOT_FOUND;
 
+// config.json: the engine address the deployment presets (WSE_API_URL), or "" to ask the owner.
+const preset = presetApiUrl(process.env.WSE_API_URL);
+if (preset.reason) {
+  console.warn(`build-pages: WSE_API_URL ignored (${preset.reason}); config.json leaves the engine address empty`);
+}
+const CONFIG = `${JSON.stringify({ api_url: preset.url })}\n`;
+if (Object.keys(files).some((name) => !GENERATED.includes(name) && !Object.values(PUBLISH).includes(name))) {
+  fail('internal: an output file is neither published nor generated');
+}
+
 for (const [name, text] of Object.entries(files)) {
   if (SECRET.test(text)) fail(`${name} contains something that looks like a secret`);
   if (text.includes('\u0000')) fail(`${name} is not a text file`);
@@ -179,6 +237,10 @@ if (!/^\/\*$/m.test(files['_headers']) || !/^\s+X-Robots-Tag: noindex/m.test(fil
   fail('_headers must send X-Robots-Tag: noindex for /*');
 }
 if (files['_headers'].split('\n').some((line) => line.length > 2000)) fail('_headers has a line over 2,000 characters');
+if (!/^\/config\.json\n {2}Cache-Control: no-cache$/m.test(files['_headers'])) fail('_headers must revalidate config.json');
+// The preset address is the one external URL the site may name, and only in config.json.
+if (SECRET.test(CONFIG) || JSON.parse(CONFIG).api_url !== preset.url) fail('config.json is not what was configured');
+files['config.json'] = CONFIG;
 
 rmSync(out, { recursive: true, force: true });
 for (const [name, text] of Object.entries(files)) {

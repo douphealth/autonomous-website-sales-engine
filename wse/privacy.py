@@ -10,6 +10,7 @@ import hashlib
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 _BROAD_PRINCIPALS = ("Everyone", "BUILTIN\\Users", "Authenticated Users", "\\Users:")
@@ -69,6 +70,76 @@ def is_private(path: Path) -> bool:
         names = _principals(path, result.stdout)
         return bool(names) and all(_allowed(p) for p in names)
     return not (path.stat().st_mode & 0o077)
+
+
+def owned_by_current_user(path: Path) -> bool:
+    """True when ``path`` (not followed if it is a symlink) is owned by this process's account.
+
+    POSIX: ``st_uid`` equals the effective uid. Windows: the file's owner SID is the process token's user SID or
+    the token's default owner for new objects (an elevated administrator's files are owned by Administrators).
+    False when the owner cannot be read."""
+    path = Path(path)
+    if sys.platform == "win32":
+        try:
+            return _windows_owned_by_current_user(str(path))
+        except OSError:
+            return False
+    try:
+        return os.lstat(path).st_uid == os.geteuid()
+    except OSError:
+        return False
+
+
+def _windows_owned_by_current_user(path: str) -> bool:  # pragma: no cover - exercised on Windows only
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                             ctypes.POINTER(wintypes.DWORD)]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    advapi32.EqualSid.restype = wintypes.BOOL
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    se_file_object, owner_security_information = 1, 0x00000001
+    token_query, token_user, token_owner = 0x0008, 1, 4
+    owner = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    status = advapi32.GetNamedSecurityInfoW(path, se_file_object, owner_security_information, ctypes.byref(owner),
+                                            None, None, None, ctypes.byref(descriptor))
+    if status != 0:
+        raise OSError(status, "cannot read the file owner")
+    token = wintypes.HANDLE()
+    try:
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), token_query, ctypes.byref(token)):
+            raise OSError(ctypes.get_last_error(), "cannot open the process token")
+        try:
+            for info_class in (token_user, token_owner):
+                size = wintypes.DWORD(0)
+                advapi32.GetTokenInformation(token, info_class, None, 0, ctypes.byref(size))
+                buffer = ctypes.create_string_buffer(max(size.value, 1))
+                if not advapi32.GetTokenInformation(token, info_class, buffer, size, ctypes.byref(size)):
+                    raise OSError(ctypes.get_last_error(), "cannot read the process token")
+                sid = ctypes.c_void_p.from_buffer(buffer).value  # TOKEN_USER / TOKEN_OWNER start with a SID pointer
+                if sid and advapi32.EqualSid(owner, sid):
+                    return True
+            return False
+        finally:
+            kernel32.CloseHandle(token)
+    finally:
+        kernel32.LocalFree(descriptor)
 
 
 def private_dir(path: Path) -> Path:

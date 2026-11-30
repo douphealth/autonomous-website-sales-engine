@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
 LeadSort = Literal["commercial_score", "confidence_score", "name", "updated_at"]
 PitchMode = Literal["dry_run", "live"]
@@ -90,6 +90,9 @@ class ConversionOut(BaseModel):
     intent: str | None
     source: str
     created_at: datetime
+    #: What the prospect wrote (their own text, quoted history removed, trimmed) for a reply or opt-out, or the
+    #: owner's note for an outcome recorded by hand; null when there is none.
+    text: str | None = None
 
 
 class MessageOut(BaseModel):
@@ -258,3 +261,242 @@ class ErrorOut(BaseModel):
 class LiveBlockedOut(BaseModel):
     detail: str
     blockers: list[str]
+
+
+# ------------------------------------------------------------------------------------------------ settings (phase 7)
+SettingType = Literal["text", "textarea", "email", "url", "number", "bool", "select", "secret"]
+SettingSource = Literal["dashboard", "environment", "default"]
+SettingRequirement = Literal["live", "email", "payments", "better_leads", "alerts"]
+
+
+class SettingOptionOut(BaseModel):
+    value: str
+    label: str
+
+
+class SettingFieldOut(BaseModel):
+    key: str
+    label: str
+    type: SettingType
+    #: The effective value; always null for a secret (secrets are write-only).
+    value: str | int | float | bool | None
+    configured: bool
+    source: SettingSource
+    help: str
+    placeholder: str
+    options: list[SettingOptionOut] | None
+    required_for: list[SettingRequirement]
+
+
+class SettingGroupOut(BaseModel):
+    key: str
+    title: str
+    description: str
+    fields: list[SettingFieldOut]
+
+
+class EncryptionOut(BaseModel):
+    ready: bool
+    key_source: Literal["env", "file"]
+
+
+class SettingsOut(BaseModel):
+    groups: list[SettingGroupOut]
+    encryption: EncryptionOut
+
+
+class SettingsPatch(_In):
+    #: ``{KEY: value}``; null (or "") removes the dashboard value, so the environment's or the default applies.
+    values: dict[str, str | int | float | bool | None]
+
+
+SetupStatus = Literal["done", "todo", "optional", "warning"]
+
+
+class SetupItemOut(BaseModel):
+    key: str
+    title: str
+    status: SetupStatus
+    why: str
+    how: str
+    settings: list[str]
+    link: str | None
+
+
+class SetupOut(BaseModel):
+    #: ``score`` (0-100), ``done`` and ``total`` count the steps that apply: an optional step the owner has not
+    #: started (status "optional") is left out, so ``total - done`` is the number of steps still needing the owner.
+    score: int
+    done: int
+    total: int
+    #: True when nothing but the practice-mode switch stands between the owner and live outreach.
+    live_ready: bool
+    #: What still blocks live outreach, practice mode itself not listed.
+    live_blockers: list[str]
+    items: list[SetupItemOut]
+
+
+# ------------------------------------------------------------------------------------------------ autopilot
+AutopilotState = Literal["off", "idle", "running", "waiting", "blocked"]
+AutopilotHistoryKind = Literal["started", "completed", "failed", "pitched", "blocked", "budget", "paused", "resumed"]
+
+
+class AutopilotTodayOut(BaseModel):
+    campaigns_started: int
+    leads_found: int
+    previews_built: int
+    messages_sent: int
+    messages_sent_dry_run: int
+    cost_usd: float
+
+
+class AutopilotStatusOut(BaseModel):
+    state: AutopilotState
+    message: str
+    next_run_at: datetime | None
+    running_campaign_ids: list[str]
+    last_run_at: datetime | None
+    today: AutopilotTodayOut
+
+
+class AutopilotQueueItemOut(BaseModel):
+    region: str
+    profession: str
+    profession_label: str
+    last_run_at: datetime | None
+    next_due_at: datetime | None
+    last_campaign_id: str | None
+    last_status: str | None
+
+
+class AutopilotHistoryOut(BaseModel):
+    at: datetime
+    kind: AutopilotHistoryKind
+    message: str
+    campaign_id: str | None
+
+
+class AutopilotOut(BaseModel):
+    enabled: bool
+    regions: list[str]
+    professions: list[str]
+    max_leads_per_campaign: int
+    max_running: int
+    daily_new_campaigns: int
+    refresh_days: int
+    pitch_after_complete: bool
+    auto_approve: bool
+    paid_budget_usd_per_day: float
+    status: AutopilotStatusOut
+    queue: list[AutopilotQueueItemOut]
+    history: list[AutopilotHistoryOut]
+
+
+class AutopilotPatch(_In):
+    """Any subset; regions and professions are checked further by :func:`wse.app.autopilot.validate_changes`."""
+
+    enabled: StrictBool | None = None
+    regions: list[StrictStr] | None = Field(default=None, max_length=50)
+    professions: list[StrictStr] | None = Field(default=None, max_length=50)
+    max_leads_per_campaign: StrictInt | None = Field(default=None, ge=1, le=10_000)
+    max_running: StrictInt | None = Field(default=None, ge=1, le=3)
+    daily_new_campaigns: StrictInt | None = Field(default=None, ge=1, le=20)
+    refresh_days: StrictInt | None = Field(default=None, ge=1, le=180)
+    pitch_after_complete: StrictBool | None = None
+    auto_approve: StrictBool | None = None
+    paid_budget_usd_per_day: float | None = Field(default=None, ge=0, le=10_000, allow_inf_nan=False)
+
+
+class RunNowOut(BaseModel):
+    started: list[str]
+    message: str
+
+
+class DeliveredIn(_In):
+    note: str | None = Field(default=None, max_length=1000)
+
+
+ReplyOutcomeName = Literal["handled", "won", "not_interested", "opted_out"]
+
+
+class ReplyOutcomeIn(_In):
+    #: handled: you answered and wait for them (back to PITCHED); won: they bought outside Stripe (CLOSED, the
+    #: "deliver their website" item opens); not_interested: never pitch them again; opted_out: an unsubscribe.
+    outcome: ReplyOutcomeName
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class OptOutIn(_In):
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class LeadActionOut(BaseModel):
+    ok: bool
+    #: The lead's state afterwards.
+    state: str
+    #: False when the same outcome was recorded already (the call is idempotent).
+    changed: bool
+    #: Suppression rows added (lead, email, phone, business domain).
+    suppressed: int = 0
+
+
+class OkOut(BaseModel):
+    ok: bool
+
+
+# ------------------------------------------------------------------------------------------------ system (phase 7)
+class DbOut(BaseModel):
+    kind: str
+    #: SQLite only (database file plus its write-ahead log); null for PostgreSQL.
+    size_bytes: int | None
+
+
+class SchedulerOut(BaseModel):
+    last_tick_at: datetime | None
+    ok: bool
+
+
+class BackupsOut(BaseModel):
+    enabled: bool
+    last_at: datetime | None
+    last_file: str | None
+    count: int
+    last_error: str | None = None
+    note: str | None = None
+
+
+class SystemErrorOut(BaseModel):
+    at: datetime
+    where: str
+    message: str
+
+
+class SystemOut(BaseModel):
+    version: str
+    started_at: datetime
+    uptime_s: float
+    dry_run: bool
+    db: DbOut
+    queue: Literal["inprocess", "arq"]
+    scheduler: SchedulerOut
+    autopilot_state: AutopilotState
+    backups: BackupsOut
+    recent_errors: list[SystemErrorOut]
+
+
+class AlertTestOut(BaseModel):
+    sent: bool
+    error: str | None
+
+
+class BackupOut(BaseModel):
+    ok: bool
+    #: The backup's file name only (never a path).
+    file: str | None
+    size_bytes: int | None
+    error: str | None = None
+
+
+class RuntimeConfigOut(BaseModel):
+    #: The API the dashboard should talk to ("" = the origin that served it).
+    api_url: str

@@ -24,6 +24,9 @@ VARIANT_NO_SITE = "no_site_verified"
 VARIANT_NEUTRAL = "neutral"
 VARIANT_FOLLOW_UP = "follow_up"
 VARIANT_SMS = "sms_consented"
+#: The after-sale welcome email to a paying customer (:mod:`wse.app.outreach.aftersale`): not a pitch, so pitch
+#: runs never re-render it, payment never cancels it and its send never moves the lead.
+VARIANT_WELCOME = "welcome"
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f\u0085  ]+")
 _SPACES = re.compile(r"\s+")
@@ -128,6 +131,12 @@ def pitch_context(lead: BusinessLead, preview: PreviewSite | None, settings: Set
     )
 
 
+def operator_fields(settings: Settings) -> dict[str, str]:
+    """``operator_name``, ``postal_address`` and ``sender_name`` for templates (placeholders when unset, which a
+    live send refuses)."""
+    return _operator(settings)
+
+
 def _operator(settings: Settings) -> dict[str, str]:
     name = clean(settings.operator_business_name, 200) or "[OPERATOR BUSINESS NAME]"
     return {
@@ -171,6 +180,6 @@ def render(ctx: PitchContext, settings: Settings, channel: Channel, *, touch: in
 
 __all__ = [
     "BODIES", "EMAIL_FOOTER", "PitchContext", "RenderedMessage", "SMS_BODY", "SUBJECTS", "VARIANT_FOLLOW_UP",
-    "VARIANT_NEUTRAL", "VARIANT_NO_SITE", "VARIANT_SMS", "clean", "pitch_context", "preview_url_for", "render",
-    "render_email", "render_sms", "screenshot_url_for",
+    "VARIANT_NEUTRAL", "VARIANT_NO_SITE", "VARIANT_SMS", "VARIANT_WELCOME", "clean", "operator_fields",
+    "pitch_context", "preview_url_for", "render", "render_email", "render_sms", "screenshot_url_for",
 ]

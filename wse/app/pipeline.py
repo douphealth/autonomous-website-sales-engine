@@ -52,6 +52,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .. import config as engine_config
 from . import professions
+from .alerts import Alert, notify, record_error
 from .discovery import DiscoveryAdapter, run_discovery
 from .discovery.base import DiscoveryError
 from .enrich import HunterClient, enrich_lead
@@ -74,6 +75,7 @@ from .outreach.pitch import open_call_tasks, queue_lead_outreach
 from .previews import Copywriter, SuppressedLeadError, build_preview
 from .queue import JobContext, JobQueue, backoff_delay, job
 from .settings import SECRET_FIELDS, Settings, mask_url_password
+from .settings_store import effective_settings
 from .states import LeadState, ReasonCode, transition
 from .taxonomy import SOURCES
 from .verify.candidates import CandidateScan, DomainIndexLookup, default_domain_index, scan_candidates
@@ -91,6 +93,8 @@ PREVIEW_REBUILD_JOB = "preview_rebuild"
 JOB_TIMEOUTS: Mapping[str, int] = {CAMPAIGN_RUN_JOB: 6 * 3600, PREVIEW_REBUILD_JOB: 600}
 #: Reserved key in ``Campaign.limits`` for the pipeline's own bookkeeping.
 RUN_KEY = "_run"
+#: Reserved key in ``Campaign.limits`` marking a campaign the autopilot started (``wse.app.autopilot.MARKER``).
+AUTOPILOT_MARKER = "_autopilot"
 #: Transient discovery failures (geocoder or every source unavailable) tolerated before the campaign fails.
 MAX_DISCOVERY_ATTEMPTS = 3
 #: Consecutive unexpected campaign-run errors tolerated before the campaign fails.
@@ -451,12 +455,24 @@ async def _keep_lease(session_factory: async_sessionmaker[AsyncSession], campaig
             log.warning("campaign %s: lease renewal failed (%s)", campaign_id, type(exc).__name__)
 
 
-async def _fail(session_factory: async_sessionmaker[AsyncSession], campaign_id: str, message: str) -> None:
+async def _fail(session_factory: async_sessionmaker[AsyncSession], campaign_id: str, message: str,
+                settings: Settings | None = None) -> None:
+    """CREATED/RUNNING -> FAILED with a secret-free ``message``; the owner is alerted (ALERT_WEBHOOK_URL) and the
+    error is kept for ``GET /api/system``."""
     async with session_factory() as session:
-        await _set_status(session, campaign_id, CampaignStatus.FAILED,
-                          (CampaignStatus.CREATED, CampaignStatus.RUNNING), error=message[:1000], finished_at=utcnow())
+        failed = await _set_status(session, campaign_id, CampaignStatus.FAILED,
+                                   (CampaignStatus.CREATED, CampaignStatus.RUNNING), error=message[:1000],
+                                   finished_at=utcnow())
+        name = await session.scalar(select(Campaign.name).where(Campaign.id == campaign_id))
         await session.commit()
     log.warning("campaign %s failed: %s", campaign_id, message.split(":", 1)[0])
+    if not failed:
+        return
+    await record_error(session_factory, "campaign", f"A campaign failed: {message}"[:500])
+    if settings is not None:
+        notify(settings, Alert("campaign_failed", f"Campaign failed: {name or 'a campaign'}"[:200],
+                               f"{message[:300]}. Open the campaign and press Resume to try again."),
+               session_factory=session_factory)
 
 
 # ------------------------------------------------------------------------------------------------ lead selection
@@ -887,22 +903,25 @@ async def _discover(run: _Run, campaign_settings: Settings) -> bool:
         attempts = int(info.get("discovery_attempts") or 0) + 1
         _with_run(campaign, {**info, "discovery_attempts": attempts})
         await session.commit()
+        # An autopilot campaign re-runs a region and trade every refresh_days: businesses an earlier campaign
+        # already handled are skipped, not verified, previewed and pitched again.
+        skip_known = isinstance((campaign.limits or {}).get(AUTOPILOT_MARKER), Mapping)
         try:
             report = await run_discovery(session, campaign, campaign_settings, adapters=run.deps.adapters,
-                                         client=run.deps.discovery_client)
+                                         client=run.deps.discovery_client, skip_known=skip_known)
         except (GeocodeUnavailable, DiscoveryError) as exc:
             await session.rollback()
             message = safe_error(exc, run.settings)
             permanent = isinstance(exc, DiscoveryError) and str(exc).startswith(_PERMANENT_DISCOVERY)
             if permanent or attempts >= MAX_DISCOVERY_ATTEMPTS:
-                await _fail(sf, campaign_id, f"discovery failed: {message}")
+                await _fail(sf, campaign_id, f"discovery failed: {message}", run.settings)
             else:
                 log.warning("campaign %s: discovery attempt %d failed (%s); will retry", campaign_id, attempts,
                             type(exc).__name__)
             return False
         except (GeocodeError, ValueError, KeyError) as exc:  # bad region, limits or profession: permanent
             await session.rollback()
-            await _fail(sf, campaign_id, f"discovery failed: {safe_error(exc, run.settings)}")
+            await _fail(sf, campaign_id, f"discovery failed: {safe_error(exc, run.settings)}", run.settings)
             return False
         await session.refresh(campaign, ["limits"])
         summary = report.as_dict()
@@ -990,6 +1009,13 @@ async def _run_leased(settings: Settings, session_factory: async_sessionmaker[As
             await session.commit()
         effective = campaign_settings(campaign, settings)
         limits = dict(campaign.limits or {})
+        if isinstance(limits.get(AUTOPILOT_MARKER), Mapping):
+            # An autopilot campaign uses paid lookups only within the owner's daily budget (wse.app.autopilot).
+            from .autopilot import paid_lookups_allowed, without_paid
+
+            if not await paid_lookups_allowed(session):
+                effective = without_paid(effective)
+                deps = dataclasses.replace(deps, search=False)
     retry_base = limits.get("step_retry_base_s")
     run = _Run(effective, session_factory, campaign_id, deps, lease_lost=lost,
                retry_base_s=float(retry_base) if isinstance(retry_base, (int, float)) else STEP_RETRY_BASE_S)
@@ -1031,7 +1057,7 @@ async def _run_leased(settings: Settings, session_factory: async_sessionmaker[As
         errors = await _count_run_error(session_factory, campaign_id)
         log.error("campaign %s: run error %d (%s)", campaign_id, errors, type(exc).__name__)
         if errors >= MAX_RUN_ERRORS:
-            await _fail(session_factory, campaign_id, f"internal error: {safe_error(exc, settings)}")
+            await _fail(session_factory, campaign_id, f"internal error: {safe_error(exc, settings)}", settings)
         report.status = "error"
     log.info("campaign %s: run %s rounds=%d pending=%d outcomes=%s", campaign_id, report.status, report.rounds,
              report.pending, dict(report.outcomes))
@@ -1055,7 +1081,9 @@ async def _count_run_error(session_factory: async_sessionmaker[AsyncSession], ca
 
 @job(CAMPAIGN_RUN_JOB)
 async def campaign_run(ctx: JobContext, campaign_id: str) -> dict[str, Any]:
-    report = await run_campaign(ctx.settings, ctx.session_factory, campaign_id, deps=deps_for(ctx))
+    # The dashboard's values on top of the process's environment, read now (no restart needed after a change).
+    settings = await effective_settings(ctx.session_factory, ctx.settings)
+    report = await run_campaign(settings, ctx.session_factory, campaign_id, deps=deps_for(ctx))
     return report.as_dict()
 
 
@@ -1100,7 +1128,8 @@ async def rebuild_preview(settings: Settings, session_factory: async_sessionmake
 
 @job(PREVIEW_REBUILD_JOB)
 async def preview_rebuild(ctx: JobContext, lead_id: str) -> str:
-    return await rebuild_preview(ctx.settings, ctx.session_factory, lead_id, deps=deps_for(ctx))
+    settings = await effective_settings(ctx.session_factory, ctx.settings)
+    return await rebuild_preview(settings, ctx.session_factory, lead_id, deps=deps_for(ctx))
 
 
 # ------------------------------------------------------------------------------------------------ statistics

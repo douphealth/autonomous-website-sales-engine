@@ -258,8 +258,6 @@ export class CampaignView {
     byId('leads-sort').value = this.query.sort;
     this.outreach.reset();
     this.calls.reset();
-    byId('empty-view').hidden = true;
-    byId('campaign-view').hidden = false;
     byId('cv-title').textContent = 'Loading campaign…';
     clear(byId('leads-body'));
     this.renderSelection();
@@ -295,8 +293,6 @@ export class CampaignView {
     this.campaign = null;
     this.outreach.reset();
     this.calls.reset();
-    byId('campaign-view').hidden = true;
-    byId('empty-view').hidden = false;
   }
 
   /** Reload the campaign and whatever tab is open, e.g. after a pitch run or an action. */
@@ -587,7 +583,7 @@ export class CampaignView {
       const running = this.campaign && !isTerminalStatus(this.campaign.status);
       const text = filtered ? 'No leads match these filters.'
         : running ? 'Leads appear here as discovery finds them.' : 'This campaign has no leads.';
-      body.append(h('tr', { class: 'table__empty' }, h('td', { colspan: '9' }, emptyState(text, ''))));
+      body.append(h('tr', { class: 'table__empty' }, h('td', { colspan: '8' }, emptyState(text, ''))));
     }
     for (const lead of items) {
       const checkbox = h('input', {
@@ -603,13 +599,14 @@ export class CampaignView {
         h('td', { class: 'col-select' }, checkbox),
         h('td', { class: 'col-name', 'data-label': 'Business' },
           h('button', { class: 'linklike', type: 'button', onclick: () => this.app.openLead(lead.id) }, lead.name),
-          lead.reason_code ? h('span', { class: 'cell-sub', text: humanize(lead.reason_code) }) : null),
-        h('td', { 'data-label': 'City', text: place || '–' }),
+          (place || lead.reason_code)
+            ? h('span', { class: 'cell-sub', text: [place, lead.reason_code ? humanize(lead.reason_code) : ''].filter(Boolean).join(' · ') })
+            : null),
         h('td', { 'data-label': 'Phone' }, phone),
         h('td', { 'data-label': 'Website', title: lead.listed_website || null }, pill(lead.website_status)),
         h('td', { class: 'num', 'data-label': 'Confidence' }, scoreBar(lead.confidence_score, 'Confidence')),
         h('td', { class: 'num', 'data-label': 'Commercial' }, scoreBar(lead.commercial_score, 'Commercial score')),
-        h('td', { 'data-label': 'State' }, pill(lead.state)),
+        h('td', { 'data-label': 'Stage' }, pill(lead.state)),
         h('td', { 'data-label': 'Preview' }, lead.preview_url ? extLink(lead.preview_url, 'Open') : h('span', { class: 'muted', text: '–' }))));
     }
     const from = total ? offset + 1 : 0;

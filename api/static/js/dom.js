@@ -162,15 +162,18 @@ export function announce(text, force = false) {
 }
 
 /**
- * Ask for confirmation in the shared modal dialog. Resolves true only when the confirm button is
- * pressed (Escape, Cancel or closing the dialog resolve false).
+ * Ask for confirmation in the shared modal dialog, optionally with one checkbox (option: {label,
+ * checked}). Resolves {ok, option}: ok is true only when the confirm button is pressed (Escape,
+ * Cancel or closing the dialog give false); option is whether the checkbox was ticked.
  */
-export function confirmDialog({ title, body, confirmLabel = 'Confirm', tone = 'primary', details = [] }) {
+export function confirmChoice({ title, body, confirmLabel = 'Confirm', tone = 'primary', details = [], option = null }) {
   const dialog = byId('confirm-dialog');
   byId('cd-title').textContent = title;
   const bodyEl = clear(byId('cd-body'));
   append(bodyEl, ...(Array.isArray(body) ? body : [body]).map((p) => h('p', { text: p })));
   if (details.length) bodyEl.append(h('ul', { class: 'bullets' }, details.map((d) => h('li', { text: d }))));
+  const box = option ? h('input', { type: 'checkbox', checked: Boolean(option.checked) }) : null;
+  if (box) bodyEl.append(h('label', { class: 'check modal__option' }, box, h('span', { text: option.label })));
   const ok = byId('cd-confirm');
   ok.textContent = confirmLabel;
   ok.className = `btn btn--${tone}`;
@@ -179,12 +182,18 @@ export function confirmDialog({ title, body, confirmLabel = 'Confirm', tone = 'p
     const onClose = () => {
       if (dialog.open) return; // a late close event from an earlier dialog
       dialog.removeEventListener('close', onClose);
-      resolve(dialog.returnValue === 'confirm');
+      resolve({ ok: dialog.returnValue === 'confirm', option: box ? box.checked : false });
     };
     dialog.addEventListener('close', onClose);
     dialog.showModal();
     byId('cd-cancel').focus();
   });
+}
+
+/** confirmChoice without a checkbox: resolves true only when the confirm button is pressed. */
+export async function confirmDialog(options) {
+  const { ok } = await confirmChoice({ ...options, option: null });
+  return ok;
 }
 
 /** Run an async action with the button disabled and marked busy. */
@@ -197,5 +206,157 @@ export async function withBusy(button, action) {
   } finally {
     button.disabled = false;
     button.removeAttribute('aria-busy');
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// SVG, loading and error states, small controls
+// ---------------------------------------------------------------------------------------------
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const SVG_BLOCKED = new Set(['style', 'href', 'xlink:href', 'onload', 'onclick']);
+
+/** Create an SVG element with attributes (no style, no links, no handlers) and children. */
+export function svg(tag, attrs = null, ...children) {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value === undefined || value === null || value === false) continue;
+    if (key === 'class') el.setAttribute('class', Array.isArray(value) ? value.filter(Boolean).join(' ') : value);
+    else if (key === 'text') el.textContent = String(value);
+    else if (!SVG_BLOCKED.has(key.toLowerCase()) && !key.toLowerCase().startsWith('on')) el.setAttribute(key, String(value));
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    el.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return el;
+}
+
+/** Placeholder blocks shown while a section loads (kind: "cards", "rows", "block"). */
+export function skeleton(kind = 'block', count = 3) {
+  const wrap = h('div', { class: `skeleton skeleton--${kind}`, 'aria-hidden': 'true' });
+  for (let i = 0; i < count; i += 1) wrap.append(h('span'));
+  return h('div', { role: 'status', class: 'skeleton-wrap' }, h('span', { class: 'sr-only', text: 'Loading…' }), wrap);
+}
+
+/**
+ * A friendly error panel for a section that could not load: what happened, what to do, and a
+ * Try again button. A 404 means the engine is older than the dashboard.
+ */
+export function errorState(err, retry, { what = 'this section' } = {}) {
+  const status = err && typeof err.status === 'number' ? err.status : -1;
+  let title;
+  let text;
+  if (status === 404) {
+    title = `Your engine does not have ${what} yet`;
+    text = 'This dashboard is newer than the engine it is connected to. Update the engine and restart it, then try again.';
+  } else if (status === 0) {
+    title = 'Can’t reach your engine right now';
+    text = 'It may be stopped, restarting, or this device is offline. The dashboard keeps trying; you can also try again now.';
+  } else if (status >= 500) {
+    title = 'Your engine had a problem';
+    text = 'It answered with an error. Try again in a moment; if it keeps happening, restart the engine.';
+  } else {
+    title = `Couldn’t load ${what}`;
+    text = (err && err.message) || 'Something went wrong.';
+  }
+  const button = retry ? h('button', { class: 'btn btn--sm', type: 'button', onclick: retry }, icon('refresh'), 'Try again') : null;
+  return h('div', { class: 'state state--error', role: 'alert' },
+    h('span', { class: 'state__icon', 'aria-hidden': 'true' }, icon('alert')),
+    h('div', { class: 'state__body' }, h('p', { class: 'state__title', text: title }), h('p', { class: 'state__text', text }),
+      button ? h('div', { class: 'state__actions' }, button) : null));
+}
+
+/** A friendly empty state with an icon, a title, a sentence and optional actions. */
+export function emptyBlock({ iconName = 'check', title, text = '', tone = 'neutral', actions = [] }) {
+  return h('div', { class: `state state--empty state--${tone}` },
+    h('span', { class: 'state__icon', 'aria-hidden': 'true' }, icon(iconName)),
+    h('div', { class: 'state__body' }, h('p', { class: 'state__title', text: title }), text ? h('p', { class: 'state__text', text }) : null,
+      actions.length ? h('div', { class: 'state__actions' }, actions) : null));
+}
+
+/**
+ * An on/off switch (a button with role=switch). onChange(next) may return a promise; the switch
+ * shows the new state at once and goes back if the promise rejects or resolves false.
+ */
+export function switchControl({ checked = false, label, describedBy = null, onChange, size = '' }) {
+  const button = h('button', {
+    class: ['switch', size && `switch--${size}`], type: 'button', role: 'switch', 'aria-checked': String(Boolean(checked)),
+    'aria-label': label, 'aria-describedby': describedBy,
+  }, h('span', { class: 'switch__thumb', 'aria-hidden': 'true' }));
+  button.addEventListener('click', async () => {
+    const next = button.getAttribute('aria-checked') !== 'true';
+    button.setAttribute('aria-checked', String(next));
+    button.disabled = true;
+    try {
+      const ok = onChange ? await onChange(next) : true;
+      if (ok === false) button.setAttribute('aria-checked', String(!next));
+    } catch {
+      button.setAttribute('aria-checked', String(!next));
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
+/** Set a switch made by switchControl without firing it. */
+export function setSwitch(button, checked) {
+  if (button) button.setAttribute('aria-checked', String(Boolean(checked)));
+}
+
+/** A button that copies text to the clipboard and says so. */
+export function copyButton(getText, label = 'Copy') {
+  const text = h('span', { text: label });
+  const button = h('button', { class: 'btn btn--sm btn--ghost copy-btn', type: 'button' }, icon('copy'), text);
+  button.addEventListener('click', async () => {
+    const value = typeof getText === 'function' ? getText() : String(getText);
+    let ok = false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(value);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+    text.textContent = ok ? 'Copied' : 'Select and copy';
+    announce(ok ? 'Copied to the clipboard.' : 'Copying is blocked here: select the text and copy it.', true);
+    setTimeout(() => { text.textContent = label; }, 2000);
+  });
+  return button;
+}
+
+/** A <time> showing "5 min ago" with the full date as a tooltip. */
+export function timeAgo(iso, relative, full) {
+  return h('time', { datetime: iso || null, title: full || null, text: relative || '' });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-browser preferences (theme, last visit, dismissed tips). Best effort: storage may be blocked.
+// ---------------------------------------------------------------------------------------------
+
+const PREFS_KEY = 'wse.controlPlane.prefs';
+
+export function getPref(name, fallback = null) {
+  try {
+    const raw = globalThis.localStorage ? globalThis.localStorage.getItem(PREFS_KEY) : null;
+    const prefs = raw ? JSON.parse(raw) : {};
+    return prefs && Object.prototype.hasOwnProperty.call(prefs, name) ? prefs[name] : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function setPref(name, value) {
+  try {
+    const raw = globalThis.localStorage ? globalThis.localStorage.getItem(PREFS_KEY) : null;
+    const prefs = raw ? JSON.parse(raw) : {};
+    const next = prefs && typeof prefs === 'object' ? prefs : {};
+    if (value === null || value === undefined) delete next[name];
+    else next[name] = value;
+    globalThis.localStorage.setItem(PREFS_KEY, JSON.stringify(next));
+  } catch {
+    // private mode or blocked storage: the preference lasts for this page only
   }
 }

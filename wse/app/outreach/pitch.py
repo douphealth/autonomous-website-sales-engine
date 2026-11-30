@@ -37,7 +37,15 @@ from . import guards
 from .calls import queue_call_task, rerender_call_task
 from .channels import OutreachChannel, build_channels
 from .errors import ConfigError, OutreachNotEligible
-from .orchestrator import approve, queue_after_rehearsal, queue_outreach, rerender, reverify_pending, send_due
+from .orchestrator import (
+    approve,
+    not_welcome,
+    queue_after_rehearsal,
+    queue_outreach,
+    rerender,
+    reverify_pending,
+    send_due,
+)
 from .tokens import has_signing_secret
 
 log = logging.getLogger("wse.app.outreach")
@@ -269,7 +277,7 @@ async def pitch_campaign(
         async with session_factory() as session:
             unsent = select(OutreachMessage.id, OutreachMessage.channel).where(
                 OutreachMessage.campaign_id == campaign_id, OutreachMessage.sent_at.is_(None),
-                OutreachMessage.status.in_(RERENDER_STATUSES),
+                OutreachMessage.status.in_(RERENDER_STATUSES), not_welcome(),
                 (OutreachMessage.dry_run.is_(True)) | (OutreachMessage.status == OutreachStatus.BLOCKED))
             stale = (await session.execute(_scoped(unsent, OutreachMessage.lead_id, scope))).all()
         for message_id, channel in stale:

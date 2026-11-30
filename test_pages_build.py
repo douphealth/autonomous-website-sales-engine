@@ -10,6 +10,8 @@ site-shell/ is no longer part of the Pages build; it stays the export root for t
 Direct Upload previews (`python -m wse export-demos`), so its noindex guarantees are checked here
 too.
 """
+from __future__ import annotations
+
 import json
 import os
 import re
@@ -18,6 +20,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 REPO = Path(__file__).resolve().parent
 SHELL = REPO / "site-shell"
@@ -25,10 +28,12 @@ STATIC = REPO / "api" / "static"
 SHELL_FILES = {"404.html", "_headers", "index.html", "robots.txt"}
 UI_FILES = {
     "index.html", "app.css", "app.js", "favicon.svg",
-    "js/api.js", "js/campaign.js", "js/dom.js", "js/helpers.js", "js/lead.js", "js/outreach.js",
+    "js/api.js", "js/autopilot.js", "js/campaign.js", "js/campaigns.js", "js/charts.js", "js/connect.js",
+    "js/dom.js", "js/helpers.js", "js/inbox.js", "js/lead.js", "js/leads.js", "js/outreach.js", "js/overview.js",
+    "js/revenue.js", "js/scale.js", "js/setup.js", "js/system.js", "js/welcome.js", "js/widgets.js",
 }
 PUBLISHED = {("index.html" if f == "index.html" else f"static/{f}") for f in UI_FILES} | {
-    "_headers", "robots.txt", "404.html"}
+    "_headers", "robots.txt", "404.html", "config.json"}
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: http: https:; "
        "connect-src 'self' http: https:; frame-src http: https:; object-src 'none'; base-uri 'none'; "
        "frame-ancestors 'none'")
@@ -40,17 +45,17 @@ def lf(data: bytes) -> bytes:
     return data.replace(CRLF, LF)
 
 
-def tree(root: Path) -> set:
+def tree(root: Path) -> set[str]:
     return {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
 
 
 class ShellContentTests(unittest.TestCase):
     """site-shell/: the export root of the engine's Direct Upload preview project."""
 
-    def test_shell_contains_exactly_the_allowlisted_files(self):
+    def test_shell_contains_exactly_the_allowlisted_files(self) -> None:
         self.assertEqual({p.name for p in SHELL.iterdir()}, SHELL_FILES)
 
-    def test_shell_blocks_indexing_and_loads_nothing_external(self):
+    def test_shell_blocks_indexing_and_loads_nothing_external(self) -> None:
         robots = (SHELL / "robots.txt").read_text(encoding="utf-8")
         self.assertRegex(robots, r"(?m)^User-agent: \*$")
         self.assertRegex(robots, r"(?m)^Disallow: /$")
@@ -67,10 +72,10 @@ class ShellContentTests(unittest.TestCase):
 
 
 class PackageTests(unittest.TestCase):
-    def test_ui_source_is_exactly_the_build_allowlist(self):
+    def test_ui_source_is_exactly_the_build_allowlist(self) -> None:
         self.assertEqual(tree(STATIC), UI_FILES)
 
-    def test_package_json_builds_with_node_only_and_has_no_dependencies(self):
+    def test_package_json_builds_with_node_only_and_has_no_dependencies(self) -> None:
         pkg = json.loads((REPO / "package.json").read_text(encoding="utf-8"))
         self.assertTrue(pkg["private"])
         self.assertEqual(pkg["scripts"], {"build": "node scripts/build-pages.mjs"})
@@ -79,12 +84,12 @@ class PackageTests(unittest.TestCase):
         lock = json.loads((REPO / "package-lock.json").read_text(encoding="utf-8"))
         self.assertEqual(set(lock["packages"]), {""})
 
-    def test_served_files_are_pinned_to_lf_line_endings(self):
+    def test_served_files_are_pinned_to_lf_line_endings(self) -> None:
         attrs = (REPO / ".gitattributes").read_text(encoding="utf-8").splitlines()
         self.assertIn("site-shell/** text eol=lf", attrs)
         self.assertIn("scripts/*.mjs text eol=lf", attrs)
 
-    def test_build_output_is_git_ignored(self):
+    def test_build_output_is_git_ignored(self) -> None:
         ignored = (REPO / ".gitignore").read_text(encoding="utf-8").splitlines()
         self.assertIn("dist/", ignored)
         self.assertIn("node_modules/", ignored)
@@ -92,28 +97,31 @@ class PackageTests(unittest.TestCase):
 
 @unittest.skipUnless(NODE, "node is not installed")
 class NodeBuildTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
         shutil.copytree(REPO / "scripts", self.tmp / "scripts")
         shutil.copytree(STATIC, self.tmp / "api" / "static")
         self.src = self.tmp / "api" / "static"
         self.dist = self.tmp / "dist"
 
-    def tearDown(self):
+    def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def build(self):
-        return subprocess.run([NODE, str(self.tmp / "scripts" / "build-pages.mjs")], cwd=self.tmp,  # noqa: S603
-                              capture_output=True, text=True, timeout=60)
+    def build(self, api_url: str | None = None) -> subprocess.CompletedProcess[str]:
+        env = {k: v for k, v in os.environ.items() if k != "WSE_API_URL"}
+        if api_url is not None:
+            env["WSE_API_URL"] = api_url
+        return subprocess.run([NODE or "node", str(self.tmp / "scripts" / "build-pages.mjs")], cwd=self.tmp,  # noqa: S603
+                              capture_output=True, text=True, timeout=60, env=env)
 
-    def assert_refused(self, fragment=""):
+    def assert_refused(self, fragment: str = "") -> subprocess.CompletedProcess[str]:
         result = self.build()
         self.assertNotEqual(result.returncode, 0, "the build accepted a change it must refuse")
         if fragment:
             self.assertIn(fragment, result.stderr)
         return result
 
-    def edit(self, rel, old, new):
+    def edit(self, rel: str, old: str, new: str) -> None:
         path = self.src / rel
         text = path.read_bytes()
         self.assertIn(old.encode(), text, f"{old!r} not in {rel}")
@@ -121,7 +129,7 @@ class NodeBuildTests(unittest.TestCase):
 
     # ----- what is published -----
 
-    def test_build_publishes_the_ui_at_the_paths_fastapi_serves(self):
+    def test_build_publishes_the_ui_at_the_paths_fastapi_serves(self) -> None:
         self.dist.mkdir()
         (self.dist / "stale.html").write_text("old", encoding="utf-8")
         result = self.build()
@@ -134,7 +142,7 @@ class NodeBuildTests(unittest.TestCase):
         self.assertIn('<script type="module" src="/static/app.js"></script>', index)
         self.assertIn('<meta name="robots" content="noindex, nofollow">', index)
 
-    def test_build_writes_security_headers_robots_and_a_real_404(self):
+    def test_build_writes_security_headers_robots_and_a_real_404(self) -> None:
         result = self.build()
         self.assertEqual(result.returncode, 0, result.stderr)
         headers = (self.dist / "_headers").read_text(encoding="utf-8")
@@ -143,6 +151,8 @@ class NodeBuildTests(unittest.TestCase):
                        "X-Content-Type-Options: nosniff", "Referrer-Policy: no-referrer", "X-Frame-Options: DENY"):
             self.assertRegex(headers, r"(?m)^  " + re.escape(header) + r"$")
         self.assertTrue(all(len(line) <= 2000 for line in headers.splitlines()))
+        # The dashboard reads config.json on every load, so a changed engine address applies at once.
+        self.assertRegex(headers, r"(?m)^/config\.json\n  Cache-Control: no-cache$")
         robots = (self.dist / "robots.txt").read_text(encoding="utf-8")
         self.assertEqual(robots, "User-agent: *\nDisallow: /\n")
         page = (self.dist / "404.html").read_text(encoding="utf-8")
@@ -150,7 +160,7 @@ class NodeBuildTests(unittest.TestCase):
         self.assertIn("Not found", page)
         self.assertNotRegex(page, r"(?i)<script|<style|\sstyle=|(?:src|href)=\"(?:https?:)?//")
 
-    def test_published_files_hold_no_code_data_or_secrets_from_the_repository(self):
+    def test_published_files_hold_no_code_data_or_secrets_from_the_repository(self) -> None:
         result = self.build()
         self.assertEqual(result.returncode, 0, result.stderr)
         for path in self.dist.rglob("*"):
@@ -159,7 +169,7 @@ class NodeBuildTests(unittest.TestCase):
                 text = path.read_text(encoding="utf-8")
                 self.assertNotRegex(text, r"sk_live_|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY")
 
-    def test_build_normalizes_crlf_checkouts(self):
+    def test_build_normalizes_crlf_checkouts(self) -> None:
         for rel in UI_FILES:
             path = self.src / rel
             path.write_bytes(lf(path.read_bytes()).replace(LF, CRLF))
@@ -171,7 +181,7 @@ class NodeBuildTests(unittest.TestCase):
 
     # ----- fail closed -----
 
-    def test_build_fails_closed_on_an_unexpected_file(self):
+    def test_build_fails_closed_on_an_unexpected_file(self) -> None:
         for rel in ("leads.csv", "js/data.json", ".env", "previews/example/index.html"):
             with self.subTest(file=rel):
                 path = self.src / rel
@@ -181,12 +191,12 @@ class NodeBuildTests(unittest.TestCase):
                 self.assertFalse(self.dist.exists())
                 path.unlink()
 
-    def test_build_fails_closed_on_a_missing_file(self):
+    def test_build_fails_closed_on_a_missing_file(self) -> None:
         (self.src / "js" / "helpers.js").unlink()
         self.assert_refused("missing file")
         self.assertFalse(self.dist.exists())
 
-    def test_build_fails_closed_on_a_symlink(self):
+    def test_build_fails_closed_on_a_symlink(self) -> None:
         target = self.tmp / "secret.txt"
         target.write_text("token", encoding="utf-8")
         link = self.src / "app.css"
@@ -197,7 +207,7 @@ class NodeBuildTests(unittest.TestCase):
             self.skipTest("symlinks are not available here")
         self.assert_refused("symbolic link")
 
-    def test_build_fails_closed_when_the_ui_could_be_indexed_or_load_external_content(self):
+    def test_build_fails_closed_when_the_ui_could_be_indexed_or_load_external_content(self) -> None:
         cases = [
             ("index.html", 'content="noindex, nofollow"', 'content="index, follow"', "noindex"),
             ("index.html", "<body>", '<body><img src="https://tracker.example/p.gif">', "external"),
@@ -207,7 +217,8 @@ class NodeBuildTests(unittest.TestCase):
             ("app.css", ":root {", "@import url(https://fonts.example/x.css);\n:root {", "external"),
             ("js/dom.js", "export function clear(el) {", "export function clear(el) {\n  el.innerHTML = '';",
              "sink"),
-            ("app.js", "wire();\nboot();", "wire();\nboot();\nfetch('https://collector.example/x');", "external"),
+            ("app.js", "wire();\nconnect.boot();", "wire();\nconnect.boot();\nfetch('https://collector.example/x');",
+             "external"),
             # A fake key, split in the source so the repository secret scan (tests.yml) does not flag it.
             ("js/helpers.js", "export function isId",
              "const k = '" + "sk_" + "live_abcdefghijklmnop';\nexport function isId", "secret"),
@@ -226,6 +237,43 @@ class NodeBuildTests(unittest.TestCase):
                     path.write_bytes(original)
         result = self.build()   # and the unmodified UI still builds
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    # ----- config.json: the engine address the deployment presets -----
+
+    def config(self, api_url: str | None = None) -> tuple[Any, subprocess.CompletedProcess[str]]:
+        result = self.build(api_url)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads((self.dist / "config.json").read_text(encoding="utf-8")), result
+
+    def test_config_json_is_empty_without_wse_api_url(self) -> None:
+        for value in (None, "", "   "):
+            with self.subTest(value=value):
+                config, result = self.config(value)
+                self.assertEqual(config, {"api_url": ""})
+                self.assertNotIn("ignored", result.stderr)
+
+    def test_config_json_presets_an_https_origin(self) -> None:
+        cases = {
+            "https://engine.example.com": "https://engine.example.com",
+            "https://engine.example.com/": "https://engine.example.com",
+            " https://Engine.Example.com:8443/ ": "https://engine.example.com:8443",
+            "http://localhost:8000": "http://localhost:8000",
+            "http://127.0.0.1:8000/": "http://127.0.0.1:8000",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                config, _ = self.config(raw)
+                self.assertEqual(config, {"api_url": expected})
+
+    def test_config_json_refuses_insecure_or_odd_addresses(self) -> None:
+        for raw in ("http://engine.example.com", "ftp://engine.example.com", "javascript:alert(1)",
+                    "https://user:pass@engine.example.com", "https://engine.example.com/api",
+                    "https://engine.example.com/?x=1", "https://engine.example.com/#x", "engine.example.com",
+                    "http://192.168.1.20:8000", "not a url"):
+            with self.subTest(raw=raw):
+                config, result = self.config(raw)
+                self.assertEqual(config, {"api_url": ""})
+                self.assertIn("WSE_API_URL ignored", result.stderr)
 
 
 if __name__ == "__main__":

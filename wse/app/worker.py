@@ -12,6 +12,14 @@
 Retry semantics match :class:`~wse.app.queue.InProcessQueue`: a failing job is retried up to
 ``MAX_RETRIES`` times with jittered exponential backoff, and :class:`~wse.app.queue.PermanentJobError`
 fails it at once.
+
+Settings changed in the dashboard reach this process without a restart: the worker reads the environment once at
+startup, and every ``campaign_run``, ``preview_rebuild`` and ``scheduler_tick`` job layers the dashboard's values
+(stored in the database) on top when it starts (:func:`wse.app.settings_store.effective_settings`). The scheduler
+tick also runs the autopilot and the daily SQLite backup. Secrets saved from the dashboard are decrypted with
+SECRET_KEY or ``<WSE_DATA_DIR>/secret.key``: a worker on another machine or container needs the same SECRET_KEY.
+Tuning values read at startup (``WORKER_CONCURRENCY``, ``MAX_RETRIES``, ``SCHEDULER_INTERVAL_S``, ``REDIS_URL``,
+``DATABASE_URL``) are not dashboard settings and still need a restart.
 """
 from __future__ import annotations
 
@@ -222,8 +230,21 @@ async def _close_verify_clients() -> None:
         await aclose_shared()
 
 
+#: Libraries that log every outbound request URL at INFO (httpx) or connection details at DEBUG (httpcore). Those
+#: URLs can be capabilities (the alert link) or name businesses (search queries, enrichment lookups), so the
+#: worker's INFO logging never shows them.
+QUIET_LOGGERS = ("httpx", "httpcore")
+
+
+def configure_logging(level: int = logging.INFO) -> None:
+    """The worker's log format at ``level``, with the HTTP client libraries held at WARNING."""
+    logging.basicConfig(level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    for name in QUIET_LOGGERS:
+        logging.getLogger(name).setLevel(max(level, logging.WARNING))
+
+
 def main() -> int:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    configure_logging()
     settings = get_settings()
     if settings.redis_url:
         from arq.worker import run_worker

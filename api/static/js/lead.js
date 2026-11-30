@@ -4,7 +4,15 @@
 import {
   compactDetail, formatCount, formatDateTime, formatUSD, humanize, previewFrameUrl, relativeTime, safeHttpUrl, telHref,
 } from './helpers.js';
-import { append, byId, clear, emptyState, extLink, h, icon, kvList, pill, toast, withBusy } from './dom.js';
+import { append, byId, clear, confirmDialog, emptyState, extLink, h, icon, kvList, pill, toast, withBusy } from './dom.js';
+
+/** [outcome, button label, button class] for POST /api/leads/{id}/reply-outcome. */
+const REPLY_OUTCOMES = [
+  ['handled', 'I answered them', 'btn'],
+  ['won', 'They bought', 'btn btn--primary'],
+  ['not_interested', 'Not interested', 'btn btn--ghost'],
+  ['opted_out', 'They asked to stop', 'btn btn--danger-ghost'],
+];
 
 function section(title, ...children) {
   return h('section', { class: 'ld-section' }, h('h3', { class: 'ld-section__title', text: title }), ...children);
@@ -133,7 +141,7 @@ export class LeadDialog {
     const side = h('div', { class: 'ld-side' },
       this.previewSection(lead, previews),
       this.messagesSection(Array.isArray(data.messages) ? data.messages : []),
-      this.conversionsSection(Array.isArray(data.conversions) ? data.conversions : []));
+      this.conversionsSection(Array.isArray(data.conversions) ? data.conversions : [], lead));
     clear(byId('ld-body')).append(h('div', { class: 'ld-grid' }, main, side));
   }
 
@@ -256,7 +264,7 @@ export class LeadDialog {
   }
 
   timelineSection(transitions) {
-    if (!transitions.length) return section('State timeline', h('p', { class: 'muted', text: 'No state changes recorded.' }));
+    if (!transitions.length) return section('History', h('p', { class: 'muted', text: 'Nothing has happened to this business yet.' }));
     const list = h('ol', { class: 'timeline' });
     for (const t of transitions) {
       const detail = compactDetail(t.detail);
@@ -265,11 +273,12 @@ export class LeadDialog {
         h('div', { class: 'timeline__body' },
           h('p', { class: 'timeline__move' }, t.from_state ? pill(t.from_state) : h('span', { class: 'muted', text: 'New' }),
             h('span', { class: 'timeline__arrow', 'aria-label': 'to', text: '→' }), pill(t.to_state)),
-          h('p', { class: 'timeline__reason' }, h('strong', { title: t.reason_code || null, text: humanize(t.reason_code) || 'No reason code' }),
-            h('time', { class: 'muted', datetime: t.at || null, text: ` · ${formatDateTime(t.at)}` })),
+          h('p', { class: 'timeline__reason' },
+            t.reason_code ? h('strong', { title: t.reason_code, text: humanize(t.reason_code) }) : null,
+            h('time', { class: 'muted', datetime: t.at || null, text: t.reason_code ? ` · ${formatDateTime(t.at)}` : formatDateTime(t.at) })),
           detail ? h('p', { class: 'timeline__detail', text: detail }) : null)));
     }
-    return section('State timeline', list);
+    return section('History', list);
   }
 
   evidenceSection(evidence) {
@@ -311,12 +320,95 @@ export class LeadDialog {
     return section(`Messages (${formatCount(messages.length)})`, list);
   }
 
-  conversionsSection(conversions) {
-    if (!conversions.length) return section('Conversions', h('p', { class: 'muted', text: 'No replies, intents or payments yet.' }));
-    return section('Conversions', h('ul', { class: 'mini-log' }, conversions.map((c) => h('li', { class: 'mini-log__item' },
+  conversionsSection(conversions, lead) {
+    const optOut = lead.state === 'DISQUALIFIED' && lead.reason_code === 'OPTED_OUT' ? null
+      : h('div', { class: 'ld-actions' }, h('button', { class: 'btn btn--sm btn--danger-ghost', type: 'button',
+        onclick: (e) => this.optOut(lead, e.currentTarget) }, 'Do not contact this business'));
+    if (!conversions.length) {
+      return section('Conversions', h('p', { class: 'muted', text: 'No replies, intents or payments yet.' }), optOut);
+    }
+    const paid = conversions.some((c) => c.kind === 'PAYMENT');
+    // A reply waits in the inbox until the owner says what came of it.
+    const replied = lead.state === 'REPLIED' ? h('div', { class: 'alert alert--info' }, icon('mail'),
+      h('div', null, h('p', { class: 'alert__title', text: 'They replied: what happened next?' }),
+        h('p', { text: lead.email ? `Answer them from your own email (${lead.email}), then record the outcome here so it leaves your inbox.`
+          : 'Answer them, then record the outcome here so it leaves your inbox.' }),
+        h('div', { class: 'ld-actions' }, REPLY_OUTCOMES.map(([outcome, label, cls]) => h('button', {
+          class: `${cls} btn--sm`, type: 'button', onclick: (e) => this.recordReply(lead, outcome, label, e.currentTarget),
+        }, label))))) : null;
+    const deliver = paid ? h('div', { class: 'alert alert--ok' }, icon('package'),
+      h('div', null, h('p', { class: 'alert__title', text: 'This business paid: deliver their website' }),
+        h('p', { text: 'When their site is live, mark it delivered so it leaves your inbox.' }),
+        h('div', { class: 'ld-actions' }, h('button', { class: 'btn btn--sm', type: 'button', onclick: (e) => this.markDelivered(lead, e.currentTarget) },
+          icon('check'), 'Mark website delivered')))) : null;
+    return section('Conversions', deliver, replied, h('ul', { class: 'mini-log' }, conversions.map((c) => h('li', { class: 'mini-log__item' },
       h('div', { class: 'mini-log__head' }, h('strong', { text: humanize(c.kind) }),
         c.intent ? pill(c.intent, humanize(c.intent), 'info') : null,
-        h('span', { class: 'muted', text: `${humanize(c.source)} · ${formatDateTime(c.created_at)}` }))))));
+        h('span', { class: 'muted', text: `${humanize(c.source)} · ${formatDateTime(c.created_at)}` })),
+      typeof c.text === 'string' && c.text.trim()
+        ? h('blockquote', { class: 'prose-pre', text: c.text.trim().slice(0, 2000) }) : null))), optOut);
+  }
+
+  async recordReply(lead, outcome, label, button) {
+    if (outcome === 'opted_out' || outcome === 'not_interested') {
+      const ok = await confirmDialog({
+        title: `Record “${label}”?`,
+        body: outcome === 'opted_out'
+          ? `${lead.name || 'This business'} is added to your do-not-contact list and never contacted again.`
+          : `${lead.name || 'This business'} is not pitched again.`,
+        confirmLabel: label,
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
+    await withBusy(button, async () => {
+      try {
+        await this.api.replyOutcome(lead.id, outcome);
+        toast(`Recorded: ${label}.`, 'ok');
+        this.app.refreshAttention();
+        this.load();
+      } catch (err) {
+        toast(err.message, 'danger');
+      }
+    });
+  }
+
+  async optOut(lead, button) {
+    const ok = await confirmDialog({
+      title: 'Never contact this business again?',
+      body: `Use this when ${lead.name || 'they'} asked you to stop (by email, phone or in person). Their email address and phone number are added to your do-not-contact list, and any queued messages are cancelled. This cannot be undone from the dashboard.`,
+      confirmLabel: 'Do not contact',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    await withBusy(button, async () => {
+      try {
+        await this.api.optOut(lead.id);
+        toast('Added to your do-not-contact list.', 'ok');
+        this.app.refreshAttention();
+        this.load();
+      } catch (err) {
+        toast(err.message, 'danger');
+      }
+    });
+  }
+
+  async markDelivered(lead, button) {
+    const ok = await confirmDialog({
+      title: 'Mark the website as delivered?',
+      body: `This closes the “deliver their website” reminder for ${lead.name || 'this business'}.`,
+      confirmLabel: 'Mark delivered',
+    });
+    if (!ok) return;
+    await withBusy(button, async () => {
+      try {
+        await this.api.markDelivered(lead.id);
+        toast('Marked as delivered.', 'ok');
+        this.app.refreshAttention();
+      } catch (err) {
+        toast(err.message, 'danger');
+      }
+    });
   }
 
   async rebuild(lead, button) {

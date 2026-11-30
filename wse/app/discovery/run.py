@@ -159,6 +159,8 @@ class DiscoveryReport:
     unchanged: int = 0
     #: Live businesses not added because ``max_leads`` was reached.
     capped: int = 0
+    #: Businesses skipped because an earlier campaign already handled them (``skip_known`` runs only).
+    known: int = 0
     #: Businesses not stored, by cause (``transient_only``: known only to a source whose content may not be stored).
     not_stored: Counter[str] = field(default_factory=Counter)
     #: Leads moved to DISQUALIFIED in this run, by reason (liveness, HAS_WEBSITE, DUPLICATE).
@@ -508,6 +510,36 @@ class _Index:
         return list(found.values())
 
 
+#: Earlier leads that do not make a business "known": nothing could be confirmed for them then (no web-search key,
+#: a network failure), so a later campaign may check them again.
+RECHECK_REASONS = frozenset({ReasonCode.LOW_CONFIDENCE.value, ReasonCode.UNRESOLVED.value})
+#: How far outside the campaign's box an earlier lead may lie and still be matched (degrees; about 1 km).
+_KNOWN_MARGIN_DEG = 0.01
+
+
+async def known_business_keys(session: AsyncSession, campaign_id: str, profession: str | None,
+                              bbox: Sequence[float]) -> set[str]:
+    """Identity keys (dedupe key and every ``src:<source>:<id>`` key) of the leads earlier campaigns of the same
+    trade hold inside ``bbox``, except leads that ended unconfirmed (:data:`RECHECK_REASONS`). Bounded by the box."""
+    min_lon, min_lat, max_lon, max_lat = (float(v) for v in bbox)
+    stmt = (select(BusinessLead.dedupe_key, BusinessLead.provenance, BusinessLead.state, BusinessLead.reason_code)
+            .join(Campaign, Campaign.id == BusinessLead.campaign_id)
+            .where(BusinessLead.campaign_id != campaign_id,
+                   BusinessLead.lat.between(min_lat - _KNOWN_MARGIN_DEG, max_lat + _KNOWN_MARGIN_DEG),
+                   BusinessLead.lon.between(min_lon - _KNOWN_MARGIN_DEG, max_lon + _KNOWN_MARGIN_DEG)))
+    if profession:
+        stmt = stmt.where(Campaign.profession == profession)
+    keys: set[str] = set()
+    for dedupe_key, provenance, state, reason in await session.execute(stmt):
+        if LeadState(state) == LeadState.DISQUALIFIED and (reason or "") in RECHECK_REASONS:
+            continue
+        keys.add(str(dedupe_key))
+        extra = (provenance or {}).get("keys") if isinstance(provenance, Mapping) else None
+        if isinstance(extra, list):
+            keys.update(str(k) for k in extra)
+    return keys
+
+
 def _gate(plan: _Plan, lead: BusinessLead) -> tuple[ReasonCode, dict[str, Any]] | None:
     """The reason (and transition detail) for disqualifying ``lead``, or None."""
     verdict = plan.verdict
@@ -531,13 +563,17 @@ async def run_discovery(
     adapters: Sequence[DiscoveryAdapter] | None = None,
     client: httpx.AsyncClient | None = None,
     now: datetime | None = None,
+    skip_known: bool = False,
 ) -> DiscoveryReport:
     """Discover the campaign's businesses, upsert them and apply the gates (see the module docstring).
 
     ``adapters`` replaces :func:`default_adapters` (tests, or a caller choosing sources); ``client`` is
-    used for geocoding and the default adapters. Raises :class:`~wse.app.geocoding.GeocodeError` for an
-    unusable region, :class:`DiscoveryError` when no source is enabled or every source failed, and
-    ``ValueError``/``KeyError`` for bad campaign limits or an unknown profession.
+    used for geocoding and the default adapters. ``skip_known`` (autopilot campaigns, which re-run a region and
+    trade every ``refresh_days``) leaves out businesses that an earlier campaign of the same trade already holds
+    (:func:`known_business_keys`): they are not verified, previewed or pitched again and do not count towards
+    ``max_leads`` (``report.known``). Raises :class:`~wse.app.geocoding.GeocodeError` for an unusable region,
+    :class:`DiscoveryError` when no source is enabled or every source failed, and ``ValueError``/``KeyError`` for
+    bad campaign limits or an unknown profession.
     """
     started = time.monotonic()
     now = now or utcnow()
@@ -586,6 +622,8 @@ async def run_discovery(
     existing = (await session.scalars(select(BusinessLead).where(BusinessLead.campaign_id == campaign_id))).all()
     index = _Index(existing)
     live_count = sum(1 for lead in existing if lead.state != LeadState.DISQUALIFIED)
+    known = (await known_business_keys(session, campaign_id, profession.profession, bbox)
+             if skip_known else set())
 
     plans: list[_Plan] = []
     duplicates: list[tuple[BusinessLead, BusinessLead]] = []
@@ -594,6 +632,9 @@ async def run_discovery(
         verdict = liveness.assess(item)
         keys = (item.dedupe_key, *sorted(item.keys))
         found = index.matches(keys)
+        if not found and known and any(key in known for key in keys):
+            report.known += 1
+            continue
         if found:
             lead = _survivor(found)
             change = _Change()
@@ -688,5 +729,5 @@ async def run_discovery(
     return report
 
 
-__all__ = ["CLAIMED_STATES", "DiscoveryReport", "GATED_STATES", "PROGRESS", "REVIEW_STATES", "SourceReport",
-           "default_adapters", "make_slug", "run_discovery"]
+__all__ = ["CLAIMED_STATES", "DiscoveryReport", "GATED_STATES", "PROGRESS", "RECHECK_REASONS", "REVIEW_STATES",
+           "SourceReport", "default_adapters", "known_business_keys", "make_slug", "run_discovery"]

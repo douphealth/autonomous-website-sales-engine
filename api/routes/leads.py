@@ -1,20 +1,33 @@
-"""Lead routes: ``GET /api/leads/{id}`` and ``POST /api/leads/{id}/rebuild-preview``."""
+"""Lead routes: ``GET /api/leads/{id}`` (with what the prospect wrote in each reply),
+``POST /api/leads/{id}/rebuild-preview``, ``POST /api/leads/{id}/reply-outcome`` (what came of a reply: closes its
+inbox item) and ``POST /api/leads/{id}/opt-out`` (an unsubscribe request received by hand)."""
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 
-from wse.app.models import BusinessLead, ConversionEvent, LeadTransition, OutreachMessage, PreviewSite
+from wse.app.models import (
+    AppEvent,
+    BusinessLead,
+    ConversionEvent,
+    ConversionKind,
+    LeadTransition,
+    OutreachMessage,
+    PreviewSite,
+)
 from wse.app.models import VerificationEvidence as Evidence
+from wse.app.outreach.manual import OutcomeNotAllowed, record_opt_out, record_reply_outcome
 from wse.app.pipeline import enqueue_rebuild
 from wse.app.previews.build import BUILDABLE, REBUILD_ONLY
 from wse.app.previews.suppression import suppression_kind
 from wse.app.states import LeadState
 
 from ..auth import require_api
-from ..schemas import LeadDetail, QueuedOut
+from ..schemas import LeadActionOut, LeadDetail, OptOutIn, QueuedOut, ReplyOutcomeIn
 from ..serialize import (
     latest_previews,
     lead_detail_out,
@@ -65,9 +78,67 @@ async def lead_detail(lead_id: str, state: StateDep, session: SessionDep) -> dic
                       "screenshot_mobile_url": screenshot_url(p, "mobile", settings, data_dir),
                       "created_at": p.created_at} for p in previews],
         "messages": [message_out(m, lead.name) for m in messages],
-        "conversions": [{"kind": str(c.kind), "intent": c.intent, "source": c.source, "created_at": c.created_at}
-                        for c in conversions],
+        "conversions": [{"kind": str(c.kind), "intent": c.intent, "source": c.source, "created_at": c.created_at,
+                         "text": _said(c)} for c in conversions],
     }
+
+
+_SPACES = re.compile(r"\s+")
+#: How much of a reply the lead detail shows.
+REPLY_TEXT_MAX = 1000
+
+
+def _said(event: ConversionEvent) -> str | None:
+    """What the prospect wrote (replies, intents, opt-outs: their own text, quoted history already removed when it
+    was stored) or the owner's note for an outcome recorded by hand; None otherwise."""
+    if ConversionKind(event.kind) not in (ConversionKind.REPLY, ConversionKind.INTENT, ConversionKind.OPT_OUT,
+                                          ConversionKind.PAYMENT):
+        return None
+    payload = event.payload if isinstance(event.payload, Mapping) else {}
+    raw = payload.get("text") if ConversionKind(event.kind) != ConversionKind.PAYMENT else None
+    if not isinstance(raw, str) or not raw.strip():
+        raw = payload.get("note")
+    if not isinstance(raw, str):
+        return None
+    flat = _SPACES.sub(" ", raw).strip()
+    if not flat:
+        return None
+    return flat if len(flat) <= REPLY_TEXT_MAX else flat[:REPLY_TEXT_MAX - 3].rstrip() + "..."
+
+
+@router.post("/leads/{lead_id}/reply-outcome", response_model=LeadActionOut,
+             responses={409: {"description": "the outcome does not fit the lead's state"}})
+async def reply_outcome(lead_id: str, body: ReplyOutcomeIn, session: SessionDep) -> dict[str, Any]:
+    """Record what came of a reply (closes its inbox item): ``handled`` (you answered; waiting for them),
+    ``won`` (bought outside Stripe), ``not_interested`` or ``opted_out``. Idempotent."""
+    lead = await session.get(BusinessLead, lead_id)
+    if lead is None:
+        raise HTTPException(404, "lead not found")
+    try:
+        result = await record_reply_outcome(session, lead, body.outcome, note=body.note)
+    except OutcomeNotAllowed as exc:
+        await session.rollback()
+        raise HTTPException(409, str(exc)) from None
+    if result.changed:
+        session.add(AppEvent(source="audit", kind="reply_outcome", keys=[body.outcome], campaign_id=lead.campaign_id,
+                             message=f"A reply outcome was recorded: {body.outcome} (by dashboard)"))
+    await session.commit()
+    return {"ok": True, "state": result.state, "changed": result.changed, "suppressed": result.suppressed}
+
+
+@router.post("/leads/{lead_id}/opt-out", response_model=LeadActionOut)
+async def opt_out(lead_id: str, session: SessionDep, body: OptOutIn | None = None) -> dict[str, Any]:
+    """Record an unsubscribe request you received by hand (a reply in your inbox, a call): the business is never
+    contacted again. Works in any state; idempotent."""
+    lead = await session.get(BusinessLead, lead_id)
+    if lead is None:
+        raise HTTPException(404, "lead not found")
+    result = await record_opt_out(session, lead, note=body.note if body is not None else None)
+    if result.changed:
+        session.add(AppEvent(source="audit", kind="opt_out", keys=["opt_out"], campaign_id=lead.campaign_id,
+                             message="An unsubscribe request was recorded (by dashboard)"))
+    await session.commit()
+    return {"ok": True, "state": result.state, "changed": result.changed, "suppressed": result.suppressed}
 
 
 @router.post("/leads/{lead_id}/rebuild-preview", response_model=QueuedOut)

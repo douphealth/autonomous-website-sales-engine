@@ -53,6 +53,7 @@ from ...sales.payments import WEBHOOK_TOLERANCE_S, verify_signature
 from ...sitegen.content import display_name
 from ...text import phone_key
 from ...verify.page import parse as parse_html
+from ..alerts import Alert, notify_after_commit
 from ..models import BusinessLead, Channel, ConversionEvent, ConversionKind, OutreachMessage, SuppressionKind
 from ..settings import Settings
 from ..states import LeadState, ReasonCode, can_transition, is_terminal, transition
@@ -449,6 +450,10 @@ async def process_reply(session: AsyncSession, reply: InboundReply, settings: Se
         if can_transition(lead.state, LeadState.REPLIED):
             reason = ReasonCode.REPLY_INTERESTED if intent == ReplyIntent.INTERESTED else ReasonCode.REPLY_QUESTIONS
             moved = await transition(session, lead, LeadState.REPLIED, reason, detail={"event": external_id})
+    mood = {ReplyIntent.INTERESTED: "is interested", ReplyIntent.QUESTIONS: "has questions"}.get(intent, "replied")
+    notify_after_commit(session, settings, Alert(
+        "reply", f"New reply from {lead.name}"[:200],
+        f"{lead.name} {mood}. Open the dashboard to read the reply and answer it from your inbox."))
     return ReplyResult(kind="reply", intent=intent, lead_id=lead.id, event_id=event.id, lead_moved=moved,
                        cancelled=cancelled, needs_review=intent == ReplyIntent.OTHER or review, classifier=classifier)
 

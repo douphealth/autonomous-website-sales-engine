@@ -4,13 +4,16 @@ Values come from the process environment layered over an optional ``.env`` file 
 repository root (the environment wins). Secrets never appear in ``repr()``; use
 :meth:`Settings.redacted` for a loggable view. ``DRY_RUN`` and ``REQUIRE_APPROVAL`` default to
 true, so nothing leaves the machine unless the operator turns them off explicitly.
+
+The owner can also change the settings in :data:`DASHBOARD_KEYS` from the dashboard; those values live in the
+database and are layered on top of these (see :mod:`wse.app.settings_store`).
 """
 from __future__ import annotations
 
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
@@ -29,12 +32,13 @@ DEFAULT_USER_AGENT = "wse-campaign-app/1.0 (self-hosted)"
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"0", "false", "no", "off"})
 
-#: Attributes whose values are credentials (hidden from repr, masked by ``redacted``).
+#: Attributes whose values are credentials (hidden from repr, masked by ``redacted``). ALERT_WEBHOOK_URL counts as
+#: one: chat and push webhook URLs (Slack, Discord, ntfy topics) are bearer capabilities.
 SECRET_FIELDS = frozenset({
     "google_places_api_key", "serper_api_key", "brave_api_key", "openai_api_key", "anthropic_api_key",
     "hunter_api_key", "apollo_api_key", "resend_api_key", "twilio_account_sid", "twilio_auth_token",
     "smtp_password", "stripe_secret_key", "stripe_webhook_secret", "cloudflare_api_token",
-    "reply_webhook_secret", "api_token",
+    "reply_webhook_secret", "api_token", "alert_webhook_url", "secret_key",
 })
 #: Attributes holding URLs that may embed a password (hidden from repr, password masked by ``redacted``).
 URL_WITH_CREDENTIALS_FIELDS = frozenset({"database_url", "redis_url"})
@@ -57,6 +61,23 @@ def check_api_token(value: str | None) -> str | None:
     if len(value) < API_TOKEN_MIN_LENGTH or len(set(value)) < API_TOKEN_MIN_DISTINCT:
         raise ValueError(f"API_TOKEN is too easy to guess (use at least {API_TOKEN_RECOMMENDED_LENGTH} random "
                          f"characters; {API_TOKEN_MIN_LENGTH} is the minimum); {_TOKEN_ADVICE}")
+    return value
+
+
+SECRET_KEY_MIN_LENGTH = 16
+SECRET_KEY_MIN_DISTINCT = 8
+
+
+def check_secret_key(value: str | None) -> str | None:
+    """``SECRET_KEY`` as configured, or ``ValueError`` (naming the variable, never echoing the value) for a value
+    too short or repetitive to protect the dashboard-saved secrets it encrypts."""
+    if value is None:
+        return None
+    if any(ch.isspace() for ch in value):
+        raise ValueError(f"SECRET_KEY must not contain whitespace; {_TOKEN_ADVICE}")
+    if len(value) < SECRET_KEY_MIN_LENGTH or len(set(value)) < SECRET_KEY_MIN_DISTINCT:
+        raise ValueError(f"SECRET_KEY is too easy to guess (use at least {API_TOKEN_RECOMMENDED_LENGTH} random "
+                         f"characters; {SECRET_KEY_MIN_LENGTH} is the minimum); {_TOKEN_ADVICE}")
     return value
 
 
@@ -118,6 +139,10 @@ class Settings:
     api_token: str | None = _secret()
     cors_origins: tuple[str, ...] = ()
     scheduler_interval_s: float = 60.0
+    # Phase 7: the owner's alert channel (a JSON POST per event; a secret, like any webhook URL) and the key that
+    # encrypts secrets saved from the dashboard (unset: a key file in the data directory).
+    alert_webhook_url: str | None = _secret()
+    secret_key: str | None = _secret()
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None, *, dotenv_path: str | Path | None = None) -> Settings:
@@ -195,6 +220,10 @@ class Settings:
             api_token=check_api_token(r.opt("API_TOKEN")),
             cors_origins=r.origins("CORS_ORIGINS"),
             scheduler_interval_s=r.number("SCHEDULER_INTERVAL_S", 60.0, minimum=0.05),
+            # Not format-checked here (a bad value only disables alerts, and the error must never echo it); the
+            # dashboard refuses anything but an http(s) URL.
+            alert_webhook_url=r.opt("ALERT_WEBHOOK_URL"),
+            secret_key=check_secret_key(r.opt("SECRET_KEY")),
         )
 
     @property
@@ -396,6 +425,78 @@ class _Reader:
             if origin not in out:
                 out.append(origin)
         return tuple(out)
+
+
+# ------------------------------------------------------------------------------------------------ dashboard values
+#: Settings the owner may change from the dashboard (``PATCH /api/settings``): env-style name -> attribute. Left out
+#: on purpose: DATABASE_URL, REDIS_URL, API_TOKEN, CORS_ORIGINS and SECRET_KEY (:data:`LOCKED_KEYS`: a wrong value
+#: could lock the owner out of the dashboard, or needs a restart) and the tuning knobs (concurrency, timeouts).
+DASHBOARD_KEYS: Mapping[str, str] = {
+    name: name.lower() for name in (
+        "OPERATOR_BUSINESS_NAME", "OPERATOR_SENDER_NAME", "OPERATOR_POSTAL_ADDRESS", "OPERATOR_REPLY_EMAIL",
+        "PUBLIC_BASE_URL", "PREVIEW_BASE_URL", "DRY_RUN", "REQUIRE_APPROVAL", "DAILY_SEND_CAP", "CAL_BOOKING_URL",
+        "STRIPE_PAYMENT_LINK", "LLM_PROVIDER", "LLM_MODEL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER",
+        "SMTP_PASSWORD", "RESEND_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY", "GOOGLE_PLACES_API_KEY",
+        "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HUNTER_API_KEY", "APOLLO_API_KEY", "STRIPE_SECRET_KEY",
+        "STRIPE_WEBHOOK_SECRET", "REPLY_WEBHOOK_SECRET", "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN",
+        "TWILIO_FROM_NUMBER", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "ALERT_WEBHOOK_URL",
+    )
+}
+#: Dashboard values that are write-only: encrypted at rest, never returned by the API, never logged.
+DASHBOARD_SECRET_KEYS = frozenset({
+    "SMTP_PASSWORD", "RESEND_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY", "GOOGLE_PLACES_API_KEY", "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY", "HUNTER_API_KEY", "APOLLO_API_KEY", "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET",
+    "REPLY_WEBHOOK_SECRET", "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM_NUMBER", "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_ACCOUNT_ID", "ALERT_WEBHOOK_URL",
+})
+#: Never editable from the dashboard (a PATCH naming one is refused with 422).
+LOCKED_KEYS = frozenset({"DATABASE_URL", "REDIS_URL", "API_TOKEN", "CORS_ORIGINS", "SECRET_KEY"})
+#: Longest value the dashboard stores for one setting.
+DASHBOARD_VALUE_MAX = 2000
+
+
+def parse_dashboard_value(key: str, raw: str) -> Any:
+    """Parse one dashboard value with the same rules :meth:`Settings.from_env` applies to the variable ``key``.
+    Raises ``KeyError`` for a key the dashboard may not set and ``ValueError`` (naming the key, never echoing a
+    secret) for a value that does not parse."""
+    if key not in DASHBOARD_KEYS:
+        raise KeyError(key)
+    r = _Reader({key: raw})
+    if key in ("DRY_RUN", "REQUIRE_APPROVAL"):
+        return r.boolean(key, True)
+    if key == "DAILY_SEND_CAP":
+        return r.integer(key, 25, minimum=0, maximum=100_000)
+    if key == "SMTP_PORT":
+        return r.integer(key, 587, minimum=1, maximum=65535)
+    if key == "PUBLIC_BASE_URL":
+        return r.url(key, "http://localhost:8000").rstrip("/")
+    if key == "PREVIEW_BASE_URL":
+        return r.url(key, "http://localhost:8000/preview/")
+    if key == "LLM_PROVIDER":
+        value = (r.opt(key) or "auto").lower()
+        if value not in LLM_PROVIDERS:
+            raise ValueError(f"LLM_PROVIDER must be one of {', '.join(LLM_PROVIDERS)}")
+        return value
+    return r.opt(key)
+
+
+def apply_dashboard_values(base: Settings, values: Mapping[str, str]) -> Settings:
+    """``base`` with the dashboard's values on top (the dashboard wins). Empty values are skipped (unset, as in
+    ``.env``). A PUBLIC_BASE_URL from the dashboard also moves PREVIEW_BASE_URL when ``base`` derived it from its
+    own PUBLIC_BASE_URL (``PUBLIC_BASE_URL + "/preview/"``, the from_env default). Raises like
+    :func:`parse_dashboard_value`."""
+    changes: dict[str, Any] = {}
+    for key, raw in values.items():
+        if raw is None or not str(raw).strip():
+            continue
+        changes[DASHBOARD_KEYS[key]] = parse_dashboard_value(key, str(raw))
+    if not changes:
+        return base
+    public = changes.get("public_base_url")
+    if (isinstance(public, str) and "preview_base_url" not in changes
+            and base.preview_base_url == base.public_base_url.rstrip("/") + "/preview/"):
+        changes["preview_base_url"] = public + "/preview/"
+    return replace(base, **changes)
 
 
 @lru_cache(maxsize=1)

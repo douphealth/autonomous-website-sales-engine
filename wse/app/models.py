@@ -145,6 +145,9 @@ class ConversionKind(StrEnum):
     PAYMENT = "PAYMENT"
     OPT_OUT = "OPT_OUT"
     BOUNCE = "BOUNCE"
+    #: The owner marked a paying customer's website delivered (``POST /api/leads/{id}/delivered``; one per lead,
+    #: ``external_id = "delivered:<lead id>"``). Stored as a string, so adding it changed no DDL.
+    DELIVERED = "DELIVERED"
 
 
 class SuppressionKind(StrEnum):
@@ -392,9 +395,68 @@ class GeocodeCache(Base):
     fetched_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)
 
 
+# ------------------------------------------------------------------------------------------------ phase 7
+class AppSetting(Base):
+    """A setting the owner changed from the dashboard (``key`` is the env-style name). Secret values are stored
+    Fernet-encrypted (:mod:`wse.app.settings_store`) and are never returned by the API."""
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    is_secret: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)
+
+
+class SystemState(Base):
+    """Small named state documents: ``autopilot`` (the owner's autopilot configuration), ``autopilot_runtime``
+    (tick bookkeeping; ``version`` is its compare-and-set lock), ``scheduler`` and ``backups``."""
+
+    __tablename__ = "system_state"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)
+
+
+class AppEvent(Base):
+    """Append-only log of the app's own events: autopilot history (``source="autopilot"``), audit rows for
+    dashboard changes (``source="audit"``: the changed keys only, never values), recent errors
+    (``source="error"``: secret-free, no business names) and backups (``source="backup"``)."""
+
+    __tablename__ = "app_events"
+    __table_args__ = (Index("ix_app_events_source_at", "source", "at"),)
+
+    id: Mapped[str] = _id_column()
+    at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    message: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    campaign_id: Mapped[str | None] = mapped_column(ForeignKey("campaigns.id", ondelete="SET NULL"))
+    keys: Mapped[list[str]] = mapped_column(JSON, nullable=False, default=list)
+    detail: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+
+
+class AutopilotRun(Base):
+    """One campaign the autopilot started, for its region x profession pair; ``outcome`` is set once the autopilot
+    has handled the finished campaign (pitched, blocked, failed, cancelled)."""
+
+    __tablename__ = "autopilot_runs"
+    __table_args__ = (Index("ix_autopilot_runs_pair", "region_key", "profession", "started_at"),)
+
+    campaign_id: Mapped[str] = mapped_column(ForeignKey("campaigns.id", ondelete="CASCADE"), primary_key=True)
+    region: Mapped[str] = mapped_column(String(200), nullable=False)
+    region_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    profession: Mapped[str] = mapped_column(String(100), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow, index=True)
+    outcome: Mapped[str | None] = mapped_column(String(32))
+    handled_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
 __all__ = [
-    "Base", "BusinessLead", "Campaign", "CampaignStatus", "Channel", "ConversionEvent", "ConversionKind",
-    "GeocodeCache", "LeadState", "LeadTransition", "NAMING_CONVENTION", "OutreachMessage", "OutreachStatus",
-    "PreviewSite", "StrEnumType", "Suppression", "SuppressionKind", "UTCDateTime", "VerificationEvidence",
-    "WebsiteStatus", "new_id", "utcnow",
+    "AppEvent", "AppSetting", "AutopilotRun", "Base", "BusinessLead", "Campaign", "CampaignStatus", "Channel",
+    "ConversionEvent", "ConversionKind", "GeocodeCache", "LeadState", "LeadTransition", "NAMING_CONVENTION",
+    "OutreachMessage", "OutreachStatus", "PreviewSite", "StrEnumType", "Suppression", "SuppressionKind",
+    "SystemState", "UTCDateTime", "VerificationEvidence", "WebsiteStatus", "new_id", "utcnow",
 ]

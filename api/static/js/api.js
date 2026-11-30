@@ -3,7 +3,7 @@
 // Every request goes through ROUTES, the single list of API endpoints the UI calls
 // (tests/app/test_phase6_ui.py checks it against the API contract and the app's routes).
 
-import { buildQuery, createSSEParser, errorMessage, isId } from './helpers.js';
+import { buildQuery, createSSEParser, errorMessage, isId, mixedContentProblem, parseRuntimeConfig } from './helpers.js';
 
 export const ROUTES = Object.freeze({
   health: 'GET /api/health',
@@ -23,7 +23,44 @@ export const ROUTES = Object.freeze({
   callOutcome: 'POST /api/messages/{id}/call-outcome',
   lead: 'GET /api/leads/{id}',
   rebuildPreview: 'POST /api/leads/{id}/rebuild-preview',
+  markDelivered: 'POST /api/leads/{id}/delivered',
+  replyOutcome: 'POST /api/leads/{id}/reply-outcome',
+  optOut: 'POST /api/leads/{id}/opt-out',
+  allLeads: 'GET /api/leads',
+  allMessages: 'GET /api/messages',
+  overview: 'GET /api/overview',
+  activity: 'GET /api/activity',
+  attention: 'GET /api/attention',
+  revenue: 'GET /api/revenue',
+  settings: 'GET /api/settings',
+  updateSettings: 'PATCH /api/settings',
+  setup: 'GET /api/setup',
+  autopilot: 'GET /api/autopilot',
+  updateAutopilot: 'PATCH /api/autopilot',
+  runAutopilot: 'POST /api/autopilot/run-now',
+  system: 'GET /api/system',
+  testAlert: 'POST /api/system/test-alert',
+  backup: 'POST /api/system/backup',
 });
+
+/** Where the deployment's runtime configuration lives (dist/config.json on Pages, a route on the engine). */
+export const RUNTIME_CONFIG_PATH = './config.json';
+
+/**
+ * Read config.json: {apiUrl} with apiUrl an https:// origin (or loopback http) preset by the
+ * deployment, or '' when the file is missing, unreadable or holds no usable address.
+ */
+export async function loadRuntimeConfig() {
+  try {
+    const res = await fetch(RUNTIME_CONFIG_PATH, {
+      cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', headers: { Accept: 'application/json' },
+    });
+    if (!res.ok || !(res.headers.get('content-type') || '').includes('json')) return { apiUrl: '' };
+    return parseRuntimeConfig(await res.json());
+  } catch {
+    return { apiUrl: '' };
+  }
+}
 
 export class ApiError extends Error {
   constructor(status, message, body = null) {
@@ -104,6 +141,15 @@ export function clearConnection() {
 // Client
 // ---------------------------------------------------------------------------------------------
 
+// A proxy or tunnel answering for an engine that is not there: Bad Gateway, Service Unavailable or
+// Gateway Timeout, or Cloudflare's 52x/530 pages, without the engine's JSON body. (The engine's own
+// 503 from /api/health carries JSON: the engine is up, its database is not.)
+const GATEWAY_DOWN = new Set([502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 530]);
+
+export function gatewayDown(status, body) {
+  return GATEWAY_DOWN.has(status) && !(body && typeof body === 'object');
+}
+
 async function readBody(res) {
   const type = res.headers.get('content-type') || '';
   try {
@@ -118,12 +164,24 @@ async function readBody(res) {
 export class ApiClient {
   /**
    * @param {{base?: string, token?: string}} conn  base '' means same origin.
-   * @param {{onAuthError?: (err: ApiError) => void}} hooks
+   * @param {{onAuthError?: (err: ApiError) => void, onReachability?: (reachable: boolean) => void}} hooks
+   *   onReachability runs after every request: false when nothing answered (the engine or the
+   *   computer it runs on is off, or a tunnel in front of it has no engine behind it), true otherwise.
    */
   constructor(conn = {}, hooks = {}) {
     this.base = conn.base || '';
     this.token = conn.token || '';
     this.onAuthError = hooks.onAuthError || null;
+    this.onReachability = hooks.onReachability || null;
+  }
+
+  reachable(ok) {
+    if (!this.onReachability) return;
+    try {
+      this.onReachability(ok);
+    } catch {
+      // a listener problem never breaks a request
+    }
   }
 
   /** Where the API lives, for messages ("this origin" when same-origin). */
@@ -159,7 +217,7 @@ export class ApiClient {
    * Call a route. Resolves with the parsed JSON body (or the Response when raw is set) and
    * rejects with ApiError for HTTP errors and network failures.
    */
-  async request(route, { id, query, body, signal, raw = false, accept = 'application/json' } = {}) {
+  async request(route, { id, query, body, signal, raw = false, accept = 'application/json', quiet = false } = {}) {
     const { method, url } = this.target(route, id, query);
     let res;
     try {
@@ -174,14 +232,19 @@ export class ApiClient {
       });
     } catch (err) {
       if (err && err.name === 'AbortError') throw err;
-      const cors = this.base ? ' and that CORS_ORIGINS on the server lists the origin of this page' : '';
-      throw new ApiError(0, `Could not reach the API at ${this.label}. Check that it is running${cors}.`);
+      this.reachable(false);
+      const cors = this.base ? ' and that CORS_ORIGINS in its settings lists this dashboard' : '';
+      throw new ApiError(0, `Can't reach your engine at ${this.label}. Check that it is running${cors}.`);
     }
-    if (res.ok && raw) return res;
+    if (res.ok && raw) {
+      this.reachable(true);
+      return res;
+    }
     const data = await readBody(res);
+    this.reachable(!gatewayDown(res.status, data));
     if (!res.ok) {
       const err = new ApiError(res.status, errorMessage(res.status, data), data);
-      if (err.isAuth && this.onAuthError) this.onAuthError(err);
+      if (err.isAuth && this.onAuthError && !quiet) this.onAuthError(err);
       throw err;
     }
     return data;
@@ -229,6 +292,96 @@ export class ApiClient {
   lead(id, signal) { return this.request('lead', { id, signal }); }
 
   rebuildPreview(id) { return this.request('rebuildPreview', { id, body: {} }); }
+
+  markDelivered(id, note) { return this.request('markDelivered', { id, body: note ? { note } : {} }); }
+
+  /** What came of a reply: handled | won | not_interested | opted_out. Closes its inbox item. */
+  replyOutcome(id, outcome, note) { return this.request('replyOutcome', { id, body: note ? { outcome, note } : { outcome } }); }
+
+  /** An unsubscribe request received by hand: the business is never contacted again. */
+  optOut(id, note) { return this.request('optOut', { id, body: note ? { note } : {} }); }
+
+  /** Leads across all campaigns: {state, q, profession, campaign_id, sort, limit, offset}. */
+  allLeads(query, signal) { return this.request('allLeads', { query, signal }); }
+
+  /** Messages across all campaigns: {status, channel, campaign_id, limit, offset}. */
+  allMessages(query, signal) { return this.request('allMessages', { query, signal }); }
+
+  overview(days = 30, signal) { return this.request('overview', { query: { days }, signal }); }
+
+  activity(query, signal) { return this.request('activity', { query, signal }); }
+
+  attention(signal) { return this.request('attention', { signal }); }
+
+  revenue(signal) { return this.request('revenue', { signal }); }
+
+  settings() { return this.request('settings'); }
+
+  /** values: {KEY: value | null}; null puts a setting back to the engine file or the default. */
+  updateSettings(values) { return this.request('updateSettings', { body: { values } }); }
+
+  setup(signal) { return this.request('setup', { signal }); }
+
+  autopilot(signal) { return this.request('autopilot', { signal }); }
+
+  updateAutopilot(patch) { return this.request('updateAutopilot', { body: patch }); }
+
+  runAutopilot() { return this.request('runAutopilot', { body: {} }); }
+
+  system(signal) { return this.request('system', { signal }); }
+
+  testAlert() { return this.request('testAlert', { body: {} }); }
+
+  backup() { return this.request('backup', { body: {} }); }
+
+  /**
+   * Find out whether this connection works, for the Connect screen. Never throws. Returns
+   * {kind, status?, health?, config?, hadKey, base, pageOrigin} where kind is one of ok,
+   * mixed_content, unreachable, cors, not_engine, needs_key, wrong_key, loopback_only,
+   * server_error (helpers.describeProbe turns it into words).
+   */
+  async probe({ pageHref = globalThis.location ? globalThis.location.href : '' } = {}) {
+    let pageOrigin = '';
+    try {
+      pageOrigin = new URL(pageHref).origin;
+    } catch {
+      pageOrigin = '';
+    }
+    const result = { kind: 'unknown', hadKey: Boolean(this.token), base: this.base, pageOrigin };
+    if (this.base && pageHref && mixedContentProblem(pageHref, this.base)) return { ...result, kind: 'mixed_content' };
+    const { url } = this.target('health');
+    let res;
+    try {
+      res = await fetch(url, { method: 'GET', headers: { Accept: 'application/json' }, cache: 'no-store',
+        credentials: this.base ? 'omit' : 'same-origin', referrerPolicy: 'no-referrer' });
+    } catch {
+      if (!this.base) return { ...result, kind: 'unreachable' };
+      // A CORS refusal and a dead address look the same to fetch(). An opaque no-cors request
+      // still resolves when something answers, which tells the two apart.
+      try {
+        await fetch(url, { method: 'GET', mode: 'no-cors', cache: 'no-store', credentials: 'omit',
+          referrerPolicy: 'no-referrer' });
+        return { ...result, kind: 'cors' };
+      } catch {
+        return { ...result, kind: 'unreachable' };
+      }
+    }
+    const health = await readBody(res);
+    if (!health || typeof health !== 'object' || !('ok' in health) || !('version' in health)) {
+      return { ...result, kind: 'not_engine', status: res.status };
+    }
+    try {
+      const config = await this.request('config', { quiet: true });
+      return { ...result, kind: 'ok', health, config };
+    } catch (err) {
+      const status = err instanceof ApiError ? err.status : 0;
+      if (status === 401) return { ...result, kind: this.token ? 'wrong_key' : 'needs_key', status, health };
+      // A GET is refused with 403 only by the "no API_TOKEN: this machine only" rule.
+      if (status === 403) return { ...result, kind: 'loopback_only', status, health };
+      if (status === 0) return { ...result, kind: 'unreachable', health };
+      return { ...result, kind: 'server_error', status, health };
+    }
+  }
 
   /** The export as a Blob (format "csv" or "json"). */
   async exportBlob(id, format) {

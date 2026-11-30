@@ -691,7 +691,7 @@ async def test_lead_detail_and_rebuild(api: Api) -> None:
     assert detail["previews"][1]["screenshot_desktop_url"] is None
     assert [m["id"] for m in detail["messages"]] == [message.id] and set(detail["messages"][0]) == MESSAGE_KEYS
     assert detail["conversions"] == [{"kind": "REPLY", "intent": "QUESTIONS", "source": "reply_webhook",
-                                      "created_at": detail["conversions"][0]["created_at"]}]
+                                      "created_at": detail["conversions"][0]["created_at"], "text": "hidden"}]
     assert (await api.client.get("/api/leads/" + "0" * 32)).status_code == 404
 
     # Regression: every QA-passed version got the newest page's URL; only the served (newest) version has one.

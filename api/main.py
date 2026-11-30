@@ -10,6 +10,9 @@
   (``/``, ``/static``), previews (``/preview/{slug}``), the claim redirect (``/claim/{slug}``) and unsubscribe
   links (``/u/{token}``).
 * CORS (with Private Network Access) only for origins in ``CORS_ORIGINS``. Request bodies are limited to 1 MiB.
+* Settings are the environment's with the owner's dashboard values on top (:mod:`wse.app.settings_store`): the
+  lifespan loads them, every request re-reads them when they are older than two seconds, and ``PATCH /api/settings``
+  applies a change at once. ``GET /config.json`` (public) tells the bundled dashboard to use this origin.
 * An unhandled error answers ``500 {"detail": "internal server error"}`` and is logged as its type and redacted path
   only (no traceback: SQL errors can carry business data); the engine also hides SQL parameters from errors.
 * Event streams end after ``sse_max_s`` and at once when uvicorn starts shutting down (SIGINT/SIGTERM), so a
@@ -23,6 +26,7 @@ import logging
 import os
 import signal
 import threading
+import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -36,15 +40,17 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from wse import config as engine_config
-from wse.app import db
-from wse.app.models import Channel
+from wse.app import alerts, db
+from wse.app.models import Channel, utcnow
 from wse.app.outreach.channels import OutreachChannel
 from wse.app.pipeline import PipelineDeps, ensure_schema, get_deps
 from wse.app.queue import ArqQueue, InProcessQueue, JobQueue, autodiscover
 from wse.app.scheduler import run_scheduler
 from wse.app.settings import API_TOKEN_RECOMMENDED_LENGTH, Settings, get_settings
+from wse.app.settings_store import SettingsStore
 from wse.app.verify.service import aclose_shared
 
 from . import __version__
@@ -55,7 +61,16 @@ from .middleware import (
     ServerErrorJsonMiddleware,
     install_access_log_redaction,
 )
+from .routes import autopilot as autopilot_routes
 from .routes import campaigns, leads, messages, public, system, webhooks
+from .routes import settings as settings_routes
+
+try:  # the insights routes (overview, activity, attention, cross-campaign leads and messages, revenue)
+    from .routes import insights
+except ModuleNotFoundError as missing:  # pragma: no cover - only while that module does not exist
+    if missing.name not in ("api.routes.insights", __name__.rsplit(".", 1)[0] + ".routes.insights"):
+        raise
+    insights = None  # type: ignore[assignment]
 
 log = logging.getLogger("api")
 
@@ -119,6 +134,22 @@ def chain_shutdown_signals(event: asyncio.Event) -> Callable[[], None]:
     return restore
 
 
+class FreshSettingsMiddleware:
+    """Before each request, re-read the dashboard settings when the app's copy is older than
+    :data:`wse.app.settings_store.REFRESH_S` (one small query at most every two seconds; errors keep the last
+    values), so several API processes follow a change made through any of them."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and not str(scope.get("path", "")).startswith("/static/"):
+            state = getattr(getattr(scope.get("app"), "state", None), "wse", None)
+            if isinstance(state, AppState) and state.store is not None:
+                await state.store.maybe_refresh()
+        await self.app(scope, receive, send)
+
+
 class _OptionalStaticFiles(StaticFiles):
     """``StaticFiles`` that answers 404 (instead of raising) while the UI directory does not exist yet."""
 
@@ -173,6 +204,12 @@ def create_app(
             factory = db.session_factory(engine=engine)
             if migrate is not False:
                 await ensure_schema(s, engine=engine)
+        data_path = data_dir or engine_config.data_dir()
+        store = SettingsStore(s, factory, data_dir=data_path)
+        try:
+            await store.refresh()
+        except Exception as exc:  # an unmigrated database: the environment's settings apply until it is
+            log.warning("dashboard settings not loaded (%s); using the environment's", type(exc).__name__)
         deps = pipeline_deps or get_deps()
         autodiscover()
         job_queue: JobQueue = queue if queue is not None else (
@@ -189,10 +226,12 @@ def create_app(
         shutting_down = asyncio.Event()
         restore_signals = chain_shutdown_signals(shutting_down)
         app.state.wse = AppState(
-            settings=s, session_factory=factory, queue=job_queue, queue_kind=kind, http=client, pipeline_deps=deps,
-            channels=channels, static_dir=statics, sse_poll_s=sse_poll_s, sse_keepalive_s=sse_keepalive_s,
-            sse_max_s=sse_max_s, shutdown=shutting_down, extras={"data_dir": data_dir or engine_config.data_dir()})
-        log.info("campaign app started (queue=%s, dry_run=%s, scheduler=%s)", kind, s.dry_run, run_background)
+            base_settings=s, session_factory=factory, queue=job_queue, queue_kind=kind, http=client,
+            pipeline_deps=deps, channels=channels, static_dir=statics, sse_poll_s=sse_poll_s,
+            sse_keepalive_s=sse_keepalive_s, sse_max_s=sse_max_s, shutdown=shutting_down, store=store,
+            extras={"data_dir": data_path, "started_at": utcnow(), "started_monotonic": time.monotonic()})
+        log.info("campaign app started (queue=%s, dry_run=%s, scheduler=%s)", kind, store.current().dry_run,
+                 run_background)
         if s.api_token and len(s.api_token) < API_TOKEN_RECOMMENDED_LENGTH:
             log.warning("API_TOKEN is shorter than %d characters: use a long random token before exposing the API "
                         "beyond this machine", API_TOKEN_RECOMMENDED_LENGTH)
@@ -208,6 +247,7 @@ def create_app(
                     await scheduler
             if queue is None:
                 await job_queue.stop()
+            await alerts.drain(timeout=5.0)
             if http is None:
                 await client.aclose()
             with contextlib.suppress(Exception):
@@ -219,6 +259,7 @@ def create_app(
                   redoc_url=None, openapi_url=None, max_body_size=MAX_BODY_BYTES)
     app.state.wse = None
     # Innermost first: unhandled errors become a JSON 500 without a logged traceback (see ServerErrorJsonMiddleware).
+    app.add_middleware(FreshSettingsMiddleware)
     app.add_middleware(ServerErrorJsonMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(CorsMiddleware)  # outermost: preflights are answered before anything else
@@ -228,6 +269,10 @@ def create_app(
     app.include_router(campaigns.router)
     app.include_router(leads.router)
     app.include_router(messages.router)
+    app.include_router(settings_routes.router)
+    app.include_router(autopilot_routes.router)
+    if insights is not None:
+        app.include_router(insights.router)
     app.include_router(public.router)
     app.mount("/static", _OptionalStaticFiles(directory=str(statics), check_dir=False), name="static")
 
@@ -248,4 +293,4 @@ def create_app(
 
 app = create_app()
 
-__all__ = ["MAX_BODY_BYTES", "app", "create_app"]
+__all__ = ["MAX_BODY_BYTES", "FreshSettingsMiddleware", "app", "create_app"]
