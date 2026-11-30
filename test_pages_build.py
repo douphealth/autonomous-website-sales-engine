@@ -16,6 +16,11 @@ REPO = Path(__file__).resolve().parent
 SHELL = REPO / "site-shell"
 ALLOWED = {"404.html", "_headers", "index.html", "robots.txt"}
 NODE = shutil.which("node")
+CRLF, LF, CR = b"\r\n", b"\n", b"\r"
+
+
+def lf(data: bytes) -> bytes:
+    return data.replace(CRLF, LF)
 
 
 class ShellContentTests(unittest.TestCase):
@@ -46,6 +51,10 @@ class ShellContentTests(unittest.TestCase):
         lock = json.loads((REPO / "package-lock.json").read_text(encoding="utf-8"))
         self.assertEqual(set(lock["packages"]), {""})
 
+    def test_served_files_are_pinned_to_lf_line_endings(self):
+        attrs = (REPO / ".gitattributes").read_text(encoding="utf-8").splitlines()
+        self.assertIn("site-shell/** text eol=lf", attrs)
+
     def test_build_output_is_git_ignored(self):
         ignored = (REPO / ".gitignore").read_text(encoding="utf-8").splitlines()
         self.assertIn("dist/", ignored)
@@ -66,7 +75,7 @@ class NodeBuildTests(unittest.TestCase):
         return subprocess.run([NODE, str(self.tmp / "scripts" / "build-pages.mjs")], cwd=self.tmp,
                               capture_output=True, text=True, timeout=60)
 
-    def test_build_copies_the_shell_byte_for_byte(self):
+    def test_build_copies_the_shell_with_lf_line_endings(self):
         (self.tmp / "dist").mkdir()
         (self.tmp / "dist" / "stale.html").write_text("old", encoding="utf-8")
         result = self.build()
@@ -74,7 +83,16 @@ class NodeBuildTests(unittest.TestCase):
         dist = self.tmp / "dist"
         self.assertEqual({p.name for p in dist.iterdir()}, ALLOWED)   # stale output removed
         for name in ALLOWED:
-            self.assertEqual((dist / name).read_bytes(), (SHELL / name).read_bytes())
+            self.assertEqual((dist / name).read_bytes(), lf((SHELL / name).read_bytes()))
+
+    def test_build_normalizes_crlf_checkouts(self):
+        for name in ALLOWED:
+            path = self.tmp / "site-shell" / name
+            path.write_bytes(lf(path.read_bytes()).replace(LF, CRLF))
+        result = self.build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ALLOWED:
+            self.assertNotIn(CR, (self.tmp / "dist" / name).read_bytes(), name)
 
     def test_build_fails_closed_on_an_unexpected_file(self):
         (self.tmp / "site-shell" / "leads.csv").write_text("name,phone\n", encoding="utf-8")
@@ -99,14 +117,14 @@ class NodeBuildTests(unittest.TestCase):
         for name, (old, new) in cases.items():
             with self.subTest(file=name):
                 path = self.tmp / "site-shell" / name
-                original = path.read_text(encoding="utf-8")
-                self.assertIn(old, original)
-                path.write_text(original.replace(old, new, 1), encoding="utf-8")
+                original = path.read_bytes()
+                self.assertIn(old.encode(), original)
+                path.write_bytes(original.replace(old.encode(), new.encode(), 1))
                 try:
                     result = self.build()
                     self.assertNotEqual(result.returncode, 0, f"{name} change was accepted")
                 finally:
-                    path.write_text(original, encoding="utf-8")
+                    path.write_bytes(original)
 
 
 if __name__ == "__main__":
