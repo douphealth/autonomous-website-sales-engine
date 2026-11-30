@@ -1,5 +1,6 @@
 """Regression tests for fixes driven by the independent search audit."""
 import gzip
+import importlib.util
 import json
 import unittest
 from pathlib import Path
@@ -42,6 +43,8 @@ class TradeFitTests(unittest.TestCase):
 
 
 class BuilderIndexTests(TempDataCase):
+    # The push-triggered pilot workflows run the suite before installing requirements.
+    @unittest.skipUnless(importlib.util.find_spec("duckdb"), "duckdb is not installed")
     def test_build_and_discover(self):
         raw = Path(self.data, "host")
         raw.mkdir()

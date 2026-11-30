@@ -23,10 +23,12 @@ Account > Cloudflare Pages > Edit, and CLOUDFLARE_ACCOUNT_ID).
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -100,13 +102,24 @@ def export_demos(store: Store, out_root: Path | None = None) -> dict:
 CF_API = "https://api.cloudflare.com/client/v4"
 # Pages project names: lowercase letters, digits and dashes, at most 58 characters.
 PROJECT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,56}[a-z0-9])?$")
+TOKEN_DIR_RE = re.compile(r"^[A-Za-z0-9_-]{24}$")   # secrets.token_urlsafe(18), see build.py
 DEFAULT_PRODUCTION_BRANCH = "main"
+UPLOAD_TIMEOUT_S = 900
 
 
 def _credentials() -> tuple[str, str]:
-    token, account = os.environ.get("CLOUDFLARE_API_TOKEN", ""), os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
+    """Token and account ID from the environment, stripped and validated.
+
+    Error messages never include the values: a token with a trailing newline (e.g. read
+    with PowerShell ``Get-Content -Raw``) would otherwise be echoed in full by http.client.
+    """
+    token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
+    account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
     if not (token and account):
         raise RuntimeError("CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID are required for upload")
+    if not re.fullmatch(r"[A-Za-z0-9._~+/=-]+", token):
+        raise RuntimeError("CLOUDFLARE_API_TOKEN contains whitespace or unexpected characters "
+                           "(a line break copied from a file?)")
     if not re.fullmatch(r"[0-9a-f]{32}", account):
         raise RuntimeError("CLOUDFLARE_ACCOUNT_ID must be the 32-character account ID")
     return token, account
@@ -127,6 +140,9 @@ def _cf_api(method: str, path: str, body: dict | None = None) -> tuple[int, dict
             return exc.code, {}
     except URLError as exc:
         raise RuntimeError(f"Cloudflare API unreachable: {exc.reason}") from None
+    except (ValueError, http.client.HTTPException, OSError):
+        # Messages from these can quote request headers; never let them surface.
+        raise RuntimeError(f"Cloudflare API request failed ({method} {path.split('/pages/')[-1]})") from None
 
 
 def _api_errors(payload: dict) -> str:
@@ -159,7 +175,12 @@ def preview_target(project: str, base_url: str) -> dict:
             f"Pages project {project!r} is connected to Git; its pushes would deploy over the previews. "
             "Use a separate Direct Upload project, e.g. --project wse-previews (docs/CLOUDFLARE_PAGES.md).")
     hosts = sorted({h.lower() for h in [proj.get("subdomain"), *(proj.get("domains") or [])] if h})
-    host = (urlparse(base_url).hostname or "").lower()
+    parts = urlparse(base_url)
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or parts.port or parts.username or parts.password or parts.query \
+            or parts.fragment or parts.path not in ("", "/"):
+        raise RuntimeError("deploy.demo_base_url must be https://<host>/ with no port, path, query or fragment: "
+                           "Pages serves the uploaded previews at the root of the host")
     if host not in hosts:
         raise RuntimeError(
             f"deploy.demo_base_url host {host!r} is not served by Pages project {project!r} "
@@ -170,22 +191,63 @@ def preview_target(project: str, base_url: str) -> dict:
     return {"project": project, "production_branch": branch, "hosts": hosts, "created": created}
 
 
+def _kill_tree(proc: subprocess.Popen) -> None:
+    """Kill a process and its children (npx -> npm -> node wrangler); killing only the
+    top process on Windows leaves Wrangler holding the output pipes open."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=60)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _run_bounded(cmd: list[str], *, timeout: float, env: dict, cwd: str) -> tuple[int | None, str]:
+    """Run with a hard timeout over the whole process tree; output is decoded as UTF-8
+    (Wrangler prints emoji, which the Windows cp1252 locale cannot decode)."""
+    extra = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
+             else {"start_new_session": True})
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=cwd, **extra)
+    try:
+        output, _ = proc.communicate(timeout=timeout)
+        code: int | None = proc.returncode
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        try:
+            output, _ = proc.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            output = b""
+        code = None
+    return code, (output or b"").decode("utf-8", "replace")
+
+
 def upload_cloudflare(root: Path, project: str, production_branch: str) -> dict:
     """Deploy the export root to the project's production branch with Wrangler."""
-    _credentials()
+    token, account = _credentials()
     if not PROJECT_RE.fullmatch(project or ""):
         raise ValueError("invalid Pages project name")
     npx = shutil.which("npx") or shutil.which("npx.cmd")
     if not npx:
-        raise RuntimeError("npx not found: install Node.js 18+ to upload previews")
-    env = dict(os.environ)
-    # A private npm cache avoids failures from a damaged global cache (seen on Windows: EEXIST).
-    env.setdefault("npm_config_cache", str(config.data_dir() / "tools" / "npm-cache"))
+        raise RuntimeError("npx not found: install Node.js 22.12 or later to upload previews")
+    root = Path(root).resolve()
+    tools = private_dir(config.data_dir().resolve() / "tools")
+    env = dict(os.environ, CLOUDFLARE_API_TOKEN=token, CLOUDFLARE_ACCOUNT_ID=account)
+    # Keep Wrangler's state out of the upload directory, and use a private npm cache
+    # (a damaged global cache fails with EEXIST on Windows).
+    env.setdefault("WRANGLER_CACHE_DIR", str(tools / "wrangler-cache"))
+    env.setdefault("npm_config_cache", str(tools / "npm-cache"))
     cmd = [npx, "--yes", "wrangler@4", "pages", "deploy", str(root), "--project-name", project,
            "--branch", production_branch, "--commit-dirty=true", "--commit-message", f"wse previews {now_iso()}"]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=900, env=env, cwd=str(root))
-    return {"returncode": result.returncode, "branch": production_branch,
-            "tail": (result.stdout[-400:] + result.stderr[-400:]).strip()}
+    code, output = _run_bounded(cmd, timeout=UPLOAD_TIMEOUT_S, env=env, cwd=str(tools))
+    tail = output[-800:].strip()
+    for token_dir in (p.name for p in root.iterdir() if p.is_dir()):
+        tail = tail.replace(token_dir, "<token>")   # never print preview tokens
+    return {"returncode": code, "timed_out": code is None, "branch": production_branch, "tail": tail}
 
 
 def _http_status(url: str) -> tuple[int, str]:
@@ -201,7 +263,7 @@ def _http_status(url: str) -> tuple[int, str]:
 def smoke_check(root: Path, base_url: str, attempts: int = 4, wait_s: float = 5.0) -> dict:
     """After upload: one exported preview must answer 200 and name its own URL as canonical,
     and an unknown path must answer 404. Reports booleans only, never tokens."""
-    tokens = sorted(p.name for p in root.iterdir() if p.is_dir())
+    tokens = sorted(p.name for p in root.iterdir() if p.is_dir() and TOKEN_DIR_RE.fullmatch(p.name))
     out = {"preview_ok": None, "unknown_path_404": None}
     for attempt in range(attempts):
         if tokens:

@@ -131,6 +131,28 @@ def _channel(business: dict) -> str | None:
     return None
 
 
+def verified_preview_base(store: Store) -> str | None:
+    """Base URL of the latest preview upload, if its live smoke check passed.
+
+    Only the most recent upload counts: if it failed, the hosted previews may be
+    missing or stale, so live sends stop until an upload is verified again.
+    """
+    row = store.one("SELECT payload FROM events WHERE actor='deploy' AND kind='demos_uploaded' ORDER BY id DESC LIMIT 1")
+    if not row:
+        return None
+    payload = loads(row["payload"], {})
+    base = payload.get("base_url") or ""
+    return base if payload.get("verified") and base.startswith("https://") else None
+
+
+def preview_link_problem(verified_base: str | None, body: str) -> str | None:
+    if not verified_base:
+        return "previews not uploaded and verified (run export-demos --upload)"
+    if verified_base not in body:
+        return "preview link is not on the verified preview host (re-draft after export-demos --upload)"
+    return None
+
+
 def demo_url_for(store: Store, business_id: str) -> str | None:
     row = store.one("SELECT demo_token FROM sites WHERE business_id=? AND status='qa_passed' ORDER BY version DESC",
                     (business_id,))
@@ -233,6 +255,7 @@ def send_approved(store: Store, live: bool = False, now: datetime | None = None)
     if live_ok and not compliance.in_send_window(now):
         out["blocked"].append("outside weekday business-hours send window")
         return out
+    verified_base = verified_preview_base(store) if live_ok else None
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     sent_today = store.one("SELECT COUNT(*) FROM outreach WHERE sent_at LIKE ?", (today + "%",))[0]
     folder = private_dir(outbox() / "sent")
@@ -246,8 +269,9 @@ def send_approved(store: Store, live: bool = False, now: datetime | None = None)
         if sent_today >= cfg["daily_cap"]:
             out["deferred"] += 1
             continue
-        if live_ok and "preview.invalid" in row["body"]:
-            out["blocked"].append(f"{row['id']}: preview not deployed (run export-demos, set deploy.demo_base_url)")
+        link_problem = preview_link_problem(verified_base, row["body"]) if live_ok else None
+        if link_problem:
+            out["blocked"].append(f"{row['id']}: {link_problem}")
             continue
         if live_ok:
             problems = compliance.validate_for_send(row["subject"], row["body"], row["channel"])

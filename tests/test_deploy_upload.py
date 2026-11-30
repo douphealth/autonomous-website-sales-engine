@@ -4,19 +4,23 @@ No network: the Cloudflare API and Wrangler are mocked, and the smoke check runs
 against a local HTTP server on 127.0.0.1.
 """
 import functools
+import http.client
 import http.server
 import io
 import json
 import os
 import shutil
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 from urllib.error import HTTPError
 
 from tests.helpers import TempDataCase
+from wse.sales import outreach
 from wse.sitegen import deploy
 
 CREDS = {"CLOUDFLARE_API_TOKEN": "test-token-not-real", "CLOUDFLARE_ACCOUNT_ID": "0123456789abcdef0123456789abcdef"}
@@ -87,6 +91,35 @@ class PreviewTargetTests(unittest.TestCase):
             t = deploy.preview_target("wse-previews", "https://Previews.Studio.example.test/")
         self.assertIn("previews.studio.example.test", t["hosts"])
 
+    def test_base_url_must_be_the_bare_host(self):
+        with patch.object(deploy, "_cf_api", return_value=(200, project())):
+            for bad in ("https://wse-previews.pages.dev/previews/", "https://wse-previews.pages.dev:8443/",
+                        "https://wse-previews.pages.dev/?x=1", "https://user@wse-previews.pages.dev/",
+                        "http://wse-previews.pages.dev/"):
+                with self.subTest(url=bad), self.assertRaisesRegex(RuntimeError, "no port, path"):
+                    deploy.preview_target("wse-previews", bad)
+
+    def test_token_line_endings_are_stripped_and_bad_tokens_never_echoed(self):
+        with patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "abc-DEF_123\r\n"}):
+            self.assertEqual(deploy._credentials()[0], "abc-DEF_123")
+        secret = "SECRET-tok\ren-value"
+        with patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": secret}):
+            with self.assertRaises(RuntimeError) as ctx:
+                deploy._credentials()
+        self.assertNotIn("SECRET", str(ctx.exception) + repr(ctx.exception))
+
+    def test_cf_api_never_surfaces_errors_that_quote_headers(self):
+        token = CREDS["CLOUDFLARE_API_TOKEN"]
+        for exc in (ValueError(f"Invalid header value b'Bearer {token}'"), http.client.InvalidURL(f"x {token}"),
+                    OSError(f"socket error {token}")):
+            with self.subTest(exc=type(exc).__name__), patch.object(deploy, "urlopen", side_effect=exc):
+                with self.assertRaises(RuntimeError) as ctx:
+                    deploy._cf_api("GET", f"/accounts/{CREDS['CLOUDFLARE_ACCOUNT_ID']}/pages/projects/wse-previews")
+            self.assertNotIn(token, str(ctx.exception) + repr(ctx.exception))
+            self.assertIsNone(ctx.exception.__cause__)
+            self.assertTrue(ctx.exception.__suppress_context__)
+            self.assertNotIn(CREDS["CLOUDFLARE_ACCOUNT_ID"], str(ctx.exception))
+
     def test_api_errors_are_reported_without_the_token(self):
         with patch.object(deploy, "_cf_api", return_value=(403, {"success": False, "errors": [
                 {"code": 10000, "message": "Authentication error"}]})):
@@ -115,20 +148,36 @@ class UploadTests(TempDataCase):
     def test_wrangler_deploys_to_the_production_branch_explicitly(self):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root, True)
-        done = MagicMock(returncode=0, stdout="Deployment complete!", stderr="")
-        with patch.dict(os.environ, CREDS), patch.object(deploy.shutil, "which", return_value="/usr/bin/npx"), \
-                patch.object(deploy.subprocess, "run", return_value=done) as run:
+        token_dir = "T" * 24
+        (root / token_dir).mkdir()
+        creds = {**CREDS, "CLOUDFLARE_API_TOKEN": CREDS["CLOUDFLARE_API_TOKEN"] + "\r\n"}   # e.g. Get-Content -Raw
+        with patch.dict(os.environ, creds), patch.object(deploy.shutil, "which", return_value="/usr/bin/npx"), \
+                patch.object(deploy, "_run_bounded", return_value=(0, f"Uploaded {token_dir}/index.html\nDone")) as run:
             out = deploy.upload_cloudflare(root, "wse-previews", "production")
-        self.assertEqual(out["returncode"], 0)
+        self.assertEqual((out["returncode"], out["timed_out"]), (0, False))
+        self.assertNotIn(token_dir, out["tail"])   # preview tokens are redacted from printed output
         cmd = run.call_args.args[0]
-        self.assertEqual(cmd[:6], ["/usr/bin/npx", "--yes", "wrangler@4", "pages", "deploy", str(root)])
+        self.assertEqual(cmd[:6], ["/usr/bin/npx", "--yes", "wrangler@4", "pages", "deploy", str(root.resolve())])
         self.assertEqual(cmd[cmd.index("--project-name") + 1], "wse-previews")
         self.assertEqual(cmd[cmd.index("--branch") + 1], "production")   # never inferred from the Git checkout
         self.assertIn("--commit-dirty=true", cmd)
         kwargs = run.call_args.kwargs
-        self.assertEqual(kwargs["cwd"], str(root))
+        # Wrangler runs outside the upload root and keeps its cache elsewhere, so the
+        # export holds only the shell and the preview directories.
+        self.assertNotEqual(Path(kwargs["cwd"]).resolve(), root.resolve())
+        self.assertFalse(Path(kwargs["env"]["WRANGLER_CACHE_DIR"]).resolve().is_relative_to(root.resolve()))
         self.assertIn("npm_config_cache", kwargs["env"])
-        self.assertNotIn("shell", kwargs)
+        self.assertEqual(kwargs["env"]["CLOUDFLARE_API_TOKEN"], CREDS["CLOUDFLARE_API_TOKEN"])   # stripped
+        self.assertEqual(kwargs["timeout"], deploy.UPLOAD_TIMEOUT_S)
+
+    def test_relative_export_root_is_passed_as_an_absolute_path(self):
+        rel = Path(os.path.relpath(tempfile.mkdtemp(dir=self.data), Path.cwd()))
+        with patch.dict(os.environ, CREDS), patch.object(deploy.shutil, "which", return_value="npx"), \
+                patch.object(deploy, "_run_bounded", return_value=(0, "")) as run:
+            deploy.upload_cloudflare(rel, "wse-previews", "main")
+        directory = Path(run.call_args.args[0][5])
+        self.assertTrue(directory.is_absolute())
+        self.assertEqual(directory, rel.resolve())
 
     def test_cli_checks_the_target_before_exporting_and_deploys_to_its_branch(self):
         from wse import cli
@@ -144,18 +193,65 @@ class UploadTests(TempDataCase):
         with patch.dict(os.environ, {**CREDS, "WSE_DEMO_BASE_URL": "https://wse-previews.pages.dev/"}), \
                 patch.object(deploy, "preview_target", return_value=target), \
                 patch.object(deploy, "export_demos", return_value={"exported": 0, "qa_failed": 0, "root": "."}), \
-                patch.object(deploy, "upload_cloudflare", return_value={"returncode": 1, "branch": "production",
-                                                                        "tail": ""}) as upload, \
+                patch.object(deploy, "upload_cloudflare", return_value={"returncode": 1, "timed_out": False,
+                                                                        "branch": "production", "tail": ""}) as upload, \
                 patch.object(deploy, "smoke_check") as smoke, patch("builtins.print"):
             cli.main(["export-demos", "--upload", "--project", "wse-previews"])
         self.assertEqual(upload.call_args.args[1:], ("wse-previews", "production"))
         smoke.assert_not_called()   # a failed upload is reported, not smoke-tested
+        self.assertIsNone(outreach.verified_preview_base(self.store))   # and is not a verified base for outreach
+
+    def test_verified_upload_is_what_live_outreach_may_link_to(self):
+        from wse import cli
+        self.enterContext(patch.object(cli, "_store", return_value=self.store))
+        target = {"project": "wse-previews", "production_branch": "main", "hosts": ["wse-previews.pages.dev"],
+                  "created": False}
+
+        def run(upload_code, smoke):
+            with patch.dict(os.environ, {**CREDS, "WSE_DEMO_BASE_URL": "https://wse-previews.pages.dev/"}), \
+                    patch.object(deploy, "preview_target", return_value=target), \
+                    patch.object(deploy, "export_demos", return_value={"exported": 1, "qa_failed": 0, "root": "."}), \
+                    patch.object(deploy, "upload_cloudflare", return_value={"returncode": upload_code, "timed_out": False,
+                                                                            "branch": "main", "tail": ""}), \
+                    patch.object(deploy, "smoke_check", return_value=smoke), patch("builtins.print"):
+                cli.main(["export-demos", "--upload", "--project", "wse-previews"])
+
+        run(0, {"preview_ok": True, "unknown_path_404": True})
+        base = outreach.verified_preview_base(self.store)
+        self.assertEqual(base, "https://wse-previews.pages.dev/")
+        self.assertIsNone(outreach.preview_link_problem(base, f"See {base}{'a' * 24}/"))
+        self.assertIn("verified preview host", outreach.preview_link_problem(base, "See https://old.example.test/x/"))
+        run(0, {"preview_ok": False, "unknown_path_404": True})   # latest upload broken: stop live links
+        self.assertIsNone(outreach.verified_preview_base(self.store))
+        self.assertIn("not uploaded and verified", outreach.preview_link_problem(None, f"See {base}x/"))
 
     def test_upload_refuses_without_credentials_or_with_a_bad_name(self):
         with patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": ""}), self.assertRaises(RuntimeError):
             deploy.upload_cloudflare(Path("."), "wse-previews", "main")
         with patch.dict(os.environ, CREDS), self.assertRaises(ValueError):
             deploy.upload_cloudflare(Path("."), "--help", "main")
+
+
+class RunBoundedTests(unittest.TestCase):
+    """Real child processes: no mocks."""
+
+    def test_utf8_output_is_decoded_whatever_the_locale(self):
+        code, out = deploy._run_bounded(
+            [sys.executable, "-c", "import sys; sys.stdout.buffer.write('\\u26c5\\ufe0f wrangler'.encode('utf-8'))"],
+            timeout=60, env=dict(os.environ), cwd=".")
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "⛅️ wrangler")
+
+    def test_timeout_kills_the_whole_process_tree(self):
+        # The grandchild inherits the output pipe, as node/wrangler does under npx.cmd.
+        child = "import time; time.sleep(120)"
+        parent = (f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); "
+                  "print('started', flush=True); time.sleep(120)")
+        start = time.monotonic()
+        code, out = deploy._run_bounded([sys.executable, "-c", parent], timeout=3, env=dict(os.environ), cwd=".")
+        self.assertIsNone(code)
+        self.assertLess(time.monotonic() - start, 60)
+        self.assertIn("started", out)
 
 
 class _Quiet(http.server.SimpleHTTPRequestHandler):
@@ -189,6 +285,13 @@ class SmokeCheckTests(unittest.TestCase):
         self.write_preview(token, "https://preview.invalid/" + token + "/")
         out = deploy.smoke_check(self.root, self.base, attempts=1)
         self.assertFalse(out["preview_ok"])
+
+    def test_tool_directories_in_the_export_root_are_not_probed(self):
+        (self.root / ".wrangler" / "cache").mkdir(parents=True)   # sorts before every token
+        token = "tok" + "d" * 21
+        self.write_preview(token, self.base + token + "/")
+        self.assertEqual(deploy.smoke_check(self.root, self.base, attempts=1),
+                         {"preview_ok": True, "unknown_path_404": True})
 
     def test_report_contains_no_tokens(self):
         token = "tok" + "c" * 21

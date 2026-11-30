@@ -174,12 +174,18 @@ def cmd_export_demos(args):
     out = deploy.export_demos(store)
     if target:
         out["target"] = {k: target[k] for k in ("project", "production_branch", "hosts", "created")}
+        base = deploy.demo_base_url()
         out["upload"] = deploy.upload_cloudflare(Path(out["root"]), args.project, target["production_branch"])
         if out["upload"]["returncode"] == 0:
-            out["smoke"] = deploy.smoke_check(Path(out["root"]), deploy.demo_base_url())
+            out["smoke"] = deploy.smoke_check(Path(out["root"]), base)
+        smoke = out.get("smoke") or {}
+        # Live outreach only links to a base URL whose latest upload passed this check.
+        out["verified"] = bool(out["upload"]["returncode"] == 0 and smoke.get("unknown_path_404")
+                               and smoke.get("preview_ok") is not False)
         store.log("deploy", "demos_uploaded", None, {"project": args.project, "count": out["exported"],
                                                      "returncode": out["upload"]["returncode"],
-                                                     "smoke": out.get("smoke")})
+                                                     "timed_out": out["upload"]["timed_out"], "smoke": smoke,
+                                                     "base_url": base, "verified": out["verified"]})
     _print(out)
 
 
