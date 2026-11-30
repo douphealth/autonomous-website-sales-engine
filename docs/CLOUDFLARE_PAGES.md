@@ -58,7 +58,7 @@ What the upload does, in order:
 4. Exports every current QA-passed preview (withdrawn or suppressed ones are removed) and deploys with `wrangler pages deploy --branch <production branch>`. Without `--branch`, Wrangler takes the branch from the current Git checkout, so running from any other branch would create a preview deployment on a branch alias while every outreach link pointed at production. Wrangler runs outside the export directory and keeps its cache under `data/tools/`, with a 15-minute limit that stops its whole process tree.
 5. Smoke-checks the live site: one preview must answer 200 with its own canonical URL, and an unknown path must answer 404. The result is printed and logged as booleans only; preview tokens are also removed from Wrangler's printed output.
 
-Live outreach only links to the base URL of the **latest** upload, and only if that upload passed the smoke check. If the latest upload failed, or a draft points at a different host, live sends of those drafts stop until a verified upload (re-draft after changing `demo_base_url`).
+Live outreach only links to previews that were in the **latest** upload, and only if that upload passed the smoke check (a real preview answered with its own canonical URL). If the latest upload failed or was interrupted, a draft points at a different host, or its preview was built after the upload, live sends of those drafts stop until the next verified upload. Re-draft after changing `demo_base_url`.
 
 The export root is the same `site-shell/`, so previews also get `X-Robots-Tag: noindex`, a disallow-all `robots.txt`, a real 404 for mistyped tokens and `Referrer-Policy: no-referrer`, which keeps a preview's token URL out of the Referer header sent to other sites.
 
