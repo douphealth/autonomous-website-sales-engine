@@ -10,11 +10,13 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -214,23 +216,70 @@ class UploadTests(TempDataCase):
         target = {"project": "wse-previews", "production_branch": "main", "hosts": ["wse-previews.pages.dev"],
                   "created": False}
 
-        def run(upload_code, smoke):
-            with patch.dict(os.environ, {**CREDS, "WSE_DEMO_BASE_URL": "https://wse-previews.pages.dev/"}), \
+        uploaded, later = "a" * 24, "b" * 24
+        root = Path(tempfile.mkdtemp(dir=self.data))
+        (root / uploaded).mkdir()
+        (root / ".wrangler").mkdir()   # tool directories are not previews
+        base = "https://wse-previews.pages.dev/"
+
+        def run(upload, smoke, export_root=root):
+            upload_mock = (patch.object(deploy, "upload_cloudflare", side_effect=upload) if isinstance(upload, BaseException)
+                           else patch.object(deploy, "upload_cloudflare", return_value={
+                               "returncode": upload, "timed_out": False, "branch": "main", "tail": ""}))
+            with patch.dict(os.environ, {**CREDS, "WSE_DEMO_BASE_URL": base}), \
                     patch.object(deploy, "preview_target", return_value=target), \
-                    patch.object(deploy, "export_demos", return_value={"exported": 1, "qa_failed": 0, "root": "."}), \
-                    patch.object(deploy, "upload_cloudflare", return_value={"returncode": upload_code, "timed_out": False,
-                                                                            "branch": "main", "tail": ""}), \
-                    patch.object(deploy, "smoke_check", return_value=smoke), patch("builtins.print"):
+                    patch.object(deploy, "export_demos", return_value={"exported": 1, "qa_failed": 0,
+                                                                       "root": str(export_root)}), \
+                    upload_mock, patch.object(deploy, "smoke_check", return_value=smoke), patch("builtins.print"):
                 cli.main(["export-demos", "--upload", "--project", "wse-previews"])
 
-        run(0, {"preview_ok": True, "unknown_path_404": True})
-        base = outreach.verified_preview_base(self.store)
-        self.assertEqual(base, "https://wse-previews.pages.dev/")
-        self.assertIsNone(outreach.preview_link_problem(base, f"See {base}{'a' * 24}/"))
-        self.assertIn("verified preview host", outreach.preview_link_problem(base, "See https://old.example.test/x/"))
+        ok = {"preview_ok": True, "unknown_path_404": True}
+        run(0, ok)
+        verified = outreach.verified_preview(self.store)
+        self.assertEqual(verified, (base, frozenset({uploaded})))
+        self.assertIsNone(outreach.preview_link_problem(verified, f"See {base}{uploaded}/ for the preview."))
+        # A lead built after the upload has a token that was never published.
+        self.assertIn("not in the latest verified upload",
+                      outreach.preview_link_problem(verified, f"See {base}{later}/"))
+        self.assertIn("no link on the verified preview host",
+                      outreach.preview_link_problem(verified, f"See https://old.example.test/{uploaded}/"))
+
         run(0, {"preview_ok": False, "unknown_path_404": True})   # latest upload broken: stop live links
-        self.assertIsNone(outreach.verified_preview_base(self.store))
-        self.assertIn("not uploaded and verified", outreach.preview_link_problem(None, f"See {base}x/"))
+        self.assertIsNone(outreach.verified_preview(self.store))
+        self.assertIn("not uploaded and verified", outreach.preview_link_problem(None, f"See {base}{uploaded}/"))
+
+        run(0, ok)
+        self.assertIsNotNone(outreach.verified_preview(self.store))
+        with self.assertRaises(KeyboardInterrupt):   # Ctrl+C mid-upload: the deployment state is unknown
+            run(KeyboardInterrupt(), ok)
+        self.assertIsNone(outreach.verified_preview(self.store))
+
+        empty = Path(tempfile.mkdtemp(dir=self.data))   # nothing exported: no preview was probed
+        run(0, {"preview_ok": None, "unknown_path_404": True}, export_root=empty)
+        self.assertIsNone(outreach.verified_preview(self.store))
+
+    def test_redaction_happens_before_truncation(self):
+        root = Path(tempfile.mkdtemp(dir=self.data))
+        token = "AbCdEfGhIjKlMnOpQrStUvWx"
+        (root / token).mkdir()
+        after = "/img/hero.png is 30 MiB" + "y" * 770   # 793 chars: the last 800 start 7 chars into the token
+        output = "x" * 1000 + token + after
+        self.assertIn(token[-7:], output[-800:])        # unredacted truncation would leak these
+        with patch.dict(os.environ, CREDS), patch.object(deploy.shutil, "which", return_value="npx"), \
+                patch.object(deploy, "_run_bounded", return_value=(1, output)):
+            tail = deploy.upload_cloudflare(root, "wse-previews", "main")["tail"]
+        self.assertEqual(tail, "<token>" + after)
+        self.assertNotIn(token[-7:], tail)
+
+    def test_base_url_line_endings_are_stripped_and_inner_control_characters_refused(self):
+        with patch.dict(os.environ, {"WSE_DEMO_BASE_URL": "https://wse-previews.pages.dev\r\n"}):
+            self.assertEqual(deploy.demo_base_url(), "https://wse-previews.pages.dev/")
+        for bad in ("https://wse-pre\rviews.pages.dev/", "https://wse-previews.pages.dev/\tx/",
+                    'https://wse-previews.pages.dev/"x'):
+            with self.subTest(url=bad), patch.dict(os.environ, {"WSE_DEMO_BASE_URL": bad}):
+                with self.assertRaisesRegex(RuntimeError, "whitespace, control"):
+                    deploy.demo_base_url()
+        self.assertEqual(deploy._http_status("http://127.0.0.1/a b"), (0, ""))   # InvalidURL is not a crash
 
     def test_upload_refuses_without_credentials_or_with_a_bad_name(self):
         with patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": ""}), self.assertRaises(RuntimeError):
@@ -248,6 +297,41 @@ class RunBoundedTests(unittest.TestCase):
             timeout=60, env=dict(os.environ), cwd=".")
         self.assertEqual(code, 0)
         self.assertEqual(out, "⛅️ wrangler")
+
+    def test_child_keeps_the_console_group_and_gets_no_stdin(self):
+        proc = unittest.mock.MagicMock(returncode=0)
+        proc.communicate.return_value = (b"ok", None)
+        with patch.object(deploy.subprocess, "Popen", return_value=proc) as popen:
+            deploy._run_bounded(["npx"], timeout=5, env={}, cwd=".")
+        kwargs = popen.call_args.kwargs
+        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)   # no cmd.exe "Terminate batch job?" prompt
+        self.assertNotIn("creationflags", kwargs)            # Ctrl+C must still reach Wrangler on Windows
+        self.assertEqual(kwargs.get("start_new_session", False), os.name != "nt")
+
+    def test_interrupt_kills_the_tree(self):
+        killed = []
+        real_kill = deploy._kill_tree
+
+        def spy(proc):
+            killed.append(proc)
+            real_kill(proc)
+
+        real_popen, calls = subprocess.Popen, []
+
+        def popen(*args, **kwargs):   # only the Wrangler stand-in is "interrupted"; taskkill runs normally
+            proc = real_popen(*args, **kwargs)
+            calls.append(proc)
+            if len(calls) == 1:
+                proc.communicate = unittest.mock.Mock(side_effect=KeyboardInterrupt)
+            return proc
+
+        with patch.object(deploy, "_kill_tree", side_effect=spy), patch.object(subprocess, "Popen", side_effect=popen):
+            with self.assertRaises(KeyboardInterrupt):
+                deploy._run_bounded([sys.executable, "-c", "import time; time.sleep(120)"], timeout=60,
+                                    env=dict(os.environ), cwd=".")
+        self.assertEqual(len(killed), 1)
+        self.assertIsNotNone(killed[0].wait(timeout=30))
+        killed[0].stdout.close()
 
     def test_timeout_kills_the_whole_process_tree(self):
         # The grandchild inherits the output pipe, as node/wrangler does under npx.cmd.

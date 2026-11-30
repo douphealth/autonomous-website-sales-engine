@@ -175,17 +175,26 @@ def cmd_export_demos(args):
     if target:
         out["target"] = {k: target[k] for k in ("project", "production_branch", "hosts", "created")}
         base = deploy.demo_base_url()
-        out["upload"] = deploy.upload_cloudflare(Path(out["root"]), args.project, target["production_branch"])
-        if out["upload"]["returncode"] == 0:
-            out["smoke"] = deploy.smoke_check(Path(out["root"]), base)
-        smoke = out.get("smoke") or {}
-        # Live outreach only links to a base URL whose latest upload passed this check.
-        out["verified"] = bool(out["upload"]["returncode"] == 0 and smoke.get("unknown_path_404")
-                               and smoke.get("preview_ok") is not False)
-        store.log("deploy", "demos_uploaded", None, {"project": args.project, "count": out["exported"],
-                                                     "returncode": out["upload"]["returncode"],
-                                                     "timed_out": out["upload"]["timed_out"], "smoke": smoke,
-                                                     "base_url": base, "verified": out["verified"]})
+        root = Path(out["root"])
+        tokens = deploy.exported_tokens(root)
+        out["verified"] = False
+        try:
+            out["upload"] = deploy.upload_cloudflare(root, args.project, target["production_branch"])
+            if out["upload"]["returncode"] == 0:
+                out["smoke"] = deploy.smoke_check(root, base)
+            smoke = out.get("smoke") or {}
+            # Live outreach only links to previews of the latest upload, and only if a real
+            # preview answered with its own canonical URL and an unknown path gave a 404.
+            out["verified"] = bool(out["upload"]["returncode"] == 0 and tokens
+                                   and smoke.get("preview_ok") is True and smoke.get("unknown_path_404"))
+        finally:
+            # Logged even if the upload is interrupted, so an unchecked deployment never
+            # leaves an older verification in force. Tokens stay in the private store only.
+            upload = out.get("upload") or {}
+            store.log("deploy", "demos_uploaded", None, {
+                "project": args.project, "count": out["exported"], "returncode": upload.get("returncode"),
+                "timed_out": upload.get("timed_out"), "smoke": out.get("smoke") or {}, "base_url": base,
+                "verified": out["verified"], "tokens": tokens if out["verified"] else []})
     _print(out)
 
 

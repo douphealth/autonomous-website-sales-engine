@@ -67,9 +67,13 @@ def write_shell(root: Path) -> None:
 
 
 def demo_base_url() -> str:
-    url = os.environ.get("WSE_DEMO_BASE_URL") or config.settings().get("deploy", {}).get("demo_base_url", "")
+    url = (os.environ.get("WSE_DEMO_BASE_URL") or config.settings().get("deploy", {}).get("demo_base_url", "")).strip()
     if not url.startswith("https://") or url.startswith("https://preview.invalid"):
         raise RuntimeError("Set deploy.demo_base_url (https://...) in data/settings.json or WSE_DEMO_BASE_URL")
+    if re.search(r"[\s\x00-\x1f\x7f\"'<>\\]", url):
+        # urlparse silently drops CR/LF/tab, so such a value would pass host checks and then
+        # be written into every canonical link.
+        raise RuntimeError("deploy.demo_base_url contains whitespace, control or quote characters")
     return url.rstrip("/") + "/"
 
 
@@ -194,25 +198,31 @@ def preview_target(project: str, base_url: str) -> dict:
 def _kill_tree(proc: subprocess.Popen) -> None:
     """Kill a process and its children (npx -> npm -> node wrangler); killing only the
     top process on Windows leaves Wrangler holding the output pipes open."""
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=60)
-    else:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
     try:
-        proc.kill()
-    except OSError:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=60)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
         pass
+    finally:
+        try:
+            proc.kill()   # at least the direct child, whatever happened above
+        except OSError:
+            pass
 
 
 def _run_bounded(cmd: list[str], *, timeout: float, env: dict, cwd: str) -> tuple[int | None, str]:
     """Run with a hard timeout over the whole process tree; output is decoded as UTF-8
-    (Wrangler prints emoji, which the Windows cp1252 locale cannot decode)."""
-    extra = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
-             else {"start_new_session": True})
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, cwd=cwd, **extra)
+    (Wrangler prints emoji, which the Windows cp1252 locale cannot decode).
+
+    On Windows the child stays in the console's process group so Ctrl+C reaches Wrangler
+    (taskkill /T needs no separate group). On POSIX it gets its own session so the whole
+    group can be killed. Any exception here, KeyboardInterrupt included, kills the tree.
+    """
+    extra = {} if os.name == "nt" else {"start_new_session": True}
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            env=env, cwd=cwd, **extra)
     try:
         output, _ = proc.communicate(timeout=timeout)
         code: int | None = proc.returncode
@@ -223,6 +233,9 @@ def _run_bounded(cmd: list[str], *, timeout: float, env: dict, cwd: str) -> tupl
         except subprocess.TimeoutExpired:
             output = b""
         code = None
+    except BaseException:
+        _kill_tree(proc)
+        raise
     return code, (output or b"").decode("utf-8", "replace")
 
 
@@ -244,10 +257,15 @@ def upload_cloudflare(root: Path, project: str, production_branch: str) -> dict:
     cmd = [npx, "--yes", "wrangler@4", "pages", "deploy", str(root), "--project-name", project,
            "--branch", production_branch, "--commit-dirty=true", "--commit-message", f"wse previews {now_iso()}"]
     code, output = _run_bounded(cmd, timeout=UPLOAD_TIMEOUT_S, env=env, cwd=str(tools))
-    tail = output[-800:].strip()
     for token_dir in (p.name for p in root.iterdir() if p.is_dir()):
-        tail = tail.replace(token_dir, "<token>")   # never print preview tokens
-    return {"returncode": code, "timed_out": code is None, "branch": production_branch, "tail": tail}
+        output = output.replace(token_dir, "<token>")   # redact before truncating, so no token is cut in half
+    return {"returncode": code, "timed_out": code is None, "branch": production_branch,
+            "tail": output[-800:].strip()}
+
+
+def exported_tokens(root: Path) -> list[str]:
+    """Preview token directories in an export root (ignores tool directories such as .wrangler)."""
+    return sorted(p.name for p in Path(root).iterdir() if p.is_dir() and TOKEN_DIR_RE.fullmatch(p.name))
 
 
 def _http_status(url: str) -> tuple[int, str]:
@@ -256,14 +274,14 @@ def _http_status(url: str) -> tuple[int, str]:
             return resp.status, resp.read(200_000).decode("utf-8", "replace")
     except HTTPError as exc:
         return exc.code, ""
-    except (URLError, TimeoutError, OSError):
+    except (URLError, TimeoutError, OSError, ValueError, http.client.HTTPException):
         return 0, ""
 
 
 def smoke_check(root: Path, base_url: str, attempts: int = 4, wait_s: float = 5.0) -> dict:
     """After upload: one exported preview must answer 200 and name its own URL as canonical,
     and an unknown path must answer 404. Reports booleans only, never tokens."""
-    tokens = sorted(p.name for p in root.iterdir() if p.is_dir() and TOKEN_DIR_RE.fullmatch(p.name))
+    tokens = exported_tokens(root)
     out = {"preview_ok": None, "unknown_path_404": None}
     for attempt in range(attempts):
         if tokens:

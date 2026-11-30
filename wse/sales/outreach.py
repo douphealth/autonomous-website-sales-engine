@@ -131,25 +131,37 @@ def _channel(business: dict) -> str | None:
     return None
 
 
-def verified_preview_base(store: Store) -> str | None:
-    """Base URL of the latest preview upload, if its live smoke check passed.
+def verified_preview(store: Store) -> tuple[str, frozenset[str]] | None:
+    """(base URL, uploaded tokens) of the latest preview upload, if its live smoke check passed.
 
-    Only the most recent upload counts: if it failed, the hosted previews may be
-    missing or stale, so live sends stop until an upload is verified again.
+    Only the most recent upload counts: if it failed or was interrupted, the hosted
+    previews may be missing or stale, so live sends stop until an upload is verified again.
     """
     row = store.one("SELECT payload FROM events WHERE actor='deploy' AND kind='demos_uploaded' ORDER BY id DESC LIMIT 1")
     if not row:
         return None
     payload = loads(row["payload"], {})
-    base = payload.get("base_url") or ""
-    return base if payload.get("verified") and base.startswith("https://") else None
+    base, tokens = payload.get("base_url") or "", payload.get("tokens") or []
+    if payload.get("verified") is True and base.startswith("https://") and tokens:
+        return base, frozenset(tokens)
+    return None
 
 
-def preview_link_problem(verified_base: str | None, body: str) -> str | None:
-    if not verified_base:
+def verified_preview_base(store: Store) -> str | None:
+    v = verified_preview(store)
+    return v[0] if v else None
+
+
+def preview_link_problem(verified: tuple[str, frozenset[str]] | None, body: str) -> str | None:
+    """Every preview link in a live message must point at a preview in the latest verified upload."""
+    if not verified:
         return "previews not uploaded and verified (run export-demos --upload)"
-    if verified_base not in body:
-        return "preview link is not on the verified preview host (re-draft after export-demos --upload)"
+    base, tokens = verified
+    linked = re.findall(re.escape(base) + r"([A-Za-z0-9_-]{24})/", body)
+    if not linked:
+        return "message has no link on the verified preview host (re-draft after export-demos --upload)"
+    if any(t not in tokens for t in linked):
+        return "preview was not in the latest verified upload (run export-demos --upload, then send)"
     return None
 
 
@@ -255,7 +267,7 @@ def send_approved(store: Store, live: bool = False, now: datetime | None = None)
     if live_ok and not compliance.in_send_window(now):
         out["blocked"].append("outside weekday business-hours send window")
         return out
-    verified_base = verified_preview_base(store) if live_ok else None
+    verified = verified_preview(store) if live_ok else None
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     sent_today = store.one("SELECT COUNT(*) FROM outreach WHERE sent_at LIKE ?", (today + "%",))[0]
     folder = private_dir(outbox() / "sent")
@@ -269,7 +281,7 @@ def send_approved(store: Store, live: bool = False, now: datetime | None = None)
         if sent_today >= cfg["daily_cap"]:
             out["deferred"] += 1
             continue
-        link_problem = preview_link_problem(verified_base, row["body"]) if live_ok else None
+        link_problem = preview_link_problem(verified, row["body"]) if live_ok else None
         if link_problem:
             out["blocked"].append(f"{row['id']}: {link_problem}")
             continue
