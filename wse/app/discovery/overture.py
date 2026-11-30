@@ -264,7 +264,8 @@ async def resolve_release(settings: Settings, *, client: httpx.AsyncClient | Non
         return configured, {"release_verified": True, "latest_release": latest}
     if latest:
         return latest, {"release_verified": True, "release_fallback_from": configured}
-    raise SourceUnavailable(f"Overture release {configured} is not listed and the catalog names no latest release")
+    raise SourceUnavailable(f"Overture release {configured} is not listed and the catalog names no latest release",
+                            requests=1)
 
 
 class OvertureAdapter:
@@ -289,14 +290,21 @@ class OvertureAdapter:
         release = settings.overture_release
         if self._verify_release:
             release, notes = await resolve_release(settings, client=self._client)
+        requests = 1 if self._verify_release else 0  # the catalog request (S3 reads are not counted)
         started = time.monotonic()
-        scan = await asyncio.to_thread(scan_places, request.bbox, release, request.profession,
-                                       self._reader_factory or default_reader)
+        try:
+            scan = await asyncio.to_thread(scan_places, request.bbox, release, request.profession,
+                                           self._reader_factory or default_reader)
+        except SourceUnavailable as exc:  # report the catalog request made before the read failed
+            raise SourceUnavailable(str(exc), requests=exc.requests + requests, cost_usd=exc.cost_usd) from None
+        except Exception as exc:
+            first = str(exc).splitlines()[0] if str(exc) else ""
+            raise SourceUnavailable(f"Overture read failed: {type(exc).__name__}: {first}"[:300],
+                                    requests=requests) from exc
         businesses, skipped = convert_rows(scan.rows, release, request.profession)
         notes.update({"release": release, "rows_scanned": scan.scanned, "rows_matched": len(scan.rows),
                       "scan_s": round(time.monotonic() - started, 2)})
-        return AdapterResult(source=SOURCE, businesses=businesses, requests=1 if self._verify_release else 0,
-                             skipped=skipped, notes=notes)
+        return AdapterResult(source=SOURCE, businesses=businesses, requests=requests, skipped=skipped, notes=notes)
 
 
 __all__ = ["COLUMNS", "OvertureAdapter", "STAC_CATALOG_URL", "ScanResult", "convert_rows", "default_reader",

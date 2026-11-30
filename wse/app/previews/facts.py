@@ -3,16 +3,24 @@
 Everything a preview says about the business comes from here: name, profession, phone, email,
 address, coordinates and listed opening hours. Nothing else is asserted.
 
-Opening hours are not a lead column. They are read from ``lead.provenance`` when discovery stored
-them, in the first of these shapes that is present:
+Opening hours are not a lead column. They are read from ``lead.provenance`` in the first of these
+shapes that is present:
 
-* ``provenance["hours"]``: a list of display lines (or one string), stored by any source;
-* ``provenance["regularOpeningHours"]["weekdayDescriptions"]`` (also under ``provenance["google_places"]``):
-  the Google Places API (New) field, see
-  https://developers.google.com/maps/documentation/places/web-service/reference/rest/v1/places#OpeningHours;
+* ``provenance["hours"]``: a list of display lines (or one string), set by hand or by an import;
 * ``provenance["opening_hours"]`` (also under ``provenance["osm"]["tags"]``): an OpenStreetMap
-  ``opening_hours`` tag value. Simple values ("Mo-Fr 08:00-17:00; Sa 09:00-12:00") also become the
-  schema.org ``openingHours`` property; anything more complex is only shown as text.
+  ``opening_hours`` tag value;
+* ``provenance["sources"][source][i]["opening_hours"]``: where Phase 2 discovery keeps the value of each
+  stored source member (:mod:`wse.app.discovery.run`; only the OSM adapter has one, since the Overture
+  places schema carries no opening hours, https://docs.overturemaps.org/schema/reference/places/place/).
+  Members of one business that disagree give no hours at all: a preview never picks between them.
+
+OpenStreetMap values that are simple ("Mo-Fr 08:00-17:00; Sa 09:00-12:00") also become the schema.org
+``openingHours`` property; anything more complex is only shown as text.
+
+Google Places hours (``regularOpeningHours``) are never read, from any shape: discovery stores no Google
+content beyond the place id (:data:`wse.app.discovery.base.TRANSIENT_SOURCES`), and a preview is stored
+HTML, so showing them would store them
+(https://developers.google.com/maps/documentation/places/web-service/policies).
 """
 from __future__ import annotations
 
@@ -26,6 +34,7 @@ from wse.sitegen.content import display_name
 from wse.text import email_domain, phone_key
 
 from .. import professions
+from ..discovery.base import TRANSIENT_SOURCES
 from ..professions import Family, Profession
 
 _OSM_DAY = r"(?:Mo|Tu|We|Th|Fr|Sa|Su)"
@@ -61,6 +70,9 @@ class PreviewFacts:
     lon: float | None = None
     hours: tuple[str, ...] = ()
     schema_hours: tuple[str, ...] = field(default=())
+    #: Credits the listing data's licences require on a published page (OSM data is ODbL, which requires
+    #: "© OpenStreetMap contributors"; https://www.openstreetmap.org/copyright). Empty when no credited source.
+    data_credits: tuple[str, ...] = field(default=())
 
     @property
     def family(self) -> Family:
@@ -152,7 +164,24 @@ def facts_from_lead(lead: Any) -> PreviewFacts:
         lon=_coord(getattr(lead, "lon", None), 180.0),
         hours=hours,
         schema_hours=schema_hours,
+        data_credits=data_credits(provenance if isinstance(provenance, Mapping) else {}),
     )
+
+
+#: Source name -> the credit its licence asks for (ODbL for OSM; Overture's places data is CDLA-Permissive-2.0,
+#: which needs no credit, but naming it keeps the provenance honest).
+_CREDITS = {
+    "osm": "\N{COPYRIGHT SIGN} OpenStreetMap contributors (ODbL, openstreetmap.org/copyright)",
+    "overture": "Overture Maps Foundation",
+}
+
+
+def data_credits(provenance: Mapping[str, Any]) -> tuple[str, ...]:
+    """Credits for the discovery sources this lead's stored listing data came from (``provenance["sources"]``)."""
+    sources = provenance.get("sources")
+    if not isinstance(sources, Mapping):
+        return ()
+    return tuple(_CREDITS[name] for name in ("osm", "overture") if sources.get(name))
 
 
 def tidy_name(raw: str) -> str:
@@ -203,20 +232,39 @@ def listed_hours(provenance: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[
     lines = _string_lines(provenance.get("hours"))
     if lines:
         return lines, ()
-    for holder in (provenance, provenance.get("google_places")):
-        if isinstance(holder, Mapping):
-            regular = holder.get("regularOpeningHours")
-            if isinstance(regular, Mapping):
-                lines = _string_lines(regular.get("weekdayDescriptions"))
-                if lines:
-                    return lines, ()
     osm = provenance.get("opening_hours")
-    if not isinstance(osm, str):
+    if not isinstance(osm, str) or not osm.strip():
         tags = provenance.get("osm", {}).get("tags") if isinstance(provenance.get("osm"), Mapping) else None
         osm = tags.get("opening_hours") if isinstance(tags, Mapping) else None
+    if not isinstance(osm, str) or not osm.strip():
+        osm = source_opening_hours(provenance)
     if isinstance(osm, str) and osm.strip():
         return osm_hours(osm)
     return (), ()
+
+
+def source_opening_hours(provenance: Mapping[str, Any]) -> str | None:
+    """The ``opening_hours`` value stored on the business's source members (``provenance["sources"]``,
+    the Phase 2 layout), or None when no member has one or when members disagree. Members of a
+    transient source (Google) are skipped: their content is never stored or shown."""
+    sources = provenance.get("sources")
+    if not isinstance(sources, Mapping):
+        return None
+    found: dict[str, str] = {}
+    for source in sorted(str(s) for s in sources):
+        if source in TRANSIENT_SOURCES:
+            continue
+        members = sources.get(source)
+        for member in members if isinstance(members, list) else ():
+            value = member.get("opening_hours") if isinstance(member, Mapping) else None
+            if isinstance(value, str) and value.strip():
+                found.setdefault(_hours_key(value), " ".join(value.split()))
+    return next(iter(found.values())) if len(found) == 1 else None
+
+
+def _hours_key(value: str) -> str:
+    """Comparison form of an opening_hours value (spacing around rules and separators ignored)."""
+    return "; ".join(" ".join(rule.split()) for rule in value.split(";") if rule.strip())
 
 
 def osm_hours(value: str) -> tuple[tuple[str, ...], tuple[str, ...]]:

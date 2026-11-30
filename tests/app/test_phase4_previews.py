@@ -49,8 +49,7 @@ FAMILY_LEADS: dict[str, dict[str, Any]] = {
     "home_service": {"name": "Example Plumbing 1", "profession": "plumber", "category": "plumbing",
                      "provenance": {"opening_hours": OSM_HOURS}},
     "restaurant": {"name": "Example Diner 2", "profession": "restaurant", "category": "restaurant",
-                   "provenance": {"regularOpeningHours": {"weekdayDescriptions": [
-                       "Monday: Closed", "Tuesday: 11:00 AM – 9:00 PM"]}}},
+                   "provenance": {"hours": ["Monday: Closed", "Tuesday: 11:00 AM – 9:00 PM"]}},
     "dental": {"name": "Example Dental 3", "profession": "dentist", "category": "dentist",
                "provenance": {"hours": ["Mon–Thu 8:00–17:00"]}},
     "auto": {"name": "Example Auto Repair 4", "profession": "auto_repair", "category": "auto_repair",
@@ -161,6 +160,20 @@ def test_render_escapes_listing_text(settings: Settings) -> None:
     assert data["name"] == 'Joe\'s <b>"Shop"</b> & Co'
     script = re.search(r'<script type="application/ld\+json">(.*?)</script>', html, re.DOTALL)
     assert script is not None and "</b>" not in script.group(1) and r"\u003c/b\u003e" in script.group(1)
+
+
+def test_footer_credits_the_listing_data_sources(settings: Settings) -> None:
+    """OSM data is ODbL: a published page built from it must say "© OpenStreetMap contributors"."""
+    osm = fixture_lead("home_service", provenance={"sources": {"osm": [{"id": "node/1"}], "overture": [{"id": "o1"}]}})
+    assert facts_from_lead(osm).data_credits == (
+        "\N{COPYRIGHT SIGN} OpenStreetMap contributors (ODbL, openstreetmap.org/copyright)", "Overture Maps Foundation")
+    files = render_preview(osm, settings)
+    assert "OpenStreetMap contributors (ODbL, openstreetmap.org/copyright); Overture Maps Foundation." in \
+        parse(files["index.html"]).text
+    assert qa_for(osm, settings, files)["passed"]
+    google_only = fixture_lead("home_service", provenance={"sources": {"google": [{"id": "g1"}]}})
+    assert facts_from_lead(google_only).data_credits == ()
+    assert "Listing data:" not in render_preview(google_only, settings)["index.html"]
 
 
 def test_restaurant_menu_is_an_empty_placeholder(settings: Settings) -> None:
@@ -284,8 +297,40 @@ def test_jsonld_opening_hours_only_from_simple_osm_hours(settings: Settings) -> 
     html = render_preview(complex_hours, settings)["index.html"]
     assert "openingHours" not in jsonld_of(html)
     assert "Mo-Fr 08:00-17:00; PH off" in parse(html).text
-    google = jsonld_of(render_preview(fixture_lead("restaurant"), settings)["index.html"])
-    assert "openingHours" not in google
+    display_lines = jsonld_of(render_preview(fixture_lead("restaurant"), settings)["index.html"])
+    assert "openingHours" not in display_lines  # free-text lines never become schema.org values
+
+
+def test_hours_from_the_discovery_layout(settings: Settings) -> None:
+    """Regression: hours that discovery keeps per source member (provenance["sources"]) were never read."""
+    stored = {"sources": {"osm": [{"id": "node/1", "opening_hours": " Mo-Fr 08:00-17:00 ;Sa 09:00-12:00"},
+                                  {"id": "way/2", "opening_hours": "Mo-Fr 08:00-17:00; Sa 09:00-12:00"}],
+                          "overture": [{"id": "o1", "category": "plumbing"}], "google": [{"id": "gp-1"}]}}
+    facts = facts_from_lead(fixture_lead("home_service", provenance=stored))
+    assert facts.schema_hours == ("Mo-Fr 08:00-17:00", "Sa 09:00-12:00")
+    assert facts.hours == ("Mon\N{EN DASH}Fri: 08:00 \N{EN DASH} 17:00", "Sat: 09:00 \N{EN DASH} 12:00")
+    # Explicit display lines and a top-level OSM value win over the per-source layout.
+    assert facts_from_lead(fixture_lead("home_service", provenance={**stored, "hours": ["By appointment"]})).hours \
+        == ("By appointment",)
+    assert facts_from_lead(fixture_lead("home_service", provenance={**stored, "opening_hours": "Mo 09:00-10:00"})) \
+        .schema_hours == ("Mo 09:00-10:00",)
+
+    conflicting = {"sources": {"osm": [{"id": "node/1", "opening_hours": "Mo-Fr 08:00-17:00"},
+                                       {"id": "way/2", "opening_hours": "Mo-Sa 07:00-19:00"}]}}
+    assert facts_from_lead(fixture_lead("home_service", provenance=conflicting)).hours == ()
+
+
+@pytest.mark.parametrize("provenance", [
+    {"regularOpeningHours": {"weekdayDescriptions": ["Monday: 7:00 AM – 9:00 PM"]}},
+    {"google_places": {"regularOpeningHours": {"weekdayDescriptions": ["Monday: 7:00 AM – 9:00 PM"]}}},
+    {"sources": {"google": [{"id": "gp-1", "opening_hours": "Mo 07:00-21:00"}]}},
+])
+def test_google_hours_are_never_shown(settings: Settings, provenance: dict[str, Any]) -> None:
+    # Google content may not be stored, and a built preview is stored HTML.
+    lead = fixture_lead("home_service", provenance=provenance)
+    assert facts_from_lead(lead).hours == ()
+    html = render_preview(lead, settings)["index.html"]
+    assert "7:00 AM" not in html and "07:00" not in html
 
 
 # ------------------------------------------------------------------------------------------------- QA

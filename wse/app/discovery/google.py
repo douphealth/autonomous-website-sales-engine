@@ -88,8 +88,10 @@ _STATUS = {"OPERATIONAL": OPEN, "CLOSED_TEMPORARILY": TEMPORARILY_CLOSED, "CLOSE
 @dataclass(slots=True)
 class _Run:
     budget: int
-    #: Requests started (each page is one request; retries of the same page are not counted again).
+    #: Pages started, the budget counter (retries of the same page are not counted again).
     requests: int = 0
+    #: HTTP requests sent, retries included: what the run report shows as the source's requests.
+    sent: int = 0
     #: Requests answered with HTTP 200 (billed).
     billed: int = 0
     exhausted: bool = False
@@ -220,9 +222,14 @@ class GooglePlacesAdapter:
                         return await client.post(SEARCH_URL, json=dict(body), headers=headers,
                                                  timeout=settings.http_timeout_s)
 
-                    response, _ = await send_with_retry(
-                        send, attempts=settings.max_retries + 1, backoff_base_s=settings.backoff_base_s,
-                        sleep=self._sleep, what="Google Places Text Search")
+                    try:
+                        response, attempts = await send_with_retry(
+                            send, attempts=settings.max_retries + 1, backoff_base_s=settings.backoff_base_s,
+                            sleep=self._sleep, what="Google Places Text Search")
+                    except SourceUnavailable as exc:  # retries used up: they were still sent
+                        run.sent += exc.requests
+                        raise
+                run.sent += attempts
                 if response.status_code != 200:
                     raise SourceUnavailable(f"Google Places HTTP {response.status_code}")
                 run.billed += 1
@@ -282,14 +289,14 @@ class GooglePlacesAdapter:
                 run.skipped["missing_identity"] += 1
             else:
                 businesses.append(raw)
-        notes: dict[str, Any] = {"budget": run.budget, "budget_exhausted": run.exhausted,
+        notes: dict[str, Any] = {"budget": run.budget, "budget_used": run.requests, "budget_exhausted": run.exhausted,
                                  "saturated_tiles": run.saturated_tiles, "searches": len(searches),
                                  "billed_requests": run.billed}
         if run.error is not None:
             notes["failed_searches"] = run.failed_searches
             if not businesses:
-                raise SourceUnavailable(run.error, requests=run.requests, cost_usd=run.cost_usd)
-        return AdapterResult(source=SOURCE, businesses=businesses, requests=run.requests, cost_usd=run.cost_usd,
+                raise SourceUnavailable(run.error, requests=run.sent, cost_usd=run.cost_usd)
+        return AdapterResult(source=SOURCE, businesses=businesses, requests=run.sent, cost_usd=run.cost_usd,
                              skipped=run.skipped, notes=notes, error=run.error)
 
 

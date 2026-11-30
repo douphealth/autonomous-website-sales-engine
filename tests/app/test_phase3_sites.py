@@ -1,6 +1,9 @@
 """Phase 3 site probes, listed-URL classification and candidate domains (offline)."""
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -18,6 +21,7 @@ from tests.app.test_phase3_support import (
     make_client,
 )
 from wse.app.settings import Settings
+from wse.app.verify import sites as sites_mod
 from wse.app.verify.candidates import (
     MAX_CANDIDATES,
     Candidate,
@@ -487,6 +491,79 @@ def test_brand_from_provenance() -> None:
     assert provenance_brand({"sources": {"overture": [{"brand": None}]}}) is None
     lead = make_lead(make_campaign(), 3, provenance={"sources": {"overture": [{"brand": "Pipewell"}]}})
     assert BusinessFacts.from_lead(lead).brand == "Pipewell"
+
+
+class _SlowWork:
+    """Wraps a CPU step with a blocking sleep and records the threads it ran on and its concurrency."""
+
+    def __init__(self, func: Any, delay_s: float) -> None:
+        self.func, self.delay_s = func, delay_s
+        self.threads: list[int] = []
+        self.active = self.max_active = 0
+        self._lock = threading.Lock()
+
+    def __call__(self, *args: Any, **kw: Any) -> Any:
+        with self._lock:
+            self.threads.append(threading.get_ident())
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            time.sleep(self.delay_s)
+            return self.func(*args, **kw)
+        finally:
+            with self._lock:
+                self.active -= 1
+
+
+async def test_page_parsing_and_identity_run_off_the_event_loop(settings: Settings, web: LocalWeb,
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    # Regression: parse() and the identity classifier ran inline (about 0.6 s on a 1.5 MB page), stalling
+    # every other fetch on the loop while their timeouts kept running.
+    slow_parse = _SlowWork(parse, 0.3)
+    slow_judge = _SlowWork(sites_mod.judge_identity, 0.2)
+    monkeypatch.setattr(sites_mod, "parse", slow_parse)
+    monkeypatch.setattr(sites_mod, "judge_identity", slow_judge)
+    web.page("acme.test", business_page("Acme Plumbing", city="Exampleville", links=[("/contact", "Contact")]))
+    web.page("acme.test", business_page("Acme Plumbing", phone=PHONE), path="/contact")
+    ticks: list[float] = []
+
+    async def ticker() -> None:
+        while True:
+            ticks.append(time.monotonic())
+            await asyncio.sleep(0.01)
+
+    task = asyncio.create_task(ticker())
+    try:
+        result = await probe(settings, web, "acme.test")
+    finally:
+        task.cancel()
+    assert result.verdict is Verdict.FIRST_PARTY and result.identity == "verified_first_party"
+    assert len(slow_parse.threads) == 2 and len(slow_judge.threads) == 2  # home page, then with the contact page
+    loop_thread = threading.get_ident()
+    assert loop_thread not in slow_parse.threads + slow_judge.threads
+    # The loop kept running (inline, each page would have stalled it for 0.5 s: 0.3 s parse + 0.2 s judge).
+    assert max(b - a for a, b in zip(ticks, ticks[1:], strict=False)) < 0.25
+
+
+async def test_offloaded_parsing_is_bounded_and_deterministic(settings: Settings, web: LocalWeb,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    kinds = [business_page("Acme Plumbing", phone=PHONE), business_page("Acme Plumbing", city="Exampleville"),
+             PARKED_PAGE, UNRELATED_PAGE]
+    pages = {f"acme{i}.test": kinds[i % len(kinds)] for i in range(12)}
+    record = ACME.identity_record()
+    # Reference: the same pure judgement made inline, before the monkeypatch slows the pool's work down.
+    inline = {host: sites_mod.judge_identity(record, parse(html), host) for host, html in pages.items()}
+    slow_parse = _SlowWork(parse, 0.05)
+    monkeypatch.setattr(sites_mod, "parse", slow_parse)
+    for host, html in pages.items():
+        web.page(host, html)
+    async with make_client(settings, web, FakeResolver()) as client:
+        first = await asyncio.gather(*(probe_site(client, ACME, host, follow_contact=False) for host in pages))
+        again = await asyncio.gather(*(probe_site(client, ACME, host, follow_contact=False) for host in pages))
+    assert 1 <= slow_parse.max_active <= sites_mod.CPU_WORKERS
+    assert [(p.identity, p.signals) for p in first] == [inline[host] for host in pages]
+    assert [(p.verdict, p.identity, p.signals) for p in first] == [(p.verdict, p.identity, p.signals) for p in again]
+    assert {p.verdict for p in first} == {Verdict.FIRST_PARTY, Verdict.PARKED, Verdict.UNRELATED}
 
 
 async def test_franchisor_site_is_not_the_local_business(settings: Settings, web: LocalWeb) -> None:

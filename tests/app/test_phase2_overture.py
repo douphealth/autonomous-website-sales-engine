@@ -16,6 +16,7 @@ from wse.app.discovery.overture import (
     releases_from_catalog,
     scan_places,
 )
+from wse.app.discovery.run import _run_adapter
 from wse.app.settings import Settings
 from wse.app.taxonomy import sources_for
 
@@ -165,3 +166,24 @@ async def test_overture_adapter_checks_the_release(settings: Settings, configure
     assert seen == [expected] and result.notes["release"] == expected
     assert result.notes[note[0]] == note[1]
     assert result.notes["rows_scanned"] == 6 and len(result.businesses) == 4
+
+
+@pytest.mark.parametrize("failure", ["unlisted-release", "schema-mismatch", "read-error"])
+async def test_overture_failure_reports_the_catalog_request(settings: Settings, failure: str) -> None:
+    # Regression: a failed Overture run reported requests=0 although the release catalog had been fetched.
+    def reader(bbox: Any, release: str) -> Any:
+        if failure == "read-error":
+            raise OSError("S3 read timed out")
+        return pa.Table.from_pylist([], schema=pa.schema([("id", STR), ("names", NAMES)])).to_reader()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"links": []} if failure == "unlisted-release" else CATALOG)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = OvertureAdapter(client=client, reader_factory=reader)
+        with pytest.raises(SourceUnavailable) as info:
+            await adapter.discover(request_for(dataclasses.replace(settings, overture_release="2026-11-18.0")))
+        _, report = await _run_adapter(adapter, request_for(settings))
+    assert info.value.requests == 1 and report.status == "error" and report.requests == 1
+    assert {"unlisted-release": "not listed", "schema-mismatch": "schema", "read-error": "OSError"}[failure] in str(
+        info.value)

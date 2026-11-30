@@ -19,9 +19,11 @@ from wse.app.discovery.osm import parse_response
 from wse.app.discovery.run import default_adapters, make_slug
 from wse.app.geocoding import MinIntervalLimiter, RegionTooLarge
 from wse.app.models import BusinessLead, Campaign, LeadTransition, WebsiteStatus
+from wse.app.previews import facts_from_lead, render_preview
 from wse.app.settings import Settings
 from wse.app.states import LeadState, ReasonCode, transition
 from wse.app.taxonomy import sources_for
+from wse.verify.page import parse as parse_html
 
 from .factories import make_campaign, make_lead
 from .test_phase2_support import ScriptedAdapter, raw
@@ -425,6 +427,45 @@ async def test_works_with_a_session_that_expires_on_commit(
         campaign = await new_campaign(session)
         report = await run_discovery(session, campaign, settings, adapters=adapters(), client=client)
     assert report.geocoded and report.inserted == 7 and report.live_total == 3
+
+
+OSM_HOURS = "Mo-Fr 08:00-17:00; Sa 09:00-12:00"
+
+
+async def test_osm_opening_hours_reach_the_preview(session: AsyncSession, settings: Settings) -> None:
+    # Regression (cross-phase): discovery kept OSM opening_hours at provenance["sources"]["osm"][i], but the
+    # preview facts only looked at top-level keys, so listed hours never reached a preview.
+    campaign = await new_campaign(session, min_lon=-83.1, min_lat=39.9, max_lon=-82.9, max_lat=40.1)
+    elements = {"elements": [
+        {"type": "node", "id": 31, "lat": 39.9500, "lon": -83.0,
+         "tags": {"craft": "plumber", "name": "Example Plumbing 31", "opening_hours": OSM_HOURS}},
+        {"type": "node", "id": 32, "lat": 39.9700, "lon": -83.0,
+         "tags": {"craft": "plumber", "name": "Example Plumbing 32", "opening_hours": "Mo-Fr 07:00-15:00"}},
+        {"type": "way", "id": 33, "center": {"lat": 39.9701, "lon": -83.0},
+         "tags": {"craft": "plumber", "name": "Example Plumbing 32", "opening_hours": "Mo-Sa 06:00-20:00"}}]}
+    found, _, _ = parse_response(elements, sources_for("plumber"))
+    google_hours = {"regularOpeningHours": {"weekdayDescriptions": ["Monday: 6:00 AM – 11:00 PM"]}}
+    google = ScriptedAdapter("google", [raw("google", "gp-31", "Example Plumbing 31", lat=39.9500,
+                                            operating_status="open", provenance=google_hours)])
+    overture = ScriptedAdapter("overture", [raw("overture", "o31", "Example Plumbing 31", lat=39.9500,
+                                                phone="+16145550131")])
+    await run_discovery(session, campaign, settings, adapters=[overture, ScriptedAdapter("osm", found), google])
+    leads = await leads_of(session, campaign)
+
+    lead = leads["Example Plumbing 31"]
+    assert sorted(lead.provenance["sources"]) == ["google", "osm", "overture"]
+    assert lead.provenance["sources"]["osm"][0]["opening_hours"] == OSM_HOURS
+    assert "11:00 PM" not in repr(lead.provenance)  # Google's hours are never stored
+    facts = facts_from_lead(lead)
+    assert facts.hours == ("Mon\N{EN DASH}Fri: 08:00 \N{EN DASH} 17:00", "Sat: 09:00 \N{EN DASH} 12:00")
+    assert facts.schema_hours == ("Mo-Fr 08:00-17:00", "Sa 09:00-12:00")
+    html = render_preview(lead, settings)["index.html"]
+    assert "Sat: 09:00 \N{EN DASH} 12:00" in parse_html(html).text and "11:00 PM" not in html
+
+    # Two OSM elements of one business that disagree: no hours are asserted rather than a guess.
+    conflicting = leads["Example Plumbing 32"]
+    assert len(conflicting.provenance["sources"]["osm"]) == 2
+    assert facts_from_lead(conflicting).hours == ()
 
 
 def test_default_adapters_need_a_key_for_google(settings: Settings) -> None:

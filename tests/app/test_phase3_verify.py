@@ -21,6 +21,7 @@ from tests.app.test_phase3_support import (
     make_client,
 )
 from wse.app.models import BusinessLead, LeadTransition, VerificationEvidence, WebsiteStatus
+from wse.app.outreach.guards import has_independent_absence_check, latest_run
 from wse.app.settings import Settings
 from wse.app.states import LeadState, ReasonCode, utcnow
 from wse.app.verify import SafeHttpClient, VerifyOutcome, verify_lead
@@ -471,6 +472,65 @@ async def test_concurrent_verifiers_write_once(session_factory: async_sessionmak
                                    .where(VerificationEvidence.lead_id == lead_id))
         assert count == len(await evidence(check, lead_id)) == won.evidence_count
         assert len(await history(check, lead_id)) == 2
+
+
+@pytest.mark.parametrize("start", [LeadState.DISCOVERED, LeadState.VERIFYING])
+async def test_lost_race_still_records_paid_search_cost(session_factory: async_sessionmaker[AsyncSession],
+                                                        settings: Settings, start: LeadState) -> None:
+    # Regression: both workers paid for the searches, but the loser returned cost 0 and wrote nothing, so
+    # that spend appeared nowhere. DISCOVERED loses at the claim, a due VERIFYING lead at the final move.
+    calls: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        return httpx.Response(200, json={"organic": [{"title": "Yelp", "link": "https://www.yelp.com/biz/x"}]})
+
+    async with session_factory() as setup:
+        lead_id = (await add_lead(setup, state=start)).id
+    provider, api = serper(handler)
+    async with api, session_factory() as a, session_factory() as b, \
+            make_client(settings, None, FakeResolver()) as client:
+        lead_a = await a.get_one(BusinessLead, lead_id)
+        lead_b = await b.get_one(BusinessLead, lead_id)  # same snapshot
+        won = await run(a, lead_a, settings, client, search=provider)
+        lost = await run(b, lead_b, settings, client, search=provider)
+    assert won.changed and won.state is LeadState.ACTIVE_NO_SITE
+    assert lost.skipped == "lost_race" and not lost.changed and lost.state is LeadState.ACTIVE_NO_SITE
+    assert len(calls) == 4  # both runs paid for two queries
+    assert lost.cost_usd == pytest.approx(2 * SERPER_COST_USD) and lost.evidence_count == 2
+    async with session_factory() as check:
+        rows = await evidence(check, lead_id)
+        assert sum(r.cost_usd for r in rows) == pytest.approx(4 * SERPER_COST_USD)
+        spent = [r for r in rows if r.outcome == "lost_race"]
+        assert len(spent) == 2 and {r.kind for r in spent} == {"search_query"}
+        assert all(r.source == "serper" and r.cost_usd == SERPER_COST_USD for r in spent)
+        assert all(r.detail["lost_race"] is True and "run_id" not in r.detail for r in spent)
+        assert "test-key-not-real" not in str([r.detail for r in spent])
+        # The loser's rows are not a verify run: the winner's run still decides the outreach wording.
+        assert {r.detail["run_id"] for r in latest_run(rows)} == {won.run_id}
+        lead = await check.get_one(BusinessLead, lead_id)
+        assert has_independent_absence_check(lead, rows)
+        assert len(await history(check, lead_id)) == (2 if start is LeadState.DISCOVERED else 1)
+
+
+async def test_lost_race_on_a_deleted_lead_reports_cost_without_rows(
+        session_factory: async_sessionmaker[AsyncSession], settings: Settings) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"organic": []})
+
+    async with session_factory() as setup:
+        lead_id = (await add_lead(setup)).id
+    provider, api = serper(handler)
+    async with api, session_factory() as a, session_factory() as b, \
+            make_client(settings, None, FakeResolver()) as client:
+        stale = await b.get_one(BusinessLead, lead_id)
+        await a.delete(await a.get_one(BusinessLead, lead_id))
+        await a.commit()
+        lost = await run(b, stale, settings, client, search=provider)  # commits: must not violate the FK
+    assert lost.skipped == "lost_race" and lost.evidence_count == 0
+    assert lost.cost_usd == pytest.approx(2 * SERPER_COST_USD)
+    async with session_factory() as check:
+        assert await evidence(check, lead_id) == []
 
 
 async def test_terminal_leads_are_left_alone(session: AsyncSession, settings: Settings) -> None:

@@ -251,6 +251,7 @@ def _biz(facts: PreviewFacts) -> dict[str, Any]:
         "name": facts.name, "label": facts.label, "city": facts.city, "place": facts.place,
         "street": facts.street, "address_line": facts.address_line, "phone_display": facts.phone_display,
         "tel_href": facts.tel_href, "email": facts.email, "map_url": facts.map_url, "hours": list(facts.hours),
+        "data_credits": list(facts.data_credits),
     }
 
 

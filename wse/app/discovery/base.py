@@ -300,7 +300,10 @@ async def send_with_retry(
 
     Network errors and :data:`RETRY_STATUSES` (or ``retryable(response)``) are retried with exponential
     backoff (:func:`wse.app.queue.backoff_delay`; a Retry-After header wins, capped at
-    :data:`MAX_RETRY_WAIT_S`). Raises :class:`SourceUnavailable` once ``attempts`` are used up.
+    :data:`MAX_RETRY_WAIT_S`). Raises :class:`SourceUnavailable` once ``attempts`` are used up; it carries
+    the attempts made in ``requests``, as does a :class:`SourceUnavailable` that ``send`` raises (not
+    retried), so the run report never shows fewer requests than were sent. Cost is the caller's to add
+    (Google Places prices its HTTP 200 answers; Overpass is free).
     """
     attempts = max(1, attempts)
     problem = "no attempt made"
@@ -310,6 +313,9 @@ async def send_with_retry(
             response = await send(attempt)
         except httpx.HTTPError as exc:
             problem = type(exc).__name__
+        except SourceUnavailable as exc:  # send refused the answer (too large ...): this attempt was still made
+            exc.requests = max(exc.requests, attempt)
+            raise
         else:
             retry = response.status_code in RETRY_STATUSES or (retryable is not None and retryable(response))
             if not retry:
@@ -319,7 +325,7 @@ async def send_with_retry(
         if attempt < attempts:
             delay = backoff_delay(attempt, backoff_base_s, cap_s=MAX_RETRY_WAIT_S, rng=rng)
             await sleep(min(MAX_RETRY_WAIT_S, wait) if wait is not None else delay)
-    raise SourceUnavailable(f"{what} failed after {attempts} attempt(s): {problem}")
+    raise SourceUnavailable(f"{what} failed after {attempts} attempt(s): {problem}", requests=attempts)
 
 
 __all__ = [

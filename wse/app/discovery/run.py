@@ -34,6 +34,12 @@ Google content is never stored (:data:`~wse.app.discovery.base.TRANSIENT_SOURCES
 (the reason code) and the website gate. A business only Google knows is not stored
 (``DiscoveryReport.not_stored["transient_only"]``).
 
+Listing details that have no lead column stay on the member that supplied them, in
+``provenance["sources"][source][i]``. The OSM ``opening_hours`` tag is one (OSM data is ODbL and may be
+stored); :func:`wse.app.previews.facts.listed_hours` reads it from there, so it is the one agreed place for
+listed hours. The Overture places schema has no opening hours, and Google's ``regularOpeningHours`` is
+never stored.
+
 It commits its own work (after geocoding and at the end). Campaign ``limits`` keys read here and by the
 adapters (all optional; nothing is capped unless set):
 

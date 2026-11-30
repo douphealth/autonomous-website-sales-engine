@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import dataclasses
+import gzip
 import json
 import re
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
@@ -85,8 +87,27 @@ async def test_send_with_retry_backs_off_then_gives_up() -> None:
     async def always_down(attempt: int) -> httpx.Response:
         raise httpx.ConnectError("down")
 
-    with pytest.raises(SourceUnavailable, match="ConnectError"):
+    with pytest.raises(SourceUnavailable, match="ConnectError") as info:
         await send_with_retry(always_down, attempts=2, backoff_base_s=0.0, sleep=record)
+    assert info.value.requests == 2  # regression: the exhausted retries were reported as requests=0
+
+
+async def test_send_with_retry_counts_the_attempts_behind_any_failure() -> None:
+    async def always_502(attempt: int) -> httpx.Response:
+        return httpx.Response(502)
+
+    with pytest.raises(SourceUnavailable, match="HTTP 502") as info:
+        await send_with_retry(always_502, attempts=4, backoff_base_s=0.0, sleep=no_sleep)
+    assert info.value.requests == 4 and info.value.cost_usd == 0.0
+
+    async def refused_on_second(attempt: int) -> httpx.Response:
+        if attempt == 1:
+            return httpx.Response(503)
+        raise SourceUnavailable("answer refused")  # send itself gives up (not retried); requests not set
+
+    with pytest.raises(SourceUnavailable, match="refused") as refused:
+        await send_with_retry(refused_on_second, attempts=4, backoff_base_s=0.0, sleep=no_sleep)
+    assert refused.value.requests == 2
 
 
 # ------------------------------------------------------------------------------------------------- OSM
@@ -183,6 +204,64 @@ async def test_overpass_runtime_error_remark_is_a_failure(settings: Settings) ->
     assert len(calls) == settings.max_retries + 1
 
 
+class _Trickle:
+    """A streamed Overpass body: an endless elements array, counting the chunks actually pulled."""
+
+    CHUNK = b'{"type": "node", "id": 1, "tags": {"craft": "plumber"}},' * 200  # about 11 KB
+
+    def __init__(self, chunks: int = 400) -> None:
+        self.chunks = chunks
+        self.pulled = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b'{"elements": ['
+        for _ in range(self.chunks):
+            self.pulled += 1
+            yield self.CHUNK
+        yield b'{"type": "node", "id": 2}]}'
+
+
+async def test_overpass_stops_reading_once_osm_max_bytes_is_passed(settings: Settings) -> None:
+    # Regression: the whole answer (here about 4.5 MB) was downloaded and buffered before its size was checked.
+    body = _Trickle()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"Content-Type": "application/json"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(SourceUnavailable, match="osm_max_bytes"):
+            await OverpassAdapter(client=client, sleep=no_sleep).discover(request_for(settings, osm_max_bytes=50_000))
+    assert 0 < body.pulled <= 6  # stopped just past the limit, not after 400 chunks
+
+
+async def test_overpass_refuses_an_oversized_content_length_before_reading(settings: Settings) -> None:
+    body = _Trickle()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"Content-Length": str(10**9)})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(SourceUnavailable, match="osm_max_bytes"):
+            await OverpassAdapter(client=client, sleep=no_sleep).discover(request_for(settings, osm_max_bytes=50_000))
+    assert body.pulled == 0
+
+
+async def test_overpass_limit_applies_to_the_decoded_body(settings: Settings) -> None:
+    raw_json = json.dumps(OSM_ELEMENTS).encode()
+    padded = json.dumps({**OSM_ELEMENTS, "pad": " " * 400_000}).encode()
+    answers = iter([gzip.compress(raw_json), gzip.compress(padded)])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=next(answers), headers={"Content-Encoding": "gzip"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = OverpassAdapter(client=client, sleep=no_sleep)
+        result = await adapter.discover(request_for(settings, osm_max_bytes=100_000))
+        assert len(result.businesses) == 4  # compressed answers within the limit still parse
+        with pytest.raises(SourceUnavailable, match="osm_max_bytes"):  # a few KB on the wire, 400 KB decoded
+            await adapter.discover(request_for(settings, osm_max_bytes=100_000))
+
+
 async def test_overpass_bad_request_is_not_retried(settings: Settings) -> None:
     calls: list[httpx.Request] = []
 
@@ -194,6 +273,36 @@ async def test_overpass_bad_request_is_not_retried(settings: Settings) -> None:
         with pytest.raises(SourceUnavailable, match="400"):
             await OverpassAdapter(client=client, sleep=no_sleep).discover(request_for(settings))
     assert len(calls) == 1
+
+
+_ALL = -1  # every attempt the settings allow
+
+
+@pytest.mark.parametrize(("answers", "expected", "error"), [
+    ([httpx.Response(502, text="Bad Gateway")], _ALL, "HTTP 502"),
+    ([httpx.Response(400, text="parse error")], 1, "HTTP 400"),
+    ([httpx.Response(200, text="<html>overloaded</html>")], _ALL, "HTTP 200"),  # not JSON: retried
+    ([httpx.Response(200, json={"remark": "runtime error: Query timed out", "elements": []})], _ALL, "HTTP 200"),
+    ([httpx.Response(200, json={"remark": "ok"})], 1, "no elements"),
+    ([httpx.Response(200, json={"osm3s": "x", "elements": []})], 1, "could not be read"),
+    ([httpx.Response(503), httpx.Response(200, headers={"Content-Length": str(10**9)}, content=b"{}")], 2,
+     "osm_max_bytes"),
+], ids=["5xx-every-attempt", "bad-request", "not-json", "runtime-remark", "no-elements", "malformed", "too-large"])
+async def test_overpass_failure_reports_the_requests_made(settings: Settings, answers: list[httpx.Response],
+                                                          expected: int, error: str) -> None:
+    # Regression: a failing Overpass run was reported as "osm error found=0 requests=0" after 4 HTTP attempts.
+    calls: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        answer = answers[min(len(calls), len(answers)) - 1]
+        return httpx.Response(answer.status_code, headers=answer.headers, content=answer.content)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result, report = await _run_adapter(OverpassAdapter(client=client, sleep=no_sleep), request_for(settings))
+    made = settings.max_retries + 1 if expected == _ALL else expected
+    assert result is None and report.status == "error" and error in (report.error or "")
+    assert len(calls) == made and report.requests == made and report.cost_usd == 0.0 and report.found == 0
 
 
 # ---------------------------------------------------------------------------------------------- Google
@@ -375,4 +484,27 @@ async def test_google_http_error_is_reported_without_the_key(settings: Settings)
     assert "403" in str(info.value) and "test-places-key" not in str(info.value)
     assert info.value.requests == 1 and info.value.cost_usd == 0.0  # a refused request is not billed
     assert report.status == "error" and report.requests == 1 and report.cost_usd == 0.0
+
+
+async def test_google_reports_retried_requests_but_bills_and_budgets_pages(settings: Settings) -> None:
+    # Regression: a page retried after 429/5xx was reported as one request, and exhausted retries as none sent.
+    statuses = iter([429, 200])
+
+    def flaky(request: httpx.Request) -> httpx.Response:
+        status = next(statuses)
+        return httpx.Response(status, json={"places": [place(1)]} if status == 200 else {})
+
+    def down(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"error": {"status": "UNAVAILABLE"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(flaky)) as client:
+        result = await GooglePlacesAdapter(client=client, sleep=no_sleep).discover(request_for(with_key(settings)))
+    assert result.requests == 2 and result.notes["budget_used"] == 1 and result.notes["billed_requests"] == 1
+    assert result.cost_usd == pytest.approx(COST_PER_REQUEST_USD) and len(result.businesses) == 1
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(down)) as client:
+        _, report = await _run_adapter(GooglePlacesAdapter(client=client, sleep=no_sleep),
+                                       request_for(with_key(settings)))
+    assert report.status == "error" and "503" in (report.error or "")
+    assert report.requests == settings.max_retries + 1 and report.cost_usd == 0.0
 

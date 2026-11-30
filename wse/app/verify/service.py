@@ -9,8 +9,11 @@ Order of work, cheapest and most decisive first:
 All network work happens before the first database write, so the lead's row is locked only for the
 short write burst at the end. ``verify_lead`` never commits: the caller commits (or rolls back)
 promptly afterwards. Re-running it is safe: leads that are not DISCOVERED/VERIFYING, or whose retry
-is not yet due, are left untouched, and a lost race (another worker moved the lead first) writes
-nothing.
+is not yet due, are left untouched, and a lost race (another worker moved the lead first) changes
+nothing about the lead. Paid search calls it already made are still recorded: one ``search_query``
+evidence row per call with outcome ``lost_race`` and the call's cost, and ``VerifyOutcome.cost_usd``
+carries the total, so no money spent goes unaccounted. Those rows carry no ``run_id`` (they are not a
+verify run, so readers of the latest run, such as the outreach guard, never see them).
 """
 from __future__ import annotations
 
@@ -104,11 +107,31 @@ def _lead_id(lead: BusinessLead) -> str:
     return str(identity[0]) if identity else lead.id
 
 
-def _outcome(lead: BusinessLead, *, skipped: str | None = None, changed: bool = False, **kw: Any) -> VerifyOutcome:
-    return VerifyOutcome(lead_id=_lead_id(lead), state=lead.state, website_status=lead.website_status,
-                         reason=lead.reason_code, confidence_score=lead.confidence_score,
-                         commercial_score=lead.commercial_score, changed=changed, skipped=skipped,
-                         retry_at=lead.next_attempt_at, **kw)
+_OUTCOME_FIELDS = ("state", "website_status", "reason_code", "confidence_score", "commercial_score",
+                   "next_attempt_at")
+
+
+def _snapshot(lead: BusinessLead) -> dict[str, Any]:
+    """The outcome fields already loaded on ``lead`` (never triggers a load)."""
+    loaded = sa_inspect(lead).dict
+    return {name: loaded[name] for name in _OUTCOME_FIELDS if name in loaded}
+
+
+def _outcome(lead: BusinessLead, *, skipped: str | None = None, changed: bool = False,
+             seen: dict[str, Any] | None = None, **kw: Any) -> VerifyOutcome:
+    """The lead's current values; for a lead whose row was deleted meanwhile (detached, its attributes
+    expired by the failed reload) the values still loaded, else ``seen`` (a :func:`_snapshot` from before)."""
+    state = sa_inspect(lead)
+    values: dict[str, Any]
+    if state.detached:
+        values = {**(seen or {}), **_snapshot(lead)}
+        values = {name: values.get(name) for name in _OUTCOME_FIELDS}
+    else:
+        values = {name: getattr(lead, name) for name in _OUTCOME_FIELDS}
+    return VerifyOutcome(lead_id=_lead_id(lead), state=values["state"], website_status=values["website_status"],
+                         reason=values["reason_code"], confidence_score=values["confidence_score"],
+                         commercial_score=values["commercial_score"], changed=changed, skipped=skipped,
+                         retry_at=values["next_attempt_at"], **kw)
 
 
 def _retry_base(limits: dict[str, Any]) -> float:
@@ -158,6 +181,28 @@ def _evidence_rows(lead_id: str, run: dict[str, Any], listed: ListedCheck, scan:
                                   "phone_checked": phone_checked(facts, probes, search),
                                   "profession": facts.profession}))
     return rows
+
+
+async def _lost_race(session: AsyncSession, lead: BusinessLead, lead_id: str, run_id: str,
+                     search: SearchCheck | None, seen: dict[str, Any]) -> VerifyOutcome:
+    """Another writer moved (or deleted) the lead first: nothing about the lead is written, but each search
+    call this run already paid for gets a cost row (unless the lead's row is gone), and the outcome carries
+    their total cost either way."""
+    responses = search.responses if search is not None else []
+    rows: list[VerificationEvidence] = []
+    if responses and not sa_inspect(lead).detached:
+        source = search.provider if search is not None else ""
+        rows = [_evidence(lead_id, {}, kind="search_query", source=source, subject=response.kind,
+                          outcome="lost_race", latency_ms=response.latency_ms, cost_usd=response.cost_usd,
+                          detail={"lost_race": True, "lost_run_id": run_id, "version": VERIFIER_VERSION,
+                                  "query": response.query, "status": response.status,
+                                  "search_outcome": response.outcome, "error": response.error,
+                                  "attempts": response.attempts})
+                for response in responses]
+        session.add_all(rows)
+        await session.flush()
+    cost = round(sum(response.cost_usd for response in responses), 6)
+    return _outcome(lead, skipped="lost_race", seen=seen, evidence_count=len(rows), cost_usd=cost)
 
 
 async def verify_lead(
@@ -255,10 +300,11 @@ async def verify_lead(
 
     # ---- write burst: claim the lead, then move it, then record the evidence -----------------------
     run_id = uuid.uuid4().hex
+    seen = _snapshot(lead)
     if lead.state is LeadState.DISCOVERED:
         if not await transition(session, lead, LeadState.VERIFYING, ReasonCode.LIVENESS_OK,
                                  detail={"by": VERIFIER_VERSION, "run_id": run_id}):
-            return _outcome(lead, skipped="lost_race")
+            return await _lost_race(session, lead, lead_id, run_id, search_result, seen)
     attempt = lead.retry_count + 1
     values: dict[str, Any] = {"website_status": decision.status, "confidence_score": decision.confidence.value,
                               "commercial_score": commercial.value, "next_attempt_at": None}
@@ -275,8 +321,9 @@ async def verify_lead(
         delay = backoff_delay(lead.retry_count + 1, _retry_base(limits), cap_s=LEAD_RETRY_CAP_S)
         values["next_attempt_at"] = now + timedelta(seconds=delay)
         to, reason = LeadState.VERIFYING, ReasonCode.RETRY_TRANSIENT
+    seen = _snapshot(lead)
     if not await transition(session, lead, to, reason, detail=detail, values=values):
-        return _outcome(lead, skipped="lost_race")
+        return await _lost_race(session, lead, lead_id, run_id, search_result, seen)
 
     run = {"run_id": run_id, "attempt": attempt, "version": VERIFIER_VERSION}
     rows = _evidence_rows(lead_id, run, listed, scan, search_result, decision, commercial.detail(), facts)

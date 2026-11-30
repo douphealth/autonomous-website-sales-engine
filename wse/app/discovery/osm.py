@@ -54,8 +54,12 @@ DEFAULT_ENDPOINTS: tuple[str, ...] = (
 )
 #: Server-side query timeout in seconds (campaign limit ``osm_timeout_s`` overrides it).
 DEFAULT_TIMEOUT_S = 120
-#: Response bodies above this many bytes are refused (campaign limit ``osm_max_bytes`` overrides it).
+#: Response bodies above this many bytes are refused (campaign limit ``osm_max_bytes`` overrides it). The
+#: body is streamed: an answer is refused before reading when its Content-Length is larger, and otherwise as
+#: soon as the bytes received or decoded pass the limit, so neither memory nor transfer grows past it.
 DEFAULT_MAX_BYTES = 64 * 1024 * 1024
+#: Headers describing the wire encoding; dropped once the body has been read and decoded.
+_WIRE_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
 WEBSITE_KEYS = ("website", "contact:website", "url")
 SOCIAL_KEYS = ("contact:facebook", "facebook", "contact:instagram", "instagram", "contact:linkedin",
                "contact:twitter", "contact:youtube", "contact:tiktok")
@@ -98,6 +102,27 @@ def _overpass_failed(response: httpx.Response) -> bool:
         return True
     remark = data.get("remark") if isinstance(data, dict) else None
     return isinstance(remark, str) and "error" in remark.lower()
+
+
+def _too_large(attempt: int) -> SourceUnavailable:
+    return SourceUnavailable("Overpass response exceeds osm_max_bytes", requests=attempt)
+
+
+async def read_capped(response: httpx.Response, max_bytes: int, *, attempt: int = 1) -> bytes:
+    """The decoded body of a streamed ``response``; raises :class:`SourceUnavailable` (no retry: a smaller
+    answer will not come back) once the declared length, the bytes received or the bytes decoded pass
+    ``max_bytes``. Nothing beyond the chunk that crossed the limit is read."""
+    declared = response.headers.get("content-length", "").strip()
+    if declared.isdigit() and int(declared) > max_bytes:
+        raise _too_large(attempt)
+    parts: list[bytes] = []
+    size = 0
+    async for chunk in response.aiter_bytes():
+        size += len(chunk)
+        if size > max_bytes or response.num_bytes_downloaded > max_bytes:
+            raise _too_large(attempt)
+        parts.append(chunk)
+    return b"".join(parts)
 
 
 def _first(tags: Mapping[str, str], keys: Sequence[str]) -> str | None:
@@ -214,25 +239,34 @@ class OverpassAdapter:
             async def send(attempt: int) -> httpx.Response:
                 url = self._endpoints[(attempt - 1) % len(self._endpoints)]
                 used.append(url)
-                return await client.post(url, data={"data": query}, headers=headers, timeout=timeout_s + 30)
+                async with client.stream("POST", url, data={"data": query}, headers=headers,
+                                         timeout=timeout_s + 30) as streamed:
+                    body = await read_capped(streamed, max_bytes, attempt=attempt)
+                kept = [(k, v) for k, v in streamed.headers.multi_items() if k.lower() not in _WIRE_HEADERS]
+                return httpx.Response(streamed.status_code, headers=kept, content=body, request=streamed.request)
 
             response, attempts = await send_with_retry(
                 send, attempts=settings.max_retries + 1, backoff_base_s=settings.backoff_base_s, sleep=self._sleep,
                 retryable=_overpass_failed, what="Overpass query")
+        # Every failure from here on reports the attempts already made (the run report's request count).
         if response.status_code != 200:
-            raise SourceUnavailable(f"Overpass HTTP {response.status_code}")
-        if len(response.content) > max_bytes:
-            raise SourceUnavailable("Overpass response exceeds osm_max_bytes")
+            raise SourceUnavailable(f"Overpass HTTP {response.status_code}", requests=attempts)
         try:
             data = response.json()
         except ValueError:
-            raise SourceUnavailable("Overpass returned invalid JSON") from None
+            raise SourceUnavailable("Overpass returned invalid JSON", requests=attempts) from None
+        try:
+            businesses, skipped, timestamp = parse_response(data, request.profession)
+            elements = len(data["elements"])
+        except SourceUnavailable as exc:
+            raise SourceUnavailable(str(exc), requests=attempts) from None
+        except Exception as exc:  # malformed elements must not hide the requests made
+            raise SourceUnavailable(f"Overpass response could not be read: {type(exc).__name__}",
+                                    requests=attempts) from exc
         endpoint = urlsplit(used[-1]).hostname if used else None
-        businesses, skipped, timestamp = parse_response(data, request.profession)
         return AdapterResult(source=SOURCE, businesses=businesses, requests=attempts, skipped=skipped,
-                             notes={"endpoint": endpoint, "timestamp_osm_base": timestamp,
-                                    "elements": len(data.get("elements") or [])})
+                             notes={"endpoint": endpoint, "timestamp_osm_base": timestamp, "elements": elements})
 
 
 __all__ = ["DEFAULT_ENDPOINTS", "OverpassAdapter", "build_query", "element_to_raw", "lifecycle_tags",
-           "parse_response", "value_regex"]
+           "parse_response", "read_capped", "value_regex"]

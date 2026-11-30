@@ -16,18 +16,26 @@ Two rules keep a live site from being reported as parked or absent:
   together with another parking phrase.
 * A live page with too little to judge (a client-rendered shell: no phone and fewer than
   ``MIN_JUDGE_WORDS`` words) is unverifiable, never "unrelated".
+
+Parsing a fetched page and judging it is CPU work (about 0.6 s for a 1.5 MB page), so :func:`probe_site`
+does it in a small dedicated thread pool (:func:`run_cpu`, :data:`CPU_WORKERS` threads) and the event loop
+keeps serving every other fetch meanwhile. The work is pure, so verdicts are the same as inline.
 """
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import dataclasses
+import functools
+import os
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
 from wse import config as legacy_config
@@ -89,6 +97,22 @@ _STRIP_RE = re.compile("|".join(re.escape(p) for p in sorted(_ALL_PHRASES, key=l
 PARKING_TEXT_LIMIT = 40_000
 #: A live page with no phone number and fewer words than this cannot be judged either way.
 MIN_JUDGE_WORDS = 25
+
+#: Worker threads that parse fetched pages and run the identity classifier (:func:`run_cpu`). The pool is
+#: dedicated: CPU work stays off the event loop, its concurrency has its own bound, and it never queues
+#: behind (or crowds out) other work on the loop's default executor. Results do not depend on the pool.
+CPU_WORKERS = max(1, min(4, os.cpu_count() or 1))
+_CPU_POOL = ThreadPoolExecutor(max_workers=CPU_WORKERS, thread_name_prefix="wse-verify-cpu")
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+
+
+async def run_cpu(func: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs) -> _T:
+    """Run blocking CPU work (page parsing, identity checks) in the bounded worker pool, in a copy of the
+    caller's context, and wait for it without blocking the event loop."""
+    call = functools.partial(contextvars.copy_context().run, func, *args, **kwargs)
+    return await asyncio.get_running_loop().run_in_executor(_CPU_POOL, call)
+
 
 FIRST_PARTY_STATES = frozenset({"verified_first_party", "probable_first_party"})
 #: Probing stops after this many slow transient attempts on one host (bounded cost for dead-slow
@@ -501,26 +525,63 @@ async def probe_site(http: SafeHttpClient, facts: BusinessFacts, domain: str, *,
                     final_url=sample.final_url if sample else "")
 
     record = facts.identity_record()
-    page = parse(page_result.text())
-    state, signals = judge_identity(record, page, domain)
-    extra: list[Page] = []
     final_host = host_of(page_result.final_url)
     offsite = bool(final_host and registrable(final_host) != registrable(domain))
-    if (follow_contact and not offsite and not signals.get("phone_match")
+    # Parsing and judging a page (up to 1.5 MB) is CPU work: it runs in the bounded worker pool, never on
+    # the event loop, so other fetches and their deadlines keep running meanwhile.
+    reading = await run_cpu(_read_home, record, page_result, domain, follow_contact and not offsite)
+    subs: list[FetchResult] = []
+    if reading.contact_urls:
+        subs = list(await asyncio.gather(*(
+            http.fetch(u, stop_redirect=lambda target: registrable(host_of(target)) != site
+                       or external_kind(target) is not None)
+            for u in reading.contact_urls)))
+        results.extend(subs)
+    state, signals = await run_cpu(_settle, record, reading, subs, domain,
+                                   registrable(final_host) if offsite else None)
+    if deep_redirect is not None:
+        signals["deep_link_redirect"] = (external_kind(deep_redirect.location) or Verdict.UNRELATED).value
+    return done(_verdict_for_state(state), identity=state, signals=dict(signals), final_url=page_result.final_url,
+                status=page_result.status)
+
+
+@dataclass(slots=True)
+class _Reading:
+    """The home page as read and judged, and the contact pages worth fetching for more evidence."""
+
+    page: Page
+    state: str
+    signals: dict[str, Any]
+    contact_urls: list[str]
+
+
+def _read_home(record: dict[str, Any], result: FetchResult, domain: str, want_contacts: bool) -> _Reading:
+    """Parse and judge the home page; pick contact pages when only the name (not the phone) matched.
+    Blocking CPU work: called through :func:`run_cpu`."""
+    page = parse(result.text())
+    state, signals = judge_identity(record, page, domain)
+    urls: list[str] = []
+    if (want_contacts and not signals.get("phone_match")
             and (signals.get("name_partial") or signals.get("domain_from_name"))
             and state not in ("parked_or_placeholder", "franchise_or_brand")):
-        links = [u for u, t in page.internal_links(page_result.final_url)
+        links = [u for u, t in page.internal_links(result.final_url)
                  if any(h in f"{u} {t}".lower() for h in legacy_identity.CONTACT_HINTS)]
-        targets = list(dict.fromkeys(links))[:MAX_CONTACT_PAGES]
-        subs = await asyncio.gather(*(http.fetch(u, stop_redirect=lambda target: registrable(host_of(target)) != site
-                                                 or external_kind(target) is not None)
-                                      for u in targets))
-        extra = [parse(s.text()) for s in subs if s.fetch_class is FetchClass.LIVE]
-        results.extend(subs)
-        if extra:
-            state, signals = judge_identity(record, page, domain, extra)
-    if offsite:
-        signals["redirected_to"] = registrable(final_host)
+        urls = list(dict.fromkeys(links))[:MAX_CONTACT_PAGES]
+    return _Reading(page=page, state=state, signals=dict(signals), contact_urls=urls)
+
+
+def _settle(record: dict[str, Any], reading: _Reading, subs: Sequence[FetchResult], domain: str,
+            offsite_to: str | None) -> tuple[str, dict[str, Any]]:
+    """The final identity state and signals: re-judged with the live contact pages, then adjusted for an
+    off-site redirect (``offsite_to``: the registrable domain the home page ended on, None when it stayed)
+    and for thin pages. Blocking CPU work: called through :func:`run_cpu`."""
+    page, state, signals = reading.page, reading.state, dict(reading.signals)
+    extra = [parse(s.text()) for s in subs if s.fetch_class is FetchClass.LIVE]
+    if extra:
+        state, raw = judge_identity(record, page, domain, extra)
+        signals = dict(raw)
+    if offsite_to is not None:
+        signals["redirected_to"] = offsite_to
         if state in FIRST_PARTY_STATES:
             signals["offsite_redirect"] = True  # identity holds; the site lives on another domain
         elif state not in ("parked_or_placeholder", "franchise_or_brand"):
@@ -529,10 +590,7 @@ async def probe_site(http: SafeHttpClient, facts: BusinessFacts, domain: str, *,
         # A client-rendered shell or splash page: live, but nothing to judge. Never definitive.
         signals["thin_page"] = True
         state = "thin_page"
-    if deep_redirect is not None:
-        signals["deep_link_redirect"] = (external_kind(deep_redirect.location) or Verdict.UNRELATED).value
-    return done(_verdict_for_state(state), identity=state, signals=dict(signals), final_url=page_result.final_url,
-                status=page_result.status)
+    return state, signals
 
 
 # ------------------------------------------------------------------------------------- listed site
@@ -638,10 +696,11 @@ def profile_urls(urls: list[str]) -> list[str]:
 
 
 __all__ = [
-    "DEFINITIVE_NEGATIVE", "FIRST_PARTY_STATES", "LOGIN_HOSTS", "MIN_JUDGE_WORDS", "PARKED_PHRASES", "PARKING_HOSTS",
+    "CPU_WORKERS", "DEFINITIVE_NEGATIVE", "FIRST_PARTY_STATES", "LOGIN_HOSTS", "MIN_JUDGE_WORDS", "PARKED_PHRASES",
+    "PARKING_HOSTS",
     "PATH_SITE_PLATFORMS", "PLACEHOLDER_PHRASES", "SALE_PHRASES", "SHARED_SITE_HOSTS", "WEAK_PARKING_PHRASES",
     "BusinessFacts", "ListedCheck", "ListedKind", "ParkingHits", "SiteProbe", "Verdict", "check_listed",
     "classify_listed_url", "external_kind", "is_login_host", "is_parking_host", "is_shared_site_host",
     "judge_identity", "parent_site", "parked_text", "parking_hits", "probe_site", "profile_urls", "resolve_profession",
-    "site_key", "site_root",
+    "run_cpu", "site_key", "site_root",
 ]

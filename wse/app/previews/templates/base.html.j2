@@ -51,7 +51,10 @@
       {% if biz.address_line %}<p class="mt-1">{{ biz.address_line }}</p>{% endif %}
       {% if biz.tel_href %}<p class="mt-1"><a class="font-semibold text-white underline underline-offset-4" href="{{ biz.tel_href }}">{{ biz.phone_display }}</a></p>{% endif %}
     </div>
-    <p class="text-sm sm:text-right">Business details on this preview come from public listing information. {{ biz.name }} checks and confirms every detail before the site goes live.</p>
+    <div class="text-sm sm:text-right">
+      <p>Business details on this preview come from public listing information. {{ biz.name }} checks and confirms every detail before the site goes live.</p>
+      {% if biz.data_credits %}<p class="mt-2">Listing data: {{ biz.data_credits | join('; ') }}.</p>{% endif %}
+    </div>
   </div>
 </footer>
 {% if biz.tel_href %}
