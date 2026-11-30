@@ -171,13 +171,20 @@ class UploadTests(TempDataCase):
         self.assertEqual(kwargs["timeout"], deploy.UPLOAD_TIMEOUT_S)
 
     def test_relative_export_root_is_passed_as_an_absolute_path(self):
-        rel = Path(os.path.relpath(tempfile.mkdtemp(dir=self.data), Path.cwd()))
-        with patch.dict(os.environ, CREDS), patch.object(deploy.shutil, "which", return_value="npx"), \
-                patch.object(deploy, "_run_bounded", return_value=(0, "")) as run:
-            deploy.upload_cloudflare(rel, "wse-previews", "main")
+        export = Path(tempfile.mkdtemp(dir=self.data))
+        previous = os.getcwd()
+        # Work from the export's parent: CI temp dirs can sit on another drive than the checkout,
+        # where no relative path exists. Restore the cwd before tearDown removes the directory.
+        os.chdir(export.parent)
+        try:
+            with patch.dict(os.environ, CREDS), patch.object(deploy.shutil, "which", return_value="npx"), \
+                    patch.object(deploy, "_run_bounded", return_value=(0, "")) as run:
+                deploy.upload_cloudflare(Path(export.name), "wse-previews", "main")
+        finally:
+            os.chdir(previous)
         directory = Path(run.call_args.args[0][5])
         self.assertTrue(directory.is_absolute())
-        self.assertEqual(directory, rel.resolve())
+        self.assertEqual(directory, export.resolve())
 
     def test_cli_checks_the_target_before_exporting_and_deploys_to_its_branch(self):
         from wse import cli
