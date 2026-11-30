@@ -1,0 +1,181 @@
+{#- Shared building blocks for every template family.
+    Styling is Tailwind utility classes only; keep each class list literal (no string building)
+    so the build-time scanner in ../tailwind sees it. Text here must state facts or plain
+    calls to action only: page QA scans everything visible for unsupported claims. -#}
+
+{% macro icon(name, cls) -%}
+<svg class="{{ cls }}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">{{ icons[name] }}</svg>
+{%- endmacro %}
+
+{% macro call_button(biz, label) -%}
+{% if biz.tel_href %}
+<a class="inline-flex min-h-12 items-center justify-center gap-2 rounded-full bg-accent px-6 py-3 text-base font-bold text-accent-ink shadow-sm hover:brightness-95" href="{{ biz.tel_href }}">{{ icon('phone', 'size-5 shrink-0') }}<span>{{ label }}: {{ biz.phone_display }}</span></a>
+{% elif biz.email %}
+<a class="inline-flex min-h-12 items-center justify-center gap-2 rounded-full bg-accent px-6 py-3 text-base font-bold text-accent-ink shadow-sm hover:brightness-95" href="mailto:{{ biz.email }}">{{ icon('mail', 'size-5 shrink-0') }}<span>Email {{ biz.name }}</span></a>
+{% endif %}
+{%- endmacro %}
+
+{% macro outline_button(href, label) -%}
+<a class="inline-flex min-h-12 items-center justify-center gap-2 rounded-full border-2 border-white px-6 py-3 text-base font-bold text-white hover:bg-white hover:text-brand-dark" href="{{ href }}">{{ label }}</a>
+{%- endmacro %}
+
+{% macro hero(biz, copy, cta) -%}
+<section id="top" aria-labelledby="business-name" class="bg-linear-to-br from-brand-dark to-brand text-white">
+  <div class="mx-auto max-w-6xl px-4 py-14 sm:py-20">
+    <p class="text-sm font-bold tracking-wider uppercase">{{ biz.label }}{% if biz.place %} &middot; {{ biz.place }}{% endif %}</p>
+    <h1 id="business-name" class="mt-3 text-4xl leading-tight font-extrabold text-balance sm:text-5xl">{{ biz.name }}</h1>
+    <p class="mt-4 max-w-3xl text-xl font-semibold text-balance sm:text-2xl">{{ copy.headline }}</p>
+    <p class="mt-3 max-w-2xl text-lg">{{ copy.subheadline }}</p>
+    <div class="mt-8 flex flex-wrap gap-3">
+      {{ call_button(biz, cta.primary) }}
+      {{ outline_button(cta.secondary_href, cta.secondary) }}
+    </div>
+    {% if cta.note %}
+    <p class="mt-5 flex max-w-2xl items-start gap-2 text-base font-semibold">{{ icon('info', 'mt-0.5 size-5 shrink-0') }}<span>{{ cta.note }}</span></p>
+    {% endif %}
+  </div>
+</section>
+{%- endmacro %}
+
+{% macro services(items, heading, intro, note, glyph) -%}
+{% if items %}
+<section id="services" aria-labelledby="services-title" class="py-14 sm:py-20">
+  <div class="mx-auto max-w-6xl px-4">
+    <h2 id="services-title" class="text-3xl font-extrabold text-balance">{{ heading }}</h2>
+    <p class="mt-2 max-w-2xl text-lg text-muted">{{ intro }}</p>
+    <ul class="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3" role="list">
+      {% for item in items %}
+      <li class="flex flex-col gap-3 rounded-2xl border border-line bg-white p-6 shadow-sm">
+        <span class="grid size-12 place-items-center rounded-xl bg-soft text-brand">{{ icon(glyph, 'size-6') }}</span>
+        <h3 class="text-lg font-bold">{{ item.name }}</h3>
+        <p class="text-muted">{{ item.description }}</p>
+      </li>
+      {% endfor %}
+    </ul>
+    <p class="mt-6 text-sm text-muted">{{ note }}</p>
+  </div>
+</section>
+{% endif %}
+{%- endmacro %}
+
+{% macro about(biz, copy) -%}
+<section id="about" aria-labelledby="about-title" class="bg-soft py-14 sm:py-20">
+  <div class="mx-auto max-w-3xl px-4">
+    <h2 id="about-title" class="text-3xl font-extrabold text-balance">About {{ biz.name }}</h2>
+    <p class="mt-4 text-lg">{{ copy.about }}</p>
+  </div>
+</section>
+{%- endmacro %}
+
+{% macro facts(biz) -%}
+<section id="facts" aria-labelledby="facts-title" class="py-14 sm:py-20">
+  <div class="mx-auto max-w-6xl px-4">
+    <h2 id="facts-title" class="text-3xl font-extrabold">Good to know</h2>
+    <ul class="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3" role="list">
+      {% if biz.place %}
+      <li class="flex items-start gap-3 rounded-2xl border border-line p-5">
+        <span class="text-brand">{{ icon('pin', 'size-6 shrink-0') }}</span>
+        <span><strong class="block">Serving {{ biz.place }}</strong>{% if biz.street %}<span class="text-muted">Located at {{ biz.address_line }}</span>{% else %}<span class="text-muted">Call to check whether your address is covered.</span>{% endif %}</span>
+      </li>
+      {% endif %}
+      <li class="flex items-start gap-3 rounded-2xl border border-line p-5">
+        <span class="text-brand">{{ icon('clock', 'size-6 shrink-0') }}</span>
+        {% if biz.hours %}
+        <span><strong class="block">Listed hours</strong><a class="font-semibold text-brand underline underline-offset-4" href="#hours">See opening hours</a></span>
+        {% else %}
+        <span><strong class="block">Opening hours</strong><span class="text-muted">Not listed yet. Call before you visit.</span></span>
+        {% endif %}
+      </li>
+      {% if biz.tel_href %}
+      <li class="flex items-start gap-3 rounded-2xl border border-line p-5">
+        <span class="text-brand">{{ icon('phone', 'size-6 shrink-0') }}</span>
+        <span><strong class="block">Talk to {{ biz.name }}</strong><a class="font-semibold text-brand underline underline-offset-4" href="{{ biz.tel_href }}">{{ biz.phone_display }}</a></span>
+      </li>
+      {% endif %}
+    </ul>
+  </div>
+</section>
+{%- endmacro %}
+
+{% macro hours(biz, tone) -%}
+{% if biz.hours %}
+<section id="hours" aria-labelledby="hours-title" class="py-14 sm:py-20 {{ 'bg-soft' if tone == 'soft' else 'bg-white' }}">
+  <div class="mx-auto max-w-3xl px-4">
+    <h2 id="hours-title" class="flex items-center gap-3 text-3xl font-extrabold"><span class="text-brand">{{ icon('clock', 'size-7') }}</span>Opening hours</h2>
+    <ul class="mt-6 divide-y divide-line rounded-2xl border border-line bg-white" role="list">
+      {% for line in biz.hours %}
+      <li class="px-5 py-3 text-lg">{{ line }}</li>
+      {% endfor %}
+    </ul>
+    <p class="mt-4 text-sm text-muted">Hours as listed publicly. Call ahead to be sure.</p>
+  </div>
+</section>
+{% endif %}
+{%- endmacro %}
+
+{% macro location(biz) -%}
+{% if biz.address_line or biz.map_url %}
+<section id="location" aria-labelledby="location-title" class="py-14 sm:py-20">
+  <div class="mx-auto max-w-3xl px-4">
+    <h2 id="location-title" class="flex items-center gap-3 text-3xl font-extrabold"><span class="text-brand">{{ icon('pin', 'size-7') }}</span>Find us</h2>
+    {% if biz.address_line %}<p class="mt-4 text-lg">{{ biz.address_line }}</p>{% endif %}
+    {% if biz.map_url %}
+    <p class="mt-6"><a class="inline-flex min-h-12 items-center gap-2 rounded-full bg-brand px-6 py-3 font-bold text-white hover:bg-brand-dark" href="{{ biz.map_url }}" rel="noopener noreferrer">Open in a map{{ icon('arrow', 'size-5') }}</a></p>
+    {% endif %}
+  </div>
+</section>
+{% endif %}
+{%- endmacro %}
+
+{% macro menu_placeholder(biz) -%}
+<section id="menu" aria-labelledby="menu-title" class="bg-soft py-14 sm:py-20">
+  <div class="mx-auto max-w-3xl px-4">
+    <h2 id="menu-title" class="text-3xl font-extrabold">Menu</h2>
+    <div class="mt-6 rounded-2xl border-2 border-dashed border-muted bg-white p-8 text-center">
+      <span class="mx-auto grid size-14 place-items-center rounded-full bg-soft text-brand">{{ icon('utensils', 'size-7') }}</span>
+      <p class="mt-4 text-2xl font-bold">Your menu goes here</p>
+      <p class="mt-2 text-muted">{{ biz.name }} adds its own menu to this space before the site goes live. Nothing is listed until then.</p>
+    </div>
+  </div>
+</section>
+{%- endmacro %}
+
+{% macro faq(copy) -%}
+{% if copy.faqs %}
+<section id="faq" aria-labelledby="faq-title" class="py-14 sm:py-20">
+  <div class="mx-auto max-w-3xl px-4">
+    <h2 id="faq-title" class="text-3xl font-extrabold">Questions</h2>
+    <div class="mt-6 divide-y divide-line rounded-2xl border border-line">
+      {% for item in copy.faqs %}
+      <details class="group px-5 py-4">
+        <summary class="flex items-center justify-between gap-4 text-lg font-bold">{{ item.question }}<span class="text-brand transition group-open:rotate-45" aria-hidden="true">+</span></summary>
+        <p class="mt-3 text-muted">{{ item.answer }}</p>
+      </details>
+      {% endfor %}
+    </div>
+  </div>
+</section>
+{% endif %}
+{%- endmacro %}
+
+{% macro contact(biz, heading) -%}
+<section id="contact" aria-labelledby="contact-title" class="bg-soft py-14 sm:py-20">
+  <div class="mx-auto max-w-3xl px-4">
+    <h2 id="contact-title" class="text-3xl font-extrabold text-balance">{{ heading }}</h2>
+    <address class="mt-6 grid gap-4 text-lg not-italic">
+      {% if biz.tel_href %}
+      <a class="flex items-center gap-3 font-semibold text-brand underline underline-offset-4" href="{{ biz.tel_href }}">{{ icon('phone', 'size-6 shrink-0') }}{{ biz.phone_display }}</a>
+      {% endif %}
+      {% if biz.email %}
+      <a class="flex items-center gap-3 font-semibold text-brand underline underline-offset-4" href="mailto:{{ biz.email }}">{{ icon('mail', 'size-6 shrink-0') }}{{ biz.email }}</a>
+      {% endif %}
+      {% if biz.address_line %}
+      <span class="flex items-center gap-3">{{ icon('pin', 'size-6 shrink-0 text-brand') }}{{ biz.address_line }}</span>
+      {% endif %}
+    </address>
+    {% if biz.map_url %}
+    <p class="mt-6"><a class="font-semibold text-brand underline underline-offset-4" href="{{ biz.map_url }}" rel="noopener noreferrer">Open the location in a map</a></p>
+    {% endif %}
+  </div>
+</section>
+{%- endmacro %}

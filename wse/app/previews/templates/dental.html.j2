@@ -1,0 +1,12 @@
+{% extends "base.html.j2" %}
+{#- Dental practices: appointment CTA; treatments are shown as categories the practice confirms. -#}
+{% block main %}
+{%- import "_macros.html.j2" as m with context -%}
+{{ m.hero(biz, copy, cta) }}
+{{ m.services(copy.services, services_heading, services_intro, services_note, 'tooth') }}
+{{ m.about(biz, copy) }}
+{{ m.facts(biz) }}
+{{ m.hours(biz, 'soft') }}
+{{ m.faq(copy) }}
+{{ m.contact(biz, contact_heading) }}
+{% endblock %}

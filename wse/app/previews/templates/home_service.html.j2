@@ -1,0 +1,13 @@
+{% extends "base.html.j2" %}
+{#- Home services (plumbers, electricians, HVAC, roofers ...): the phone call is the conversion,
+    so the hero leads with a call button and an "urgent problem" note. -#}
+{% block main %}
+{%- import "_macros.html.j2" as m with context -%}
+{{ m.hero(biz, copy, cta) }}
+{{ m.services(copy.services, services_heading, services_intro, services_note, 'tool') }}
+{{ m.about(biz, copy) }}
+{{ m.facts(biz) }}
+{{ m.hours(biz, 'soft') }}
+{{ m.faq(copy) }}
+{{ m.contact(biz, contact_heading) }}
+{% endblock %}

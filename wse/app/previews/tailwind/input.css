@@ -1,0 +1,59 @@
+/*
+ * Tailwind v4 entry for the preview templates (build: `npm run build` in this directory).
+ *
+ * Only the templates are scanned (source(none) + @source), so the output holds exactly the
+ * utilities the previews use. The default colour palette is cleared: every colour is either a
+ * fixed hex value below or a per-page CSS variable (--brand, --brand-dark, --accent,
+ * --accent-ink) that render.py sets from a palette whose WCAG contrast QA checks.
+ * No web fonts, no url(), no @import of remote CSS: the compiled file is inlined into each page.
+ */
+@import "tailwindcss" source(none);
+@source "../templates";
+
+@theme {
+  --color-*: initial;
+  --color-white: #ffffff;
+  --color-ink: #16181d;
+  --color-muted: #4a4f57;
+  --color-line: #d9dee5;
+  --color-soft: #f3f5f8;
+  --font-*: initial;
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+@theme inline {
+  --color-brand: var(--brand);
+  --color-brand-dark: var(--brand-dark);
+  --color-accent: var(--accent);
+  --color-accent-ink: var(--accent-ink);
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+  }
+
+  /* Anchored sections stop below the sticky claim bar. */
+  [id] {
+    scroll-margin-top: 4.5rem;
+  }
+
+  /* One focus style that is visible on every background: a dark ring with a white halo. */
+  :focus-visible {
+    outline: 3px solid #16181d;
+    outline-offset: 2px;
+    box-shadow: 0 0 0 6px #ffffff;
+    border-radius: 0.25rem;
+  }
+
+  summary {
+    cursor: pointer;
+  }
+}
