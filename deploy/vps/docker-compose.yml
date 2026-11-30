@@ -1,0 +1,73 @@
+# Single-server deployment: the engine (API, dashboard, in-process job queue and scheduler, SQLite) plus Caddy
+# for automatic HTTPS. Sized for a small VPS that also runs other services.
+#
+#   sudo SITE_ADDRESS=203-0-113-7.sslip.io bash deploy/vps/install.sh      (first install and every update)
+#
+# Why SQLite and one container: a single owner's workload fits easily, memory use stays low, and the engine's
+# built-in daily backups (data volume, backups/) cover SQLite. Use the root docker-compose.yml (PostgreSQL,
+# Redis, separate worker) when you need more.
+#
+# Configuration comes from <repo>/.env (created by install.sh with a generated API_TOKEN; never committed).
+# Ports: Caddy publishes 80/443 for HTTPS; the engine listens on 127.0.0.1:8000 of the host only.
+name: sales-engine
+
+services:
+  engine:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: sales-engine:local
+    command: ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    env_file: ../../.env
+    environment:
+      # SQLite in the data volume (DATABASE_URL unset); no REDIS_URL, so the API runs the job queue and the
+      # scheduler itself (autopilot, follow-ups, sends, daily backups).
+      WSE_DATA_DIR: /data
+      WSE_DOTENV: ""
+      API_TOKEN: ${API_TOKEN:?set API_TOKEN in .env}
+    volumes:
+      - engine-data:/data
+    ports:
+      - "127.0.0.1:8000:8000"
+    # Leave room for everything else on the server.
+    mem_limit: 1536m
+    cpus: 2.0
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.10.2-alpine
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?set SITE_ADDRESS in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - engine
+    mem_limit: 256m
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+
+volumes:
+  engine-data:
+  caddy-data:
+  caddy-config:

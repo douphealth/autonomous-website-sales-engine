@@ -5,3 +5,4 @@ api/static/** text eol=lf
 scripts/*.mjs text eol=lf
 package.json text eol=lf
 package-lock.json text eol=lf
+deploy/** text eol=lf
