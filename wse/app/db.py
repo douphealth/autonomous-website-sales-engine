@@ -55,6 +55,8 @@ def create_engine_for(settings: Settings | None = None, *, url: str | None = Non
     """
     target = make_url(url or (settings or get_settings()).database_url)
     kw: dict[str, Any] = dict(engine_kw)
+    # Database errors never carry row values (business names, contacts, reply text) into a message or a log.
+    kw.setdefault("hide_parameters", True)
     if target.get_backend_name() == "sqlite":
         connect_args = dict(kw.pop("connect_args", {}))
         connect_args.setdefault("timeout", SQLITE_BUSY_TIMEOUT_MS / 1000)

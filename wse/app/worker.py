@@ -1,10 +1,13 @@
 """Job worker process.
 
 * With ``REDIS_URL``: ``python -m wse.app.worker`` (or ``arq wse.app.worker.WorkerSettings``) runs an
-  ARQ worker executing the jobs registered with ``@job``.
-* Without it: ``python -m wse.app.worker`` runs the in-process queue loop. In-process jobs live in
-  memory, so this mode only executes what this process enqueues: the periodic ``tick`` job, when one
-  is registered (the API process runs its own in-process queue).
+  ARQ worker executing the jobs registered with ``@job`` (the campaign pipeline) plus the scheduler tick
+  as a cron job every ``SCHEDULER_INTERVAL_S``.
+* Without it: ``python -m wse.app.worker`` runs the in-process queue loop with the scheduler. In-process
+  jobs live in memory, so this mode only executes what this process enqueues: the scheduler resumes
+  CREATED/RUNNING campaigns from the database and sends approved messages, and the periodic ``tick``
+  job runs when one is registered. The API process (``uvicorn api.main:app``) runs its own in-process
+  queue and scheduler, so it needs no separate worker without Redis.
 
 Retry semantics match :class:`~wse.app.queue.InProcessQueue`: a failing job is retried up to
 ``MAX_RETRIES`` times with jittered exponential backoff, and :class:`~wse.app.queue.PermanentJobError`
@@ -43,6 +46,8 @@ log = logging.getLogger("wse.app.worker")
 
 #: Key under which the worker keeps the shared :class:`JobContext` in ARQ's ctx dict.
 CTX_KEY = "wse"
+#: Key of the worker's own database engine in ARQ's ctx dict (disposed on shutdown).
+ENGINE_KEY = "wse_engine"
 #: Optional periodic job: when a job with this name is registered, the worker runs it every
 #: ``TICK_INTERVAL_S`` seconds (ARQ: as a cron job; in-process: with the fixed job id ``"tick"``).
 TICK_JOB = "tick"
@@ -81,28 +86,52 @@ def build_functions(settings: Settings | None = None) -> list[Function]:
     """One ARQ function per registered job (after :func:`~wse.app.queue.autodiscover`)."""
     s = settings or get_settings()
     autodiscover()
+    from .pipeline import JOB_TIMEOUTS
+
     return [
         func(arq_adapter(name, fn, max_retries=s.max_retries, backoff_base_s=s.backoff_base_s),
-             name=name, max_tries=s.max_retries + 1, keep_result=KEEP_RESULT_S)
+             name=name, max_tries=s.max_retries + 1, keep_result=KEEP_RESULT_S, timeout=JOB_TIMEOUTS.get(name))
         for name, fn in sorted(registry().items())
     ]
 
 
+def cron_schedule(interval_s: float) -> dict[str, set[int] | int]:
+    """ARQ cron fields that fire about every ``interval_s`` seconds (whole seconds below a minute, else minutes)."""
+    seconds = max(1, round(interval_s))
+    if seconds < 60:
+        return {"second": set(range(0, 60, seconds))}
+    return {"minute": set(range(0, 60, max(1, min(60, seconds // 60)))), "second": 0}
+
+
 def build_cron_jobs(settings: Settings | None = None) -> list[CronJob]:
+    """The optional ``tick`` job (when registered) and the campaign scheduler (every ``SCHEDULER_INTERVAL_S``)."""
     s = settings or get_settings()
+    autodiscover()
+    jobs: list[CronJob] = []
     fn = registry().get(TICK_JOB)
-    if fn is None:
-        return []
-    adapter = arq_adapter(TICK_JOB, fn, max_retries=0, backoff_base_s=s.backoff_base_s)
-    seconds = set(range(0, 60, int(TICK_INTERVAL_S)))
-    return [cron(adapter, name=f"cron:{TICK_JOB}", second=seconds, unique=True, run_at_startup=True,
-                 keep_result=KEEP_RESULT_S)]
+    if fn is not None:
+        adapter = arq_adapter(TICK_JOB, fn, max_retries=0, backoff_base_s=s.backoff_base_s)
+        seconds = set(range(0, 60, int(TICK_INTERVAL_S)))
+        jobs.append(cron(adapter, name=f"cron:{TICK_JOB}", second=seconds, unique=True, run_at_startup=True,
+                         keep_result=KEEP_RESULT_S))
+    from .scheduler import SCHEDULER_JOB
+
+    scheduler = registry().get(SCHEDULER_JOB)
+    if scheduler is not None:
+        adapter = arq_adapter(SCHEDULER_JOB, scheduler, max_retries=0, backoff_base_s=s.backoff_base_s)
+        schedule = cron_schedule(s.scheduler_interval_s)
+        jobs.append(cron(adapter, name=f"cron:{SCHEDULER_JOB}", minute=schedule.get("minute"),
+                         second=schedule.get("second", 0), unique=True, run_at_startup=True,
+                         keep_result=KEEP_RESULT_S, timeout=max(60.0, s.scheduler_interval_s * 10)))
+    return jobs
 
 
 async def startup(ctx: dict[Any, Any]) -> None:
     """ARQ on_startup: settings, session factory and a producer queue sharing the worker's Redis pool."""
     settings = get_settings()
-    ctx[CTX_KEY] = JobContext(settings=settings, session_factory=db.session_factory(settings),
+    # hide_parameters: a failed job's error (logged by ARQ) never carries row values such as business names.
+    engine = ctx[ENGINE_KEY] = db.create_engine_for(settings, hide_parameters=True)
+    ctx[CTX_KEY] = JobContext(settings=settings, session_factory=db.session_factory(engine=engine),
                               queue=ArqQueue(settings, pool=ctx["redis"]))
     log.info("worker started: %d job(s), max_jobs=%d", len(registry()), settings.worker_concurrency)
 
@@ -111,6 +140,10 @@ async def shutdown(ctx: dict[Any, Any]) -> None:
     job_ctx: JobContext | None = ctx.get(CTX_KEY)
     if job_ctx is not None and job_ctx.http is not None and hasattr(job_ctx.http, "aclose"):
         await job_ctx.http.aclose()
+    await _close_verify_clients()
+    engine = ctx.pop(ENGINE_KEY, None)
+    if engine is not None:
+        await engine.dispose()
     await db.dispose_engines()
 
 
@@ -133,9 +166,13 @@ class WorkerSettings:
 
 
 async def run_inprocess(settings: Settings | None = None, *, stop_event: asyncio.Event | None = None,
-                        tick_interval_s: float = TICK_INTERVAL_S, queue: InProcessQueue | None = None
-                        ) -> InProcessQueue:
-    """Run an in-process queue until ``stop_event`` is set (or SIGINT/SIGTERM); returns the stopped queue."""
+                        tick_interval_s: float = TICK_INTERVAL_S, queue: InProcessQueue | None = None,
+                        scheduler: bool = False) -> InProcessQueue:
+    """Run an in-process queue until ``stop_event`` is set (or SIGINT/SIGTERM); returns the stopped queue.
+
+    ``scheduler=True`` also runs the campaign scheduler (:func:`wse.app.scheduler.run_scheduler`) every
+    ``SCHEDULER_INTERVAL_S``.
+    """
     s = settings or get_settings()
     autodiscover()
     stop = stop_event or asyncio.Event()
@@ -145,9 +182,18 @@ async def run_inprocess(settings: Settings | None = None, *, stop_event: asyncio
         with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):  # Windows / non-main thread
             loop.add_signal_handler(sig, stop.set)
             installed.append(sig)
-    q = queue or InProcessQueue(s)
+    engine = None
+    if queue is None:
+        # hide_parameters: a failed job's logged error never carries row values such as business names.
+        engine = db.create_engine_for(s, hide_parameters=True)
+    q = queue or InProcessQueue(s, session_factory=db.session_factory(engine=engine))
     await q.start()
     log.info("in-process worker started (concurrency=%d, jobs=%s)", q.concurrency, sorted(registry()))
+    scheduler_task: asyncio.Task[None] | None = None
+    if scheduler:
+        from .scheduler import run_scheduler
+
+        scheduler_task = asyncio.create_task(run_scheduler(q, s, stop), name="wse-scheduler")
     try:
         while not stop.is_set():
             if TICK_JOB in registry():
@@ -155,11 +201,25 @@ async def run_inprocess(settings: Settings | None = None, *, stop_event: asyncio
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop.wait(), tick_interval_s)
     finally:
+        stop.set()
+        if scheduler_task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await scheduler_task
         for sig in installed:
             loop.remove_signal_handler(sig)
         await q.stop()
+        await _close_verify_clients()
+        if engine is not None:
+            await engine.dispose()
         await db.dispose_engines()
     return q
+
+
+async def _close_verify_clients() -> None:
+    from .verify.service import aclose_shared
+
+    with contextlib.suppress(Exception):
+        await aclose_shared()
 
 
 def main() -> int:
@@ -171,8 +231,15 @@ def main() -> int:
         run_worker(WorkerSettings)  # type: ignore[arg-type]
         return 0
     with contextlib.suppress(KeyboardInterrupt):
-        asyncio.run(run_inprocess(settings))
+        asyncio.run(_main_inprocess(settings))
     return 0
+
+
+async def _main_inprocess(settings: Settings) -> None:
+    from .pipeline import ensure_schema
+
+    await ensure_schema(settings)  # a local SQLite file is migrated to the Alembic head; other backends: alembic
+    await run_inprocess(settings, scheduler=True)
 
 
 if __name__ == "__main__":

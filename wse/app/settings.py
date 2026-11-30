@@ -34,10 +34,30 @@ SECRET_FIELDS = frozenset({
     "google_places_api_key", "serper_api_key", "brave_api_key", "openai_api_key", "anthropic_api_key",
     "hunter_api_key", "apollo_api_key", "resend_api_key", "twilio_account_sid", "twilio_auth_token",
     "smtp_password", "stripe_secret_key", "stripe_webhook_secret", "cloudflare_api_token",
-    "reply_webhook_secret",
+    "reply_webhook_secret", "api_token",
 })
 #: Attributes holding URLs that may embed a password (hidden from repr, password masked by ``redacted``).
 URL_WITH_CREDENTIALS_FIELDS = frozenset({"database_url", "redis_url"})
+#: API_TOKEN guards every /api route once the API is reachable beyond this machine (a tunnel, a LAN), so trivially
+#: guessable values are refused at startup; :data:`API_TOKEN_RECOMMENDED_LENGTH` characters from
+#: ``python -c "import secrets; print(secrets.token_urlsafe(32))"`` (43 characters, 256 bits) is the advice.
+API_TOKEN_MIN_LENGTH = 16
+API_TOKEN_MIN_DISTINCT = 8
+API_TOKEN_RECOMMENDED_LENGTH = 32
+_TOKEN_ADVICE = 'generate one with: python -c "import secrets; print(secrets.token_urlsafe(32))"'  # noqa: S105
+
+
+def check_api_token(value: str | None) -> str | None:
+    """``API_TOKEN`` as configured, or ``ValueError`` (naming the variable, never echoing the value) for a value that
+    is too short, too repetitive or contains whitespace."""
+    if value is None:
+        return None
+    if any(ch.isspace() for ch in value):
+        raise ValueError(f"API_TOKEN must not contain whitespace; {_TOKEN_ADVICE}")
+    if len(value) < API_TOKEN_MIN_LENGTH or len(set(value)) < API_TOKEN_MIN_DISTINCT:
+        raise ValueError(f"API_TOKEN is too easy to guess (use at least {API_TOKEN_RECOMMENDED_LENGTH} random "
+                         f"characters; {API_TOKEN_MIN_LENGTH} is the minimum); {_TOKEN_ADVICE}")
+    return value
 
 
 def _secret() -> Any:
@@ -94,6 +114,10 @@ class Settings:
     operator_postal_address: str | None = None
     operator_reply_email: str | None = None
     operator_sender_name: str | None = None
+    # API (Phase 6): bearer token for /api/* (unset: loopback clients only), exact CORS origins, scheduler tick.
+    api_token: str | None = _secret()
+    cors_origins: tuple[str, ...] = ()
+    scheduler_interval_s: float = 60.0
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None, *, dotenv_path: str | Path | None = None) -> Settings:
@@ -168,6 +192,9 @@ class Settings:
             operator_postal_address=r.opt("OPERATOR_POSTAL_ADDRESS"),
             operator_reply_email=r.opt("OPERATOR_REPLY_EMAIL"),
             operator_sender_name=r.opt("OPERATOR_SENDER_NAME"),
+            api_token=check_api_token(r.opt("API_TOKEN")),
+            cors_origins=r.origins("CORS_ORIGINS"),
+            scheduler_interval_s=r.number("SCHEDULER_INTERVAL_S", 60.0, minimum=0.05),
         )
 
     @property
@@ -200,6 +227,24 @@ def mask_url_password(url: str) -> str:
     if match is None:
         return url
     return match["prefix"] + "***" + url[match.end("password"):]
+
+
+_ORIGIN = re.compile(r"^(?P<scheme>https?)://(?P<host>\[[0-9a-fA-F:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)"
+                     r"(?::(?P<port>\d{1,5}))?/?$", re.IGNORECASE)
+_DEFAULT_PORTS = {"http": "80", "https": "443"}
+
+
+def normalize_origin(value: str) -> str | None:
+    """``scheme://host[:port]`` in lower case without a default port, or None for anything that is not an exact
+    http(s) origin (wildcards, paths, queries, credentials). Browsers send the ``Origin`` header in this form."""
+    match = _ORIGIN.match(value.strip())
+    if match is None:
+        return None
+    scheme, host, port = match["scheme"].lower(), match["host"].lower(), match["port"]
+    if port is not None and (int(port) > 65535 or int(port) == 0):
+        return None
+    suffix = "" if port is None or port == _DEFAULT_PORTS[scheme] else f":{int(port)}"
+    return f"{scheme}://{host}{suffix}"
 
 
 def parse_bool(raw: str, name: str = "value") -> bool:
@@ -333,6 +378,24 @@ class _Reader:
         if not value.startswith(("http://", "https://")):
             raise ValueError(f"{name} must be an http(s) URL, got {value!r}")
         return value
+
+    def origins(self, name: str) -> tuple[str, ...]:
+        """Comma-separated exact origins (``scheme://host[:port]``), normalized; empty when unset."""
+        raw = self.opt(name)
+        if raw is None:
+            return ()
+        out: list[str] = []
+        for part in raw.split(","):
+            item = part.strip()
+            if not item:
+                continue
+            origin = normalize_origin(item)
+            if origin is None:
+                raise ValueError(f"{name} must list exact origins such as https://app.example.com "
+                                 f"(no wildcard, path or query), got {item!r}")
+            if origin not in out:
+                out.append(origin)
+        return tuple(out)
 
 
 @lru_cache(maxsize=1)

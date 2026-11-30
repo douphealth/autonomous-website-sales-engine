@@ -15,8 +15,9 @@ Only the enriched, normalized address is ever used (:func:`wse.app.enrich.normal
 """
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -46,7 +47,7 @@ from ..states import InvalidTransition, LeadState, ReasonCode, can_transition, t
 from . import guards
 from .channels import DryRunChannel, OutboundMessage, OutreachChannel, build_channels, e164
 from .errors import ChannelError, OutreachNotEligible
-from .templates import pitch_context, render, render_email
+from .templates import RenderedMessage, pitch_context, render, render_email
 from .tokens import LINK_TOKEN, unsubscribe_url
 
 log = logging.getLogger("wse.app.outreach")
@@ -63,6 +64,14 @@ STOP_EVENT_KINDS = (ConversionKind.REPLY, ConversionKind.OPT_OUT, ConversionKind
 DELIVERY_UNKNOWN = "delivery unknown"
 #: PostgreSQL transaction-level advisory lock key that serializes send claims (cap reservation).
 SEND_CLAIM_LOCK_KEY = 0x57534553454E44  # "WSESEND"
+#: Idempotency-key suffix of a live message whose plain key is already held by a dry-run rehearsal of the same
+#: lead/channel/touch (a dry run never consumes the live sequence).
+LIVE_KEY_SUFFIX = ":live"
+#: A claim (APPROVED with ``sent_at``) older than this belongs to a send that was interrupted (process killed or
+#: cancelled mid-send): :func:`release_stale_claims` settles it.
+STALE_CLAIM_AFTER = timedelta(minutes=15)
+INTERRUPTED = "the send was interrupted before the provider answered"
+DRY_RUN_RENDERED = "rendered during DRY_RUN (a live pitch re-renders it before any live send)"
 
 
 @dataclass
@@ -96,6 +105,31 @@ def idempotency_key(lead_id: str, channel: Channel, touch: int) -> str:
     return f"outreach:{lead_id}:{Channel(channel).value}:{touch}"
 
 
+async def sequence_key(session: AsyncSession, lead_id: str, channel: Channel, touch: int, *,
+                       dry_run: bool) -> str | None:
+    """The idempotency key for a new message of this lead/channel/touch in this mode, or None when this mode
+    already has one. Dry run and live keep separate sequences: a live message whose plain key is held by a dry-run
+    rehearsal gets :data:`LIVE_KEY_SUFFIX`; a dry-run message is never drafted over live history."""
+    base = idempotency_key(lead_id, channel, touch)
+    holder = await session.scalar(select(OutreachMessage.dry_run).where(OutreachMessage.idempotency_key == base))
+    if holder is None:
+        return base
+    if dry_run or not holder:
+        return None
+    alt = base + LIVE_KEY_SUFFIX
+    taken = await session.scalar(select(OutreachMessage.id).where(OutreachMessage.idempotency_key == alt))
+    return None if taken is not None else alt
+
+
+async def live_contact_made(session: AsyncSession, lead_id: str, *, exclude: str | None = None) -> bool:
+    """True when a live message of this lead was sent, attempted or claimed (a real contact may have happened)."""
+    stmt = select(OutreachMessage.id).where(OutreachMessage.lead_id == lead_id, OutreachMessage.dry_run.is_(False),
+                                            OutreachMessage.sent_at.is_not(None))
+    if exclude is not None:
+        stmt = stmt.where(OutreachMessage.id != exclude)
+    return await session.scalar(stmt.limit(1)) is not None
+
+
 def warmup_cap(daily_cap: int, day_index: int) -> int:
     """Sends allowed on day ``day_index`` (0 = the day of the first send in this mode)."""
     return max(0, min(daily_cap, WARMUP_START + WARMUP_STEP * max(day_index, 0)))
@@ -122,6 +156,14 @@ async def has_stop_event(session: AsyncSession, lead_id: str) -> bool:
     return await session.scalar(stmt) is not None
 
 
+def reverify_pending(lead: BusinessLead) -> bool:
+    """True while discovery's re-verification flag is on the lead: a new directory or social listing withdrew its
+    "no website" claim (discovery sets ``provenance["reverify"]`` together with ``website_status`` UNRESOLVED) and
+    no re-check has confirmed it yet (the pipeline's re-check removes the flag). Such a lead is never queued or
+    sent."""
+    return bool((lead.provenance or {}).get("reverify"))
+
+
 def _email_address(lead: BusinessLead) -> str | None:
     """The lead's usable email: syntax-checked and never a no-reply, placeholder, file-name or directory value."""
     return normalize_email(lead.email or "")
@@ -140,32 +182,11 @@ def _address(lead: BusinessLead, channel: Channel) -> str | None:
     return _email_address(lead) if channel == Channel.EMAIL else e164(lead.phone)
 
 
-async def queue_outreach(session: AsyncSession, lead: BusinessLead, settings: Settings, *,
-                         channel: Channel | None = None, now: datetime | None = None) -> OutreachMessage:
-    """Queue the first touch for an ENRICHED lead and move it to OUTREACH_QUEUED. Does not commit.
-
-    Idempotent per lead/channel/touch: a repeat returns the stored message. Raises
-    :class:`OutreachNotEligible` (``reason``: state, no_contact, no_channel, no_address, sms_consent_required,
-    suppressed, suppressed_domain, duplicate_sequence, duplicate_domain, no_preview, compliance,
-    concurrent_update). For ``suppressed`` (the lead, address or phone itself) and ``duplicate_sequence`` (the
-    same address) the lead is moved to DISQUALIFIED (SUPPRESSED / DUPLICATE) in the session first. A match on
-    the email *domain* only (``suppressed_domain``, ``duplicate_domain``) holds the lead unchanged for review:
-    domain matches apply only to a domain evidenced as the business's own (:func:`guards.business_email_domain`).
-    Raises :class:`~wse.app.outreach.tokens.MissingSecretError` in live mode without REPLY_WEBHOOK_SECRET.
-    """
-    now = now or utcnow()
-    await session.refresh(lead)
-    chosen = Channel(channel) if channel is not None else await _auto_channel(session, lead)
-    if chosen is None:
-        raise OutreachNotEligible("no_channel", "no email address, and SMS needs recorded consent")
-    key = idempotency_key(lead.id, chosen, 1)
-    existing = await session.scalar(select(OutreachMessage).where(OutreachMessage.idempotency_key == key))
-    if existing is not None:
-        return existing
-    if lead.state != LeadState.ENRICHED:
-        raise OutreachNotEligible("state", f"lead is {lead.state}, expected ENRICHED")
-    if lead.reason_code == ReasonCode.NO_CONTACT:
-        raise OutreachNotEligible("no_contact")
+async def _first_touch(session: AsyncSession, lead: BusinessLead, chosen: Channel, settings: Settings,
+                       message_id: str) -> tuple[str, RenderedMessage]:
+    """The address and rendered first touch for ``lead`` on ``chosen``, after the contact checks (SMS consent,
+    suppression, sequence dedupe, preview, content). A suppressed address or a duplicate sequence moves the lead
+    to DISQUALIFIED in the session before :class:`OutreachNotEligible` is raised."""
     address = _address(lead, chosen)
     if address is None:
         raise OutreachNotEligible("no_address")
@@ -192,12 +213,96 @@ async def queue_outreach(session: AsyncSession, lead: BusinessLead, settings: Se
         raise OutreachNotEligible("no_preview", "no QA-passed preview for this lead")
     ctx = pitch_context(lead, preview, settings,
                         no_site_verified=guards.has_independent_absence_check(lead, await _evidence(session, lead.id)))
-    message_id = new_id()
     unsub = unsubscribe_url(message_id, settings, allow_unsigned=settings.dry_run) if chosen == Channel.EMAIL else ""
     rendered = render(ctx, settings, chosen, touch=1, unsubscribe_url=unsub)
     problems = guards.message_problems(rendered.subject, rendered.body, chosen, names=[lead.name, ctx.business_name])
     if problems:
         raise OutreachNotEligible("compliance", "; ".join(problems))
+    return address, rendered
+
+
+async def queue_after_rehearsal(session: AsyncSession, lead: BusinessLead, settings: Settings, *,
+                                now: datetime | None = None) -> OutreachMessage:
+    """Queue a live first touch for a lead whose only outreach so far was a dry-run rehearsal (the rehearsal's
+    recorded send moved it to PITCHED). The lead stays PITCHED; the live send records PITCHED -> PITCHED (SENT).
+    Idempotent (one live first touch per lead, key :data:`LIVE_KEY_SUFFIX` when the plain key belongs to the
+    rehearsal). Does not commit.
+
+    Raises :class:`OutreachNotEligible`: ``live_only`` (DRY_RUN settings), ``state``, ``reverify_pending``,
+    ``contacted`` (a live message was already sent or attempted), ``stopped`` (replied, opted out, bounced or
+    paid), ``no_channel`` and the contact checks of :func:`queue_outreach`.
+    """
+    if settings.dry_run:
+        raise OutreachNotEligible("live_only", "a dry run never queues live messages")
+    now = now or utcnow()
+    await session.refresh(lead)
+    existing = await session.scalar(select(OutreachMessage).where(
+        OutreachMessage.lead_id == lead.id, OutreachMessage.touch == 1, OutreachMessage.dry_run.is_(False),
+        OutreachMessage.channel != Channel.CALL).limit(1))
+    if existing is not None:
+        return existing
+    if lead.state != LeadState.PITCHED:
+        raise OutreachNotEligible("state", f"lead is {lead.state}, expected PITCHED after a dry-run rehearsal")
+    if reverify_pending(lead):
+        raise OutreachNotEligible("reverify_pending", "a new listing withdrew the website claim; re-check first")
+    if await live_contact_made(session, lead.id):
+        raise OutreachNotEligible("contacted", "a live message was already sent to this lead")
+    if await has_stop_event(session, lead.id):
+        raise OutreachNotEligible("stopped", "the lead replied, opted out, bounced or paid")
+    chosen = await _auto_channel(session, lead)
+    if chosen is None:
+        raise OutreachNotEligible("no_channel", "no email address, and SMS needs recorded consent")
+    key = await sequence_key(session, lead.id, chosen, 1, dry_run=False)
+    if key is None:
+        raise OutreachNotEligible("concurrent_update", "a live first touch exists already")
+    message_id = new_id()
+    address, rendered = await _first_touch(session, lead, chosen, settings, message_id)
+    message = OutreachMessage(
+        id=message_id, lead_id=lead.id, campaign_id=lead.campaign_id, channel=chosen, to_address=address,
+        subject=rendered.subject, body=rendered.body, variant=rendered.variant, touch=1,
+        status=OutreachStatus.QUEUED if settings.require_approval else OutreachStatus.APPROVED,
+        dry_run=False, idempotency_key=key, scheduled_at=now)
+    try:
+        async with session.begin_nested():
+            session.add(message)
+    except IntegrityError:
+        found = await session.scalar(select(OutreachMessage).where(OutreachMessage.idempotency_key == key))
+        if found is None:
+            raise
+        return found
+    return message
+
+
+async def queue_outreach(session: AsyncSession, lead: BusinessLead, settings: Settings, *,
+                         channel: Channel | None = None, now: datetime | None = None) -> OutreachMessage:
+    """Queue the first touch for an ENRICHED lead and move it to OUTREACH_QUEUED. Does not commit.
+
+    Idempotent per lead/channel/touch: a repeat returns the stored message. Raises
+    :class:`OutreachNotEligible` (``reason``: state, no_contact, no_channel, no_address, sms_consent_required,
+    suppressed, suppressed_domain, duplicate_sequence, duplicate_domain, no_preview, compliance,
+    concurrent_update). For ``suppressed`` (the lead, address or phone itself) and ``duplicate_sequence`` (the
+    same address) the lead is moved to DISQUALIFIED (SUPPRESSED / DUPLICATE) in the session first. A match on
+    the email *domain* only (``suppressed_domain``, ``duplicate_domain``) holds the lead unchanged for review:
+    domain matches apply only to a domain evidenced as the business's own (:func:`guards.business_email_domain`).
+    Raises :class:`~wse.app.outreach.tokens.MissingSecretError` in live mode without REPLY_WEBHOOK_SECRET.
+    """
+    now = now or utcnow()
+    await session.refresh(lead)
+    chosen = Channel(channel) if channel is not None else await _auto_channel(session, lead)
+    if chosen is None:
+        raise OutreachNotEligible("no_channel", "no email address, and SMS needs recorded consent")
+    key = idempotency_key(lead.id, chosen, 1)
+    existing = await session.scalar(select(OutreachMessage).where(OutreachMessage.idempotency_key == key))
+    if existing is not None:
+        return existing
+    if lead.state != LeadState.ENRICHED:
+        raise OutreachNotEligible("state", f"lead is {lead.state}, expected ENRICHED")
+    if reverify_pending(lead):
+        raise OutreachNotEligible("reverify_pending", "a new listing withdrew the website claim; re-check first")
+    if lead.reason_code == ReasonCode.NO_CONTACT:
+        raise OutreachNotEligible("no_contact")
+    message_id = new_id()
+    address, rendered = await _first_touch(session, lead, chosen, settings, message_id)
     moved = await transition(session, lead, LeadState.OUTREACH_QUEUED, ReasonCode.QUEUED,
                              detail={"message_id": message_id, "channel": chosen.value, "variant": rendered.variant})
     if not moved:
@@ -222,12 +327,16 @@ async def queue_outreach(session: AsyncSession, lead: BusinessLead, settings: Se
 
 
 async def approve(session: AsyncSession, message_ids: Iterable[str]) -> int:
-    """QUEUED -> APPROVED for the given ids; returns how many changed. Does not commit."""
+    """QUEUED -> APPROVED for the given ids; returns how many changed. Does not commit.
+
+    Manual call tasks (channel ``call``) are never approved: nothing sends them, the operator records the outcome.
+    """
     ids = list(dict.fromkeys(message_ids))
     if not ids:
         return 0
     result = await session.execute(
-        update(OutreachMessage).where(OutreachMessage.id.in_(ids), OutreachMessage.status == OutreachStatus.QUEUED)
+        update(OutreachMessage).where(OutreachMessage.id.in_(ids), OutreachMessage.status == OutreachStatus.QUEUED,
+                                      OutreachMessage.channel != Channel.CALL)
         .values(status=OutreachStatus.APPROVED))
     return _rowcount(result)
 
@@ -256,9 +365,11 @@ async def rerender(session: AsyncSession, message_id: str, settings: Settings, *
     if message.sent_at is not None or message.status not in rerenderable:
         raise OutreachNotEligible("not_pending", f"message is {message.status}")
     lead = await session.get(BusinessLead, message.lead_id, populate_existing=True)
-    expected = LeadState.OUTREACH_QUEUED if message.touch == 1 else LeadState.PITCHED
-    if lead is None or lead.state != expected:
-        raise OutreachNotEligible("state", f"lead is not {expected}")
+    # A first touch is normally rendered for an OUTREACH_QUEUED lead; a live first touch after a dry-run
+    # rehearsal belongs to a lead the rehearsal already moved to PITCHED.
+    expected = (LeadState.OUTREACH_QUEUED, LeadState.PITCHED) if message.touch == 1 else (LeadState.PITCHED,)
+    if lead is None or lead.state not in expected:
+        raise OutreachNotEligible("state", f"lead is not {' or '.join(str(s) for s in expected)}")
     channel = Channel(message.channel)
     hit = await guards.suppression_hit(session, lead_id=lead.id,
                                        email=message.to_address if channel == Channel.EMAIL else None,
@@ -285,6 +396,43 @@ async def rerender(session: AsyncSession, message_id: str, settings: Settings, *
     return message
 
 
+async def resolve_unknown_delivery(session: AsyncSession, message_id: str, *, delivered: bool,
+                                   now: datetime | None = None) -> OutreachMessage:
+    """The operator's answer for a FAILED message whose delivery is unknown (error prefix :data:`DELIVERY_UNKNOWN`).
+
+    ``delivered=True``: the provider did deliver it; the message becomes SENT and the lead moves to PITCHED (as a
+    send would have done). ``delivered=False``: it never arrived; the message goes back to QUEUED (claim released)
+    and needs a fresh approval before it is sent again. Raises ``LookupError`` (unknown id) or
+    :class:`OutreachNotEligible` (``not_unknown``). Does not commit.
+    """
+    now = now or utcnow()
+    message = await session.get(OutreachMessage, message_id, populate_existing=True)
+    if message is None:
+        raise LookupError(message_id)
+    if message.status != OutreachStatus.FAILED or not (message.error or "").startswith(DELIVERY_UNKNOWN):
+        raise OutreachNotEligible("not_unknown", "only FAILED messages with an unknown delivery can be resolved")
+    guard = (OutreachMessage.id == message_id, OutreachMessage.status == OutreachStatus.FAILED,
+             OutreachMessage.error.like(DELIVERY_UNKNOWN + "%"))
+    if delivered:
+        values: dict[str, Any] = {"status": OutreachStatus.SENT, "error": "delivery confirmed by the operator",
+                                  "sent_at": message.sent_at or now}
+    else:
+        values = {"status": OutreachStatus.QUEUED, "sent_at": None,
+                  "error": "not delivered (confirmed by the operator); approve it to send again"}
+    result = await session.execute(update(OutreachMessage).where(*guard).values(**values)
+                                   .execution_options(synchronize_session=False))
+    if _rowcount(result) != 1:
+        raise OutreachNotEligible("not_unknown", "the message changed meanwhile")
+    if delivered:
+        lead = await session.get(BusinessLead, message.lead_id, populate_existing=True)
+        if lead is not None and lead.state in (LeadState.OUTREACH_QUEUED, LeadState.PITCHED):
+            reason = ReasonCode.SENT if message.touch == 1 else ReasonCode.FOLLOW_UP
+            await transition(session, lead, LeadState.PITCHED, reason,
+                             detail={"message_id": message_id, "touch": message.touch, "resolved": "delivered"})
+    await session.refresh(message)
+    return message
+
+
 async def schedule_followups(session: AsyncSession, settings: Settings, *, now: datetime | None = None,
                              after_days: int = FOLLOWUP_AFTER_DAYS, max_touches: int = MAX_TOUCHES
                              ) -> list[OutreachMessage]:
@@ -305,11 +453,16 @@ async def schedule_followups(session: AsyncSession, settings: Settings, *, now: 
     created: list[OutreachMessage] = []
     for last, lead in latest.values():
         touch = last.touch + 1
-        key = idempotency_key(lead.id, Channel.EMAIL, touch)
-        if await session.scalar(select(OutreachMessage.id).where(OutreachMessage.idempotency_key == key)) is not None:
+        key = await sequence_key(session, lead.id, Channel.EMAIL, touch, dry_run=settings.dry_run)
+        if key is None:
             continue
-        later = await session.scalar(select(OutreachMessage.id).where(
-            OutreachMessage.lead_id == lead.id, OutreachMessage.touch > last.touch).limit(1))
+        # A later touch stops drafting; in live mode only live history counts (a dry-run rehearsal's follow-up
+        # is not real contact), in dry run any later message does.
+        later_stmt = select(OutreachMessage.id).where(OutreachMessage.lead_id == lead.id,
+                                                      OutreachMessage.touch > last.touch)
+        if not settings.dry_run:
+            later_stmt = later_stmt.where(OutreachMessage.dry_run.is_(False))
+        later = await session.scalar(later_stmt.limit(1))
         if later is not None or await has_stop_event(session, lead.id):
             continue
         if await guards.suppression_hit(session, lead_id=lead.id, email=last.to_address) is not None:
@@ -370,14 +523,17 @@ class _CapWindow:
         statuses = [OutreachStatus.SENT if self.live else OutreachStatus.SENT_DRY_RUN, OutreachStatus.APPROVED]
         if self.live:
             statuses.append(OutreachStatus.FAILED)
+        # Manual call tasks are made by the operator, not sent: they never use a send slot.
         return select(func.count()).select_from(other).where(
-            other.sent_at >= self.day_start, other.sent_at < self.day_end, other.status.in_(statuses))
+            other.sent_at >= self.day_start, other.sent_at < self.day_end, other.status.in_(statuses),
+            other.channel != Channel.CALL)
 
 
 async def _cap_today(session: AsyncSession, settings: Settings, live: bool, now: datetime) -> tuple[_CapWindow, int]:
     sent_status = OutreachStatus.SENT if live else OutreachStatus.SENT_DRY_RUN
     day_start = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-    first = await session.scalar(select(func.min(OutreachMessage.sent_at)).where(OutreachMessage.status == sent_status))
+    first = await session.scalar(select(func.min(OutreachMessage.sent_at)).where(
+        OutreachMessage.status == sent_status, OutreachMessage.channel != Channel.CALL))
     day_index = 0
     if isinstance(first, datetime):
         first_utc = first.replace(tzinfo=UTC) if first.tzinfo is None else first.astimezone(UTC)
@@ -413,6 +569,55 @@ async def _cas(session: AsyncSession, message_id: str, **values: Any) -> bool:
     return _rowcount(result) == 1
 
 
+def _claimed(message_id: str) -> Any:
+    return update(OutreachMessage).where(OutreachMessage.id == message_id,
+                                         OutreachMessage.status == OutreachStatus.APPROVED,
+                                         OutreachMessage.sent_at.is_not(None))
+
+
+async def _settle_claim(session: AsyncSession, message_id: str, values: Mapping[str, Any]) -> None:
+    """Update a claimed message from an exception handler. The write runs in its own task and session, shielded,
+    so a second cancellation (or the caller tearing its session down) cannot interrupt it; errors are swallowed
+    (:func:`release_stale_claims` settles anything left behind)."""
+    bind = session.bind
+
+    async def write() -> None:
+        if bind is None:  # pragma: no cover - sessions from wse.app.db are always bound to an engine
+            await session.execute(_claimed(message_id).values(**values).execution_options(synchronize_session=False))
+            await session.commit()
+            return
+        async with AsyncSession(bind=bind) as own:
+            await own.execute(_claimed(message_id).values(**values).execution_options(synchronize_session=False))
+            await own.commit()
+
+    task = asyncio.ensure_future(write())
+    try:
+        await asyncio.shield(task)
+    except BaseException:  # noqa: BLE001 - the original exception is re-raised by the caller
+        log.warning("could not settle an interrupted send now; the next scheduler tick will")
+
+
+async def release_stale_claims(session: AsyncSession, *, now: datetime | None = None,
+                               older_than: timedelta = STALE_CLAIM_AFTER) -> int:
+    """Settle claims left by sends that never finished (process killed mid-send): a live message becomes FAILED
+    with the :data:`DELIVERY_UNKNOWN` prefix (the operator checks the provider and resolves it), a dry-run claim is
+    released. Returns how many changed. Does not commit."""
+    cutoff = (now or utcnow()) - older_than
+    stale = (OutreachMessage.status == OutreachStatus.APPROVED, OutreachMessage.sent_at.is_not(None),
+             OutreachMessage.sent_at < cutoff, OutreachMessage.channel != Channel.CALL)
+    live = await session.execute(
+        update(OutreachMessage).where(*stale, OutreachMessage.dry_run.is_(False))
+        .values(status=OutreachStatus.FAILED,
+                error=f"{DELIVERY_UNKNOWN}: {INTERRUPTED} (stale claim); check the provider before re-sending")
+        .execution_options(synchronize_session=False))
+    dry = await session.execute(update(OutreachMessage).where(*stale, OutreachMessage.dry_run.is_(True))
+                                .values(sent_at=None).execution_options(synchronize_session=False))
+    count = _rowcount(live) + _rowcount(dry)
+    if count:
+        log.warning("settled %d interrupted send claim(s)", count)
+    return count
+
+
 def _outbound(message: OutreachMessage, settings: Settings) -> OutboundMessage:
     headers: dict[str, str] = {}
     channel = Channel(message.channel)
@@ -441,7 +646,14 @@ async def _cancel_reason(session: AsyncSession, message: OutreachMessage, lead: 
     if hit is not None and hit != SuppressionKind.DOMAIN:  # a domain-only match blocks for review instead
         return "suppressed"
     if message.touch == 1:
-        return None if lead.state == LeadState.OUTREACH_QUEUED else f"lead_state:{lead.state}"
+        if lead.state == LeadState.OUTREACH_QUEUED:
+            return None
+        if lead.state == LeadState.PITCHED and not message.dry_run:
+            # A live first touch after a dry-run rehearsal (which already moved the lead to PITCHED).
+            if await live_contact_made(session, lead.id, exclude=message.id):
+                return "already_contacted"
+            return "replied_or_closed" if await has_stop_event(session, lead.id) else None
+        return f"lead_state:{lead.state}"
     if lead.state != LeadState.PITCHED or await has_stop_event(session, lead.id):
         return "replied_or_closed"
     return None
@@ -449,7 +661,8 @@ async def _cancel_reason(session: AsyncSession, message: OutreachMessage, lead: 
 
 async def send_due(session: AsyncSession, settings: Settings, *,
                    channel: OutreachChannel | Mapping[Channel, OutreachChannel] | None = None,
-                   now: datetime | None = None, limit: int | None = None) -> SendReport:
+                   now: datetime | None = None, limit: int | None = None, campaign_id: str | None = None,
+                   lead_ids: Collection[str] | None = None) -> SendReport:
     """Send APPROVED messages that are due, honouring DRY_RUN, the daily cap/warm-up and every compliance gate.
 
     ``channel`` injects a sender (or a per-channel mapping); in DRY_RUN anything but a
@@ -459,6 +672,15 @@ async def send_due(session: AsyncSession, settings: Settings, *,
     (claimed, in-flight messages count), so concurrent runs share one daily cap. A provider failure that may
     have delivered the message (``ChannelError.delivery_unknown``) marks it FAILED (error prefix
     :data:`DELIVERY_UNKNOWN`) and stops the run; it is never re-sent automatically.
+
+    ``campaign_id`` and ``lead_ids`` limit the run to one campaign's (or these leads') messages; the daily cap
+    stays global. Manual call tasks are never sent. A message whose lead awaits website re-verification (a new
+    listing withdrew its "no website" claim) is held until the re-check confirms the claim.
+
+    Dry run and live never mix: a dry run only records messages rendered for a dry run (``dry_run`` true), so it
+    never uses up a live message; a live run never sends a message rendered during DRY_RUN as it is (it goes
+    back to QUEUED for a fresh human approval, or, with REQUIRE_APPROVAL off, is BLOCKED until a live pitch
+    re-renders it).
     """
     now = now or utcnow()
     live = not settings.dry_run
@@ -476,11 +698,18 @@ async def send_due(session: AsyncSession, settings: Settings, *,
     window, report.sent_today_before = await _cap_today(session, settings, live, now)
     report.cap = window.cap
     budget = limit
+    stmt = select(OutreachMessage.id).where(
+        OutreachMessage.status == OutreachStatus.APPROVED, OutreachMessage.sent_at.is_(None),
+        OutreachMessage.channel != Channel.CALL,
+        or_(OutreachMessage.scheduled_at.is_(None), OutreachMessage.scheduled_at <= now))
+    if not live:
+        stmt = stmt.where(OutreachMessage.dry_run.is_(True))
+    if campaign_id is not None:
+        stmt = stmt.where(OutreachMessage.campaign_id == campaign_id)
+    if lead_ids is not None:
+        stmt = stmt.where(OutreachMessage.lead_id.in_(sorted(set(lead_ids))))
     due = list(await session.scalars(
-        select(OutreachMessage.id).where(
-            OutreachMessage.status == OutreachStatus.APPROVED, OutreachMessage.sent_at.is_(None),
-            or_(OutreachMessage.scheduled_at.is_(None), OutreachMessage.scheduled_at <= now))
-        .order_by(OutreachMessage.touch, OutreachMessage.scheduled_at, OutreachMessage.created_at)))
+        stmt.order_by(OutreachMessage.touch, OutreachMessage.scheduled_at, OutreachMessage.created_at)))
     for index, message_id in enumerate(due):
         if report.sent_today_before >= window.cap or (budget is not None and budget <= 0):
             report.deferred += len(due) - index
@@ -526,9 +755,15 @@ async def _send_one(session: AsyncSession, settings: Settings, message_id: str,
         return "cancelled"
     if lead is None:  # pragma: no cover - _cancel_reason returns "lead_missing" first
         return "skip"
+    if reverify_pending(lead):
+        # A new listing withdrew the lead's website claim: nothing is sent until the re-check confirms it.
+        report.note("website re-verification pending; message held")
+        report.deferred += 1
+        return "skip"
 
+    # A message rendered (and possibly approved automatically) while DRY_RUN was on is never sent live as it is.
     if live and message.dry_run and settings.require_approval:
-        # Approved (possibly automatically) while DRY_RUN was on: a live send needs a fresh human approval.
+        # A live send needs a fresh human approval.
         if await _cas(session, message.id, status=OutreachStatus.QUEUED, dry_run=False,
                       error="queued during DRY_RUN; approve again for a live send"):
             report.needs_approval += 1
@@ -537,6 +772,10 @@ async def _send_one(session: AsyncSession, settings: Settings, message_id: str,
         return "held"
 
     problems: list[str] = []
+    if live and message.dry_run:
+        # REQUIRE_APPROVAL is off, so nobody would look at it again: BLOCKED until a live pitch re-renders it
+        # (with every other live problem listed, so the operator sees what to fix).
+        problems.append(DRY_RUN_RENDERED)
     if hit == SuppressionKind.DOMAIN:
         problems.append("the address's domain is suppressed (held for review)")
     if channel == Channel.SMS and not await guards.sms_consent(session, lead, message.to_address):
@@ -592,6 +831,15 @@ async def _send_one(session: AsyncSession, settings: Settings, message_id: str,
                         "remaining messages deferred")
             return "stop"
         return "failed"
+    except BaseException as exc:
+        # Cancelled (shutdown) or crashed while the provider call was in flight: never leave a claim behind that
+        # nothing can resolve. Live: FAILED "delivery unknown" (the operator checks the provider and resolves it);
+        # a dry run sent nothing, so its claim is simply released.
+        settle: dict[str, Any] = ({"status": OutreachStatus.FAILED,
+                                   "error": f"{DELIVERY_UNKNOWN}: {INTERRUPTED} ({type(exc).__name__}); check the "
+                                            "provider before re-sending"} if live else {"sent_at": None})
+        await _settle_claim(session, message_id, settle)
+        raise
 
     sent_status = OutreachStatus.SENT if live and not result.dry_run else OutreachStatus.SENT_DRY_RUN
     await session.execute(update(OutreachMessage).where(OutreachMessage.id == message_id).values(
@@ -616,7 +864,9 @@ async def _send_one(session: AsyncSession, settings: Settings, message_id: str,
 
 
 __all__ = [
-    "FOLLOWUP_AFTER_DAYS", "MAX_TOUCHES", "STOP_EVENT_KINDS", "SendReport", "WARMUP_START", "WARMUP_STEP",
-    "approve", "cancel_pending", "has_stop_event", "idempotency_key", "latest_preview", "queue_outreach",
-    "rerender", "schedule_followups", "send_due", "warmup_cap",
+    "FOLLOWUP_AFTER_DAYS", "LIVE_KEY_SUFFIX", "MAX_TOUCHES", "STALE_CLAIM_AFTER", "STOP_EVENT_KINDS", "SendReport",
+    "WARMUP_START", "WARMUP_STEP", "approve", "cancel_pending", "has_stop_event", "idempotency_key",
+    "latest_preview", "live_contact_made", "queue_after_rehearsal", "queue_outreach", "release_stale_claims",
+    "rerender",
+    "resolve_unknown_delivery", "reverify_pending", "schedule_followups", "send_due", "sequence_key", "warmup_cap",
 ]

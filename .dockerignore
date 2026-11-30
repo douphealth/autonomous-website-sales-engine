@@ -1,0 +1,59 @@
+# Build context for the campaign app image (Dockerfile). The Dockerfile copies an explicit
+# allowlist; this file keeps private data, secrets and bulky trees out of the context entirely,
+# so they are never sent to the Docker daemon or a remote builder.
+
+# Private business data, stores, generated sites, backups and logs
+data/
+**/data/
+output/
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.parquet
+*.geojson
+*.geojsonseq
+*.jsonl
+*.csv
+*.eml
+
+# Secrets and local configuration
+.env
+.env.*
+**/.env
+**/.env.*
+*.pem
+*.key
+
+# Virtual environments, Node trees, tool downloads and build output
+.venv/
+venv/
+**/node_modules/
+tools/
+dist/
+build/
+
+# Version control, CI and editor state
+.git/
+.gitattributes
+.github/
+.vscode/
+.idea/
+
+# Caches
+**/__pycache__/
+**/*.py[cod]
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/.pytest_cache/
+.coverage
+htmlcov/
+
+# Tests and docs are not needed at runtime
+tests/
+test_*.py
+docs/

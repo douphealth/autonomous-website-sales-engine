@@ -123,6 +123,9 @@ class WebsiteStatus(StrEnum):
 class Channel(StrEnum):
     EMAIL = "email"
     SMS = "sms"
+    #: A manual call task for the operator (never dialed or sent by the app). Stored as a string, so adding it
+    #: changed no DDL.
+    CALL = "call"
 
 
 class OutreachStatus(StrEnum):

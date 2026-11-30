@@ -57,6 +57,44 @@ jobs:
         env:
           DATABASE_URL: postgresql+asyncpg://ci@localhost:5432/ci
         run: python -m alembic upgrade head --sql > /dev/null
+      - name: Configuration templates match the app (.env.example, docker-compose.yml; offline)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import dataclasses
+          import sys
+          from pathlib import Path
+
+          import yaml
+
+          from wse.app.settings import SECRET_FIELDS, Settings, parse_dotenv
+
+          example = Path(".env.example")
+          if not example.is_file():
+              sys.exit(".env.example is missing from the checkout (is it git-ignored? .gitignore needs !.env.example)")
+          keys = set(parse_dotenv(example.read_text(encoding="utf-8")))
+          missing = sorted({f.name.upper() for f in dataclasses.fields(Settings)} - keys)
+          if missing:
+              sys.exit(".env.example does not document: " + ", ".join(missing))
+          settings = Settings.from_env({}, dotenv_path=example)
+          if not (settings.dry_run and settings.require_approval):
+              sys.exit(".env.example must keep DRY_RUN=true and REQUIRE_APPROVAL=true")
+          if any(getattr(settings, name) for name in SECRET_FIELDS):
+              sys.exit(".env.example must not contain secret values")
+
+          services = yaml.safe_load(Path("docker-compose.yml").read_text(encoding="utf-8"))["services"]
+          expected = {"postgres", "redis", "migrate", "api", "worker"}
+          if set(services) != expected:
+              sys.exit(f"docker-compose.yml services {sorted(services)} != {sorted(expected)}")
+          if services["api"].get("ports") != ["127.0.0.1:8000:8000"]:
+              sys.exit("docker-compose.yml must publish the API on 127.0.0.1 only")
+          if not services["api"]["environment"].get("API_TOKEN", "").startswith("${API_TOKEN:?"):
+              sys.exit("docker-compose.yml must require API_TOKEN")
+          print(f"ok: {len(keys)} documented variables, {len(services)} compose services")
+          PY
+      - name: Campaign CLI starts (offline)
+        run: python -m wse.app.cli professions
       - name: Secret and raw-data guard
         shell: bash
         run: |

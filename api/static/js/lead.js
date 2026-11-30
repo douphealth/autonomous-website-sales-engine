@@ -1,0 +1,338 @@
+// Lead detail drawer: business facts, scores, preview (sandboxed iframe), QA, timeline,
+// evidence, messages and conversions.
+
+import {
+  compactDetail, formatCount, formatDateTime, formatUSD, humanize, previewFrameUrl, relativeTime, safeHttpUrl, telHref,
+} from './helpers.js';
+import { append, byId, clear, emptyState, extLink, h, icon, kvList, pill, toast, withBusy } from './dom.js';
+
+function section(title, ...children) {
+  return h('section', { class: 'ld-section' }, h('h3', { class: 'ld-section__title', text: title }), ...children);
+}
+
+function scoreMeter(label, value, help) {
+  const n = Number(value);
+  const has = value !== null && value !== undefined && Number.isFinite(n);
+  const tone = !has ? 'none' : n >= 70 ? 'high' : n >= 40 ? 'mid' : 'low';
+  return h('div', { class: `meter meter--${tone}` },
+    h('div', { class: 'meter__top' }, h('span', { class: 'meter__label', text: label }),
+      h('span', { class: 'meter__value' }, has ? String(Math.round(n)) : '–', h('span', { class: 'meter__max', text: '/100' }))),
+    h('div', { class: 'meter__track', role: 'meter', 'aria-label': label, 'aria-valuemin': '0', 'aria-valuemax': '100',
+      'aria-valuenow': has ? String(Math.round(n)) : null, 'aria-valuetext': has ? null : 'Not scored' },
+    h('span', { class: 'meter__fill', vars: { '--pct': `${has ? Math.max(0, Math.min(100, n)) : 0}%` } })),
+    h('p', { class: 'help', text: help }));
+}
+
+/** Render a QA summary of unknown shape as readable text, never as markup. */
+function qaSummary(summary) {
+  if (summary === null || summary === undefined || summary === '') return h('p', { class: 'muted', text: 'No QA summary.' });
+  if (typeof summary !== 'object') return h('p', { text: String(summary) });
+  const rows = [];
+  const lists = [];
+  for (const [key, value] of Object.entries(summary)) {
+    if (value === null || value === undefined || value === '') continue;
+    if (Array.isArray(value)) {
+      if (value.length) lists.push([key, value]);
+      else rows.push([humanize(key), 'none']);
+    } else if (value && typeof value === 'object') rows.push([humanize(key), compactDetail(value)]);
+    else if (typeof value === 'boolean') rows.push([humanize(key), value ? 'yes' : 'no']);
+    else rows.push([humanize(key), String(value)]);
+  }
+  return h('div', { class: 'qa' }, kvList(rows, 'kv kv--compact'),
+    lists.map(([key, values]) => h('div', { class: 'qa__list' }, h('p', { class: 'qa__title', text: humanize(key) }),
+      h('ul', { class: 'bullets' }, values.slice(0, 30).map((v) => h('li', {
+        text: typeof v === 'object' && v !== null ? compactDetail(v) : String(v),
+      }))))));
+}
+
+export class LeadDialog {
+  constructor(app) {
+    this.app = app;
+    this.dialog = byId('lead-dialog');
+    this.leadId = null;
+    this.ctrl = null;
+    this.opener = null;
+    this.onClose = null;
+    byId('ld-close').addEventListener('click', () => this.dialog.close());
+    this.observer = null;
+    this.dialog.addEventListener('close', () => {
+      if (this.ctrl) this.ctrl.abort();
+      if (this.observer) this.observer.disconnect();
+      this.observer = null;
+      clear(byId('ld-body'));
+      const id = this.leadId;
+      this.leadId = null;
+      if (this.opener && document.contains(this.opener)) this.opener.focus();
+      this.opener = null;
+      if (id && this.onClose) this.onClose(id);
+    });
+    this.dialog.addEventListener('click', (e) => {
+      if (e.target === this.dialog) this.dialog.close();
+    });
+  }
+
+  get api() {
+    return this.app.api;
+  }
+
+  get isOpen() {
+    return this.dialog.open;
+  }
+
+  async open(leadId, { onClose } = {}) {
+    if (this.leadId === leadId && this.dialog.open) return;
+    this.onClose = onClose || null;
+    if (!this.dialog.open) {
+      this.opener = document.activeElement;
+      this.dialog.showModal();
+    }
+    this.leadId = leadId;
+    byId('ld-title').textContent = 'Loading lead…';
+    byId('ld-sub').textContent = '';
+    clear(byId('ld-pills'));
+    clear(byId('ld-body')).append(h('div', { class: 'skeleton' }, h('span'), h('span'), h('span')));
+    await this.load();
+  }
+
+  close() {
+    if (this.dialog.open) this.dialog.close();
+  }
+
+  async load() {
+    const leadId = this.leadId;
+    if (this.ctrl) this.ctrl.abort();
+    const ctrl = new AbortController();
+    this.ctrl = ctrl;
+    try {
+      const data = await this.api.lead(leadId, ctrl.signal);
+      if (ctrl.signal.aborted || this.leadId !== leadId) return;
+      this.render(data || {});
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      byId('ld-title').textContent = 'Lead unavailable';
+      clear(byId('ld-body')).append(h('div', { class: 'alert alert--danger', role: 'alert' }, icon('alert'),
+        h('p', { text: err.message || 'Could not load this lead.' })));
+    }
+  }
+
+  render(data) {
+    const lead = data.lead || {};
+    byId('ld-title').textContent = lead.name || 'Lead';
+    byId('ld-sub').textContent = [lead.city, lead.region].filter(Boolean).join(', ');
+    append(clear(byId('ld-pills')), pill(lead.state), pill(lead.website_status),
+      lead.reason_code ? h('span', { class: 'pill pill--outline', title: lead.reason_code, text: humanize(lead.reason_code) }) : null);
+
+    const previews = Array.isArray(data.previews) ? data.previews : [];
+    const main = h('div', { class: 'ld-main' },
+      this.factsSection(lead),
+      section('Scores', h('div', { class: 'meters' },
+        scoreMeter('Confidence', lead.confidence_score, 'How sure the verifier is that the business has no working website.'),
+        scoreMeter('Commercial score', lead.commercial_score, 'Trade value, reviews and reachable contacts.'))),
+      this.timelineSection(Array.isArray(data.transitions) ? data.transitions : []),
+      this.evidenceSection(Array.isArray(data.evidence) ? data.evidence : []));
+    const side = h('div', { class: 'ld-side' },
+      this.previewSection(lead, previews),
+      this.messagesSection(Array.isArray(data.messages) ? data.messages : []),
+      this.conversionsSection(Array.isArray(data.conversions) ? data.conversions : []));
+    clear(byId('ld-body')).append(h('div', { class: 'ld-grid' }, main, side));
+  }
+
+  factsSection(lead) {
+    const address = [lead.street, [lead.city, [lead.region, lead.postcode].filter(Boolean).join(' ')].filter(Boolean).join(', '),
+      lead.country].filter(Boolean).join(', ');
+    const phone = lead.phone ? (telHref(lead.phone)
+      ? h('a', { class: 'link', href: telHref(lead.phone) }, icon('phone', 'icon--inline'), lead.phone) : lead.phone) : null;
+    const socials = (Array.isArray(lead.socials) ? lead.socials : []).filter((s) => typeof s === 'string');
+    const sources = Array.isArray(lead.sources) ? lead.sources : [];
+    const coords = Number.isFinite(Number(lead.lat)) && Number.isFinite(Number(lead.lon)) && lead.lat !== null && lead.lon !== null
+      ? `${Number(lead.lat).toFixed(5)}, ${Number(lead.lon).toFixed(5)}` : null;
+    return section('Business', kvList([
+      ['Address', address || null],
+      ['Phone', phone],
+      ['Email', lead.email || null],
+      ['Listed website', lead.listed_website ? extLink(lead.listed_website, lead.listed_website) : 'None listed'],
+      ['Socials', socials.length ? h('ul', { class: 'inline-list' }, socials.map((s) => h('li', null, extLink(s, s)))) : null],
+      ['Operating status', lead.operating_status ? humanize(lead.operating_status) : null],
+      ['Sources', sources.length ? h('span', { class: 'chips chips--plain' }, sources.map((s) => h('span', { class: 'chip', text: humanize(s) }))) : null],
+      ['Coordinates', coords],
+      ['Updated', lead.updated_at ? `${formatDateTime(lead.updated_at)} (${relativeTime(lead.updated_at)})` : null],
+    ]));
+  }
+
+  previewSection(lead, previews) {
+    const sorted = [...previews].sort((a, b) => Number(b.version) - Number(a.version));
+    const rebuild = h('button', { class: 'btn btn--sm', type: 'button', onclick: (e) => this.rebuild(lead, e.currentTarget) },
+      icon('refresh'), 'Rebuild preview');
+    if (!sorted.length) {
+      return section('Preview', emptyState('No preview yet.',
+        'Previews are built for verified leads that have no website.'), h('div', { class: 'ld-actions' }, rebuild));
+    }
+    const frameHost = h('div', { class: 'preview-frame' });
+    const stage = h('div', { class: 'preview-stage' }, frameHost);
+    const details = h('div', { class: 'preview-details' });
+    const device = h('div', { class: 'segmented segmented--sm', role: 'group', 'aria-label': 'Preview width' });
+    // The page renders at a real desktop (1280 px) or phone (390 px) width and is scaled to fit.
+    const fit = () => {
+      const width = stage.clientWidth;
+      if (!width) return;
+      const mobile = frameHost.classList.contains('preview-frame--mobile');
+      const scale = mobile ? Math.min(1, width / 390) : width / 1280;
+      frameHost.style.setProperty('--scale', scale.toFixed(4));
+    };
+    if (this.observer) this.observer.disconnect();
+    if (typeof ResizeObserver === 'function') {
+      this.observer = new ResizeObserver(fit);
+      this.observer.observe(stage);
+    }
+    const setDevice = (mobile) => {
+      frameHost.classList.toggle('preview-frame--mobile', mobile);
+      for (const b of device.querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.dataset.mobile === String(mobile)));
+      fit();
+    };
+    device.append(
+      h('button', { class: 'segmented__btn', type: 'button', dataset: { mobile: 'false' }, 'aria-pressed': 'true', onclick: () => setDevice(false) }, 'Desktop'),
+      h('button', { class: 'segmented__btn', type: 'button', dataset: { mobile: 'true' }, 'aria-pressed': 'false', onclick: () => setDevice(true) }, 'Mobile'));
+
+    const pageHref = globalThis.location ? globalThis.location.href : undefined;
+    // The newest QA-passed version: the only one the API serves at /preview/<slug>/.
+    const served = sorted.find((p) => p.qa_passed);
+    const show = (preview) => {
+      // The public address (what a pitch links to) opens in a new tab; the frame shows the API's own
+      // copy, which the API lets this UI frame (see previewFrameUrl in helpers.js).
+      const url = safeHttpUrl(preview.url || '', this.app.api.base || pageHref);
+      const frameUrl = url && preview.qa_passed ? previewFrameUrl(this.app.api.base, lead.slug, pageHref) : null;
+      clear(frameHost);
+      if (frameUrl) {
+        // Sandboxed without allow-scripts: the page cannot run code, submit forms, open popups or
+        // navigate this window. allow-same-origin only lets it keep its real origin (some browsers
+        // and blockers refuse to load opaque-origin frames); with scripts off that grants nothing.
+        frameHost.append(h('iframe', {
+          src: frameUrl,
+          sandbox: 'allow-same-origin',
+          referrerpolicy: 'no-referrer',
+          loading: 'lazy',
+          title: `Preview website for ${lead.name || 'this business'}`,
+        }));
+      } else {
+        frameHost.append(emptyState(
+          preview.qa_passed === false ? 'This version did not pass QA.' : 'This version has no preview address.',
+          preview.qa_passed === false ? 'It is not shown or published. Rebuild the preview to try again.' : ''));
+      }
+      const older = frameUrl && served && preview !== served;
+      const shots = [['Desktop screenshot', preview.screenshot_desktop_url], ['Mobile screenshot', preview.screenshot_mobile_url]]
+        .map(([label, value]) => [label, safeHttpUrl(value || '', this.app.api.base || pageHref)])
+        .filter(([, value]) => value);
+      append(clear(details),
+        h('div', { class: 'preview-links' },
+          url ? extLink(url, 'Open preview in a new tab', 'btn btn--sm') : null, rebuild),
+        frameUrl ? h('p', { class: 'help', text: older
+          ? `Only the newest version that passed QA is served, so the frame shows v${served.version}.`
+          : 'Shown from this API without scripts. The new-tab link opens the address that pitches use.' }) : null,
+        kvList([
+          ['Version', `v${preview.version}${sorted.length > 1 ? ` of ${sorted.length}` : ''}`],
+          ['Template', preview.template ? humanize(preview.template) : null],
+          ['Copy', preview.copy_source ? humanize(preview.copy_source) : null],
+          ['QA', preview.qa_passed ? pill('qa', 'Passed', 'ok') : pill('qa', 'Failed', 'danger')],
+          ['Built', preview.created_at ? formatDateTime(preview.created_at) : null],
+        ], 'kv kv--compact'),
+        shots.length ? h('div', { class: 'shots' }, shots.map(([label, value]) => h('a', {
+          class: 'shot', href: value, target: '_blank', rel: 'noopener noreferrer', referrerpolicy: 'no-referrer',
+        }, h('img', { src: value, alt: label, loading: 'lazy', referrerpolicy: 'no-referrer' }), h('span', { text: label })))) : null,
+        h('details', { class: 'qa-details', open: preview.qa_passed === false },
+          h('summary', { text: 'QA summary' }), qaSummary(preview.qa_summary)));
+    };
+
+    const controls = h('div', { class: 'preview-controls' }, device);
+    if (sorted.length > 1) {
+      const select = h('select', { class: 'select--sm', 'aria-label': 'Preview version' },
+        sorted.map((p, i) => h('option', { value: String(i), text: `v${p.version}${p.qa_passed ? '' : ' (QA failed)'}` })));
+      select.addEventListener('change', () => show(sorted[Number(select.value)]));
+      controls.append(select);
+    }
+    const initial = sorted.find((p) => p.qa_passed) || sorted[0];
+    show(initial);
+    requestAnimationFrame(fit);
+    return section('Preview', controls, stage, details);
+  }
+
+  timelineSection(transitions) {
+    if (!transitions.length) return section('State timeline', h('p', { class: 'muted', text: 'No state changes recorded.' }));
+    const list = h('ol', { class: 'timeline' });
+    for (const t of transitions) {
+      const detail = compactDetail(t.detail);
+      list.append(h('li', { class: 'timeline__item' },
+        h('span', { class: `timeline__dot dot--${String(t.to_state || '').toLowerCase()}`, 'aria-hidden': 'true' }),
+        h('div', { class: 'timeline__body' },
+          h('p', { class: 'timeline__move' }, t.from_state ? pill(t.from_state) : h('span', { class: 'muted', text: 'New' }),
+            h('span', { class: 'timeline__arrow', 'aria-label': 'to', text: '→' }), pill(t.to_state)),
+          h('p', { class: 'timeline__reason' }, h('strong', { title: t.reason_code || null, text: humanize(t.reason_code) || 'No reason code' }),
+            h('time', { class: 'muted', datetime: t.at || null, text: ` · ${formatDateTime(t.at)}` })),
+          detail ? h('p', { class: 'timeline__detail', text: detail }) : null)));
+    }
+    return section('State timeline', list);
+  }
+
+  evidenceSection(evidence) {
+    if (!evidence.length) return section('Evidence', h('p', { class: 'muted', text: 'No verification evidence recorded yet.' }));
+    const list = h('ul', { class: 'evidence' });
+    const totalCost = evidence.reduce((sum, e) => sum + (Number(e.cost_usd) || 0), 0);
+    for (const e of evidence) {
+      const detail = e.detail && typeof e.detail === 'object' && Object.keys(e.detail).length
+        ? h('details', null, h('summary', { text: 'Details' }), h('pre', { class: 'code', text: JSON.stringify(e.detail, null, 2) })) : null;
+      list.append(h('li', { class: 'evidence__item' },
+        h('div', { class: 'evidence__head' },
+          h('span', { class: 'evidence__kind', text: humanize(e.kind) }),
+          h('span', { class: 'pill pill--outline', text: humanize(e.outcome), title: e.outcome || null }),
+          h('span', { class: 'muted evidence__source', text: humanize(e.source) })),
+        e.subject ? h('p', { class: 'evidence__subject', text: e.subject }) : null,
+        h('p', { class: 'evidence__meta muted' },
+          [e.latency_ms !== null && e.latency_ms !== undefined ? `${formatCount(e.latency_ms)} ms` : null,
+            Number(e.cost_usd) ? formatUSD(e.cost_usd) : null, formatDateTime(e.created_at)].filter(Boolean).join(' · ')),
+        detail));
+    }
+    return section(`Evidence (${formatCount(evidence.length)})`,
+      totalCost ? h('p', { class: 'help', text: `Verification spend for this lead: ${formatUSD(totalCost)}` }) : null, list);
+  }
+
+  messagesSection(messages) {
+    if (!messages.length) return section('Messages', h('p', { class: 'muted', text: 'No outreach for this lead yet.' }));
+    const list = h('ul', { class: 'mini-log' });
+    for (const m of messages) {
+      list.append(h('li', { class: 'mini-log__item' },
+        h('div', { class: 'mini-log__head' }, h('strong', { text: humanize(m.channel) }), pill(m.status),
+          m.dry_run ? h('span', { class: 'pill pill--neutral', text: 'Dry run' }) : null,
+          h('span', { class: 'muted', text: formatDateTime(m.sent_at || m.created_at) })),
+        h('p', { class: 'mini-log__to' }, h('span', { class: 'muted', text: 'To ' }), m.to_address || '–'),
+        m.subject ? h('p', { class: 'mini-log__subject', text: m.subject }) : null,
+        h('details', null, h('summary', { text: m.channel === 'call' ? 'Call script' : 'Message text' }),
+          h('pre', { class: 'prose-pre', text: m.body || '' })),
+        m.error ? h('p', { class: 'message__error' }, icon('alert'), m.error) : null));
+    }
+    return section(`Messages (${formatCount(messages.length)})`, list);
+  }
+
+  conversionsSection(conversions) {
+    if (!conversions.length) return section('Conversions', h('p', { class: 'muted', text: 'No replies, intents or payments yet.' }));
+    return section('Conversions', h('ul', { class: 'mini-log' }, conversions.map((c) => h('li', { class: 'mini-log__item' },
+      h('div', { class: 'mini-log__head' }, h('strong', { text: humanize(c.kind) }),
+        c.intent ? pill(c.intent, humanize(c.intent), 'info') : null,
+        h('span', { class: 'muted', text: `${humanize(c.source)} · ${formatDateTime(c.created_at)}` }))))));
+  }
+
+  async rebuild(lead, button) {
+    await withBusy(button, async () => {
+      try {
+        const r = await this.api.rebuildPreview(lead.id);
+        toast(r && r.queued ? 'Preview rebuild queued. This view refreshes in a few seconds.' : 'The preview was not queued for a rebuild.',
+          r && r.queued ? 'ok' : 'info');
+        if (r && r.queued) {
+          setTimeout(() => {
+            if (this.leadId === lead.id) this.load();
+          }, 5000);
+        }
+      } catch (err) {
+        toast(err.message, 'danger');
+      }
+    });
+  }
+}

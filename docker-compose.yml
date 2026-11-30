@@ -1,0 +1,110 @@
+# Campaign app stack: PostgreSQL + Redis + one-shot migrations + API + worker.
+#
+#   cp .env.example .env        # then set API_TOKEN and POSTGRES_PASSWORD (see .env.example)
+#   docker compose up -d --build
+#   open http://127.0.0.1:8000  # paste API_TOKEN into the UI when it asks
+#
+# The API is published on 127.0.0.1 only. PostgreSQL and Redis are reachable only on the internal
+# compose network (no published ports; Redis has no password and must never be exposed).
+# Requests reach the API container from the Docker bridge, never from loopback, so API_TOKEN is
+# mandatory here (compose refuses to start without it).
+#
+# Image tags are pinned; bump them deliberately. Requires Docker Compose v2.20 or later.
+
+name: wse-campaign
+
+x-app-env: &app-env
+  # environment overrides env_file, so a local DATABASE_URL / REDIS_URL / WSE_DATA_DIR in .env is ignored here.
+  DATABASE_URL: postgresql+asyncpg://wse:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/wse
+  REDIS_URL: redis://redis:6379/0
+  WSE_DATA_DIR: /data
+  WSE_DOTENV: ""
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: wse-campaign-app:local
+  env_file: .env
+  environment:
+    <<: *app-env
+  volumes:
+    - appdata:/data
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:17.12-alpine
+    environment:
+      POSTGRES_USER: wse
+      POSTGRES_DB: wse
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wse -d wse"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4.12-alpine
+    # Append-only file: queued jobs survive a restart.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  migrate:
+    <<: *app
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    healthcheck:
+      disable: true
+
+  api:
+    <<: *app
+    command: ["uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      <<: *app-env
+      API_TOKEN: ${API_TOKEN:?set API_TOKEN in .env}
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    # The image's HEALTHCHECK polls GET /api/health.
+
+  worker:
+    <<: *app
+    # With REDIS_URL set this runs the ARQ worker: pipeline jobs plus the scheduler.
+    command: ["python", "-m", "wse.app.worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    # No HTTP server here, so the image's API health check does not apply.
+    healthcheck:
+      disable: true
+
+volumes:
+  pgdata:
+  redisdata:
+  appdata:

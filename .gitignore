@@ -1,6 +1,7 @@
 __pycache__/
 .venv/
 .env*
+!.env.example
 output/
 data/
 *.csv

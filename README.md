@@ -1,10 +1,133 @@
 # Autonomous Website Sales Engine
 
+Two tools share this repository:
+
+* **Campaign app** (`api/`, `wse/app/`): pick a region and a profession in a web UI. The app discovers the operating businesses there, checks which ones have no live website, builds a preview website for each qualified business, and pitches them with a self-serve claim and checkout flow. It runs in `DRY_RUN` mode (nothing leaves your machine) until you deliberately switch to `LIVE`. **Start here.**
+* **Evidence engine** (`python -m wse …`, [below](#evidence-engine)): the original measured pipeline for home-service trades in six Ohio metros, with calibrated absence estimates and independent audits. It is still maintained and tested.
+
+Architecture and decisions: [docs/CAMPAIGN_APP.md](docs/CAMPAIGN_APP.md). Hosting on Cloudflare: [docs/CLOUDFLARE_PAGES.md](docs/CLOUDFLARE_PAGES.md).
+
+## Campaign app
+
+### What it does, and where it stops
+
+| Goal | What the app does | Limits |
+|---|---|---|
+| 1. Any region and profession | Region text (city, county, ZIP or postcode) is geocoded with OpenStreetMap Nominatim and cached; a literal bounding box `min_lon,min_lat,max_lon,max_lat` is accepted as is. 13 professions (plumber, electrician, HVAC, roofer, general contractor, auto repair, dentist, pest control, locksmith, landscaper, painter, cleaner, restaurant), each mapped to Overture categories, OSM tags and Google place types. | Regions larger than 2.5 square degrees are refused unless the campaign limit `allow_large_region` is set. A ZIP becomes a 4 km box (`postcode_radius_km`). |
+| 2. Discover operating businesses | Overture Maps Places (read straight from the public release on S3, only the files and row groups that intersect the region) and OpenStreetMap (Overpass), merged and de-duplicated, plus Google Places when `GOOGLE_PLACES_API_KEY` is set. A liveness gate drops permanently or temporarily closed, inactive and chain or franchise listings before any checking. | "All" means all that these sources list: a business missing from every source cannot be found. A business only Google knows is not stored (Google's content storage policy), so Google adds closure and website verdicts, not new leads. |
+| 3. Verify there is no live website | The listed website is checked (missing, broken, parked, social-only or a directory page); domains derived from the name and city are resolved with aiodns and fetched with httpx, and a site counts as the business's own only when its phone or name appears on it; an optional web search (Serper or Brave) catches sites missing from the directories. Every lead keeps its evidence, a `confidence_score` and a `commercial_score` (0-100). | Without a search key the check is weaker: a lead becomes "active, no site" only when a candidate page was actually read and judged, and pitches never tell a business it has no website. Sites that block bots stay unverified rather than counted as absent. |
+| 4. Build a preview website | Templates per profession family (home services with click-to-call, restaurant, dental, auto, generic), mobile-first, compiled Tailwind inlined, a sticky claim bar, automated QA (fact check, accessibility, contrast, no external requests). Optional LLM copy (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`) must pass the same fact check or the template copy is used. Served at `/preview/{slug}/`; exportable to a Cloudflare Worker + KV. | Pages use listing facts only: no reviews, ratings, prices or invented claims. Screenshots need Playwright or a local Chrome/Edge (not in the Docker image). |
+| 5. Pitch and convert | Contact enrichment (listing email and phone, optional Hunter), email through Resend or SMTP, a manual call list for leads with only a phone, one follow-up, suppression and signed one-click unsubscribe, a reply webhook with intent classification, a claim page, Stripe (Payment Link or Checkout) and a payment webhook that closes the lead. CSV/JSON export. | `LIVE` needs your sender identity, a verified sending domain, public https URLs and an approval per batch. Cold SMS is never sent and nothing is auto-dialed. |
+
+### Quickstart: Windows PowerShell
+
+Python 3.12. From the repository root:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt -r requirements-app.txt
+Copy-Item .env.example .env
+alembic upgrade head
+uvicorn api.main:app --host 127.0.0.1 --port 8000
+```
+
+Open http://127.0.0.1:8000. If PowerShell refuses to run `Activate.ps1` (script execution disabled), skip that line and call the virtual environment's programs directly, for example `.\.venv\Scripts\python.exe -m uvicorn api.main:app --host 127.0.0.1 --port 8000`.
+
+### Quickstart: bash (Linux, macOS, Git Bash)
+
+```bash
+python3.12 -m venv .venv
+. .venv/bin/activate              # Git Bash on Windows: . .venv/Scripts/activate (the form tested here)
+python -m pip install -r requirements.txt -r requirements-app.txt
+cp .env.example .env
+alembic upgrade head
+uvicorn api.main:app --host 127.0.0.1 --port 8000
+```
+
+Open http://127.0.0.1:8000, enter a region and a profession, and watch the funnel fill in. With the default `.env` no key is set: discovery uses the free sources, nothing is paid for and nothing is sent.
+
+Without `REDIS_URL`, the API process runs the job queue and the scheduler itself, so this single `uvicorn` process is the whole app (SQLite at `data/app.sqlite3`). `alembic upgrade head` creates the schema; the API also brings a local SQLite file to the latest migration when it starts, but a PostgreSQL database is migrated only by that command. With `API_TOKEN` unset the API serves requests from this machine only; set it before anything else can reach the port.
+
+### Worker and Redis mode
+
+For larger campaigns, or to keep jobs running while the API restarts, put the jobs in Redis:
+
+```bash
+# .env: REDIS_URL=redis://127.0.0.1:6379/0 and a PostgreSQL DATABASE_URL (SQLite works, but one writer at a time)
+alembic upgrade head
+uvicorn api.main:app --host 127.0.0.1 --port 8000    # enqueues only
+python -m wse.app.worker                              # runs the pipeline jobs and the scheduler (ARQ)
+```
+
+Several workers may share one Redis: job ids are deterministic (`campaign_run:<id>`), so a campaign's pipeline is never queued twice. Without `REDIS_URL`, do not start a separate worker next to the API: each would run its own in-process queue and both would pick up the same campaigns. (Redis mode was not run where this was written, for lack of a Redis server; the ARQ path is covered by unit tests with a fake Redis pool.)
+
+### Docker Compose (PostgreSQL + Redis + API + worker)
+
+```bash
+cp .env.example .env      # set API_TOKEN and POSTGRES_PASSWORD in it
+docker compose up -d --build
+```
+
+Compose starts PostgreSQL 17 and Redis 7 (internal network only), runs `alembic upgrade head` once, then the API on http://127.0.0.1:8000 and one worker. Requests reach a container from the Docker bridge, not from loopback, so compose refuses to start without `API_TOKEN`; the UI asks for it once. The image runs as an unprivileged user and contains no `data/`, `.env`, tests or Node modules. **Docker was not available where this was written: the Dockerfile and compose file are checked structurally (YAML parsed, every referenced path present, every pip wheel resolved for linux x86_64 and aarch64) but have not been built or run.**
+
+### CLI smoke test
+
+```bash
+python -m wse.app.cli professions
+python -m wse.app.cli campaign --region "Austin, TX" --profession plumber --max-leads 40 --wait --pitch dry_run
+```
+
+The second command creates a campaign, runs discovery, verification, previews, enrichment and a dry-run pitch, prints aggregate progress and a final funnel (counts only, never business names) and exits 0 when the campaign completed (1 when it failed, was cancelled or `--timeout` ran out; 2 for bad input). Without `REDIS_URL` the pipeline runs inside the CLI process; with it, the job goes to the worker and `--wait` follows it. `python -m wse.app.cli status <campaign_id>` prints a campaign's funnel later. It needs network access (Nominatim, Overture on S3, Overpass and the candidate websites).
+
+Measured on 2026-11-30 with no API keys (exit code 0, $0 spent): 57 businesses kept from Overture and OSM, 55 disqualified (18 have a website, 15 chains or franchises, 19 too uncertain without a search key, 2 closed, 1 unreachable after its retries), 2 previews built and served with HTTP 200, one dry-run email and one call task. It took 32 minutes, almost all of it waiting for one unreachable site's verification retries (the backoff starts at 5 minutes); `--timeout` bounds the wait, and an unfinished campaign continues the next time the API (or a worker) runs its scheduler on the same database. On Windows with Python 3.12.1 the run also printed two `WinError 10022` tracebacks from the asyncio event loop when remote sites dropped connections; they did not affect the result.
+
+### DRY_RUN vs LIVE
+
+`DRY_RUN=true` (the default) renders and logs every pitch (status `SENT_DRY_RUN`) and contacts nobody; dry-run pitches never call a provider. The Cloudflare export also only prints its plan.
+
+`LIVE` sends real messages. The UI's LIVE option stays disabled, and `POST /api/campaigns/{id}/pitch {"mode": "live"}` answers HTTP 409 with the list of blockers (also listed by `GET /api/config` and in the UI), until all of these hold:
+
+* `DRY_RUN=false` in `.env` (restart the app after changing it);
+* sender identity for CAN-SPAM: `OPERATOR_BUSINESS_NAME`, `OPERATOR_POSTAL_ADDRESS`, `OPERATOR_REPLY_EMAIL`;
+* `REPLY_WEBHOOK_SECRET` (signs unsubscribe links and authenticates the reply webhook);
+* an email channel: `RESEND_API_KEY`, or `SMTP_HOST` (+ `SMTP_USER`/`SMTP_PASSWORD`);
+* `PUBLIC_BASE_URL` on a public https address (claim and unsubscribe links), and previews publicly reachable: `PREVIEW_BASE_URL` on public https, or previews published with `scripts/deploy_preview_cf.py`.
+
+A campaign created as a dry run (the default) keeps its scheduled sends dry even after `DRY_RUN=false`, until you run a live pitch on it, which switches that campaign to live.
+
+Even then: with `REQUIRE_APPROVAL=true` (default) each batch must be approved in the UI; sends happen only on weekdays 09:00-17:00 America/New_York and stop at `DAILY_SEND_CAP` per day; suppressed addresses, phones, domains and leads are skipped; a pitch says "no website" only when an independent search confirmed it. A send whose outcome is unknown (timeout after the provider may have accepted it) is marked failed and never retried automatically; resolve it in the UI. Point your provider's inbound and bounce webhook at `POST /api/webhooks/reply` and Stripe's at `POST /api/webhooks/stripe`.
+
+### Manual call list (why there is no cold SMS)
+
+Businesses without a website rarely publish an email address, and US law (TCPA) requires prior express written consent for marketing texts to mobile numbers. So an enriched lead with a phone but no usable email gets a **call task** instead: a short script with the business name, city and preview link. It is never dialed or sent automatically. Work the list in the UI and record the outcome: *reached* or *not interested* marks the lead pitched, *interested* also marks it replied, *do not contact* suppresses the number and disqualifies the lead, *no answer* keeps the task for another try. Check numbers against the National Do Not Call Registry before calling. SMS through Twilio is used only for contacts who replied or opted in.
+
+### Hosting
+
+* **Control plane** (API, database, jobs): your machine or any VPS, with `uvicorn` or Docker Compose. Cloudflare Pages serves static files only and cannot run it.
+* **Public address for the API**: prospects and providers must reach the claim links (`/claim/{slug}`), unsubscribe links (`/u/{token}`) and webhooks, so LIVE needs the API on a public https address, for example through a [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/get-started/) with `PUBLIC_BASE_URL` set to it (and `API_TOKEN` set: everything under `/api` stays behind the token).
+* **Preview sites**: served by the API at `/preview/{slug}/` (public, noindex), or exported to a Cloudflare Worker + KV with `scripts/deploy_preview_cf.py` so they are served from the edge and stay online while your machine is off. Set `PREVIEW_BASE_URL=https://preview.<your-domain>/` and a public `PUBLIC_BASE_URL` before the previews are built (or rebuild them); the export refuses pages that still link to localhost. Preview the export plan with `python scripts/deploy_preview_cf.py --dry-run`; publishing needs `DRY_RUN=false`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` and `--hostname preview.<your-domain> --zone-name <your-domain>` (not run here: it needs a Cloudflare account).
+* **Control-plane UI on Cloudflare Pages**: the Git-connected Pages project publishes the same static UI. Set `CORS_ORIGINS=https://<project>.pages.dev` and `API_TOKEN`, then enter your API's address and the token in the UI. See [docs/CLOUDFLARE_PAGES.md](docs/CLOUDFLARE_PAGES.md).
+
+### Tests and lint
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m unittest
+python -m pytest -q -p no:cacheprovider
+python -m ruff check wse/app api scripts tests/app
+python -m mypy wse/app tests/app api
+```
+
+All offline: network calls go through injectable clients, local test servers and `httpx.MockTransport`; no Redis, PostgreSQL or API key is needed. GitHub Actions runs the same on Ubuntu and Windows (`.github/workflows/tests.yml`).
+
+## Evidence engine
+
 Evidence-led pipeline that finds local home-service businesses without an effective website, verifies that claim with measured error rates, builds a personalized preview site, and runs a compliant, human-approved sales workflow through payment and delivery.
 
 **Read first:** [docs/BENCHMARKS.md](docs/BENCHMARKS.md) (measured results and their limits) · [docs/LEDGER.md](docs/LEDGER.md) (what is done, validated, blocked) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/RUNBOOK.md](docs/RUNBOOK.md)
 
-## What it does
+### What it does
 
 1. **Discover**: Overture Places snapshot of 16 home-service trade groups in six Ohio metros; entity clustering across duplicate listings.
 2. **Find websites by name, locally**: business names become slug hypotheses, checked against a local index of 87 million registered domains (Common Crawl web graph, queried with DuckDB). No per-lead API calls.
@@ -17,7 +140,7 @@ Evidence-led pipeline that finds local home-service businesses without an effect
 9. **Sell**: evidence-cited drafts → named human approval → sandbox (default) or live email; suppression, opt-out and bounce handling, follow-ups, offer experiments, Stripe Checkout or sandbox payments, delivery package with onboarding.
 10. **Operate**: scheduled cycles with locks and work caps, backups with verified restore, health alerts and a live-data dashboard.
 
-## Quick start
+### Quick start
 
 ```bash
 python -m venv .venv && . .venv/bin/activate     # Windows: .venv\Scripts\activate
@@ -32,15 +155,13 @@ python -m wse report                              # regenerate docs/BENCHMARKS.m
 python -m wse export-demos --upload --project wse-previews   # publish previews (docs/CLOUDFLARE_PAGES.md)
 ```
 
-The Git-connected Cloudflare Pages project builds with `npm run build` (output `dist`) and publishes only the noindex `site-shell/`; preview sites are never in the repository and are uploaded separately (docs/CLOUDFLARE_PAGES.md).
-
 Every command prints aggregates only. Raw business data, pages, generated sites, outbox, backups and logs stay in `data/` (Git-ignored, owner-only permissions). Persistent stores refuse to open in CI.
 
-## Where it stands
+### Where it stands
 
 Measured, not projected (details in BENCHMARKS.md and LEDGER.md): 19,066 business clusters; 1,761 qualified opportunities; **49 qualified absence leads independently verified** plus 316 with a phone-verified poor website; 303 preview sites built and QA-passed; one full scheduled cycle in 18.5 min; sandbox sales drill 13/13; $0 spent. No real outreach or revenue yet: that needs your operator identity, sending domain, preview hosting and payment account (LEDGER "Blockers").
 
-## Safeguards that are not optional
+### Safeguards that are not optional
 
 * No website-absence claim without a completed screening run and a calibrated absence model; missing data, failed requests or non-existent guessed domains never count as absence.
 * Outreach may state "no website" only for leads an independent audit confirmed.
@@ -49,16 +170,16 @@ Measured, not projected (details in BENCHMARKS.md and LEDGER.md): 19,066 busines
 * No paid data calls beyond the configured hard cap (`budgets.dataforseo_usd`, default $5).
 * Generated sites never contain reviews, ratings, credentials, tenure, guarantees or stock imagery.
 
-## Legacy pilots (kept, still tested)
+### Legacy pilots (kept, still tested)
 
 `lead_engine.py`, `market_pipeline.py`, `website_review.py`, `autonomous_pipeline.py`, `evidence_fusion.py`, `evidence_index.py`, `domain_discovery.py`, `osm_crosscheck.py`, `overpass_pilot.py` are the original plumbing/electrical pilots and their GitHub Actions workflows. They are superseded by `wse` but unchanged in behavior (the only change makes the private-file check portable to Windows).
 
 ## Sources, licenses and terms
 
 * Overture Maps Places, release 2026-11-18.0 ([docs](https://docs.overturemaps.org/guides/places/), [attribution](https://docs.overturemaps.org/attribution/)). Source-level provenance is retained per record.
+* OpenStreetMap data via Nominatim (geocoding, [usage policy](https://operations.osmfoundation.org/policies/nominatim/)) and Overpass (discovery): © OpenStreetMap contributors, ODbL 1.0.
 * Common Crawl web graph `cc-main-2026-sep-oct-nov` domain vertices ([web graphs](https://commoncrawl.org/web-graphs), [terms](https://commoncrawl.org/terms-of-use)). Used only as a list of existing domain names.
-* Live site checks identify as `WSEBot/1.0` and honor [RFC 9309](https://www.rfc-editor.org/rfc/rfc9309) robots rules; sites that block bots are left unverified, never circumvented.
-* Optional: DataForSEO (paid; [terms](https://dataforseo.com/terms-of-use)), Stripe ([terms](https://stripe.com/legal)), Lighthouse 12.8.2 (Apache-2.0).
-* OSM data used by the legacy pilot: © OpenStreetMap contributors, ODbL 1.0.
+* The engine's live site checks identify as `WSEBot/1.0` and honor [RFC 9309](https://www.rfc-editor.org/rfc/rfc9309) robots rules. The campaign app's verifier identifies as `wse-campaign-app/1.0`, reads only a few home and contact pages per candidate site and does not consult robots.txt. In both, a site that refuses the request (401, 403, bot walls) is left unverified, never circumvented and never counted as absent.
+* Optional, each only when its key is set: Google Places API ([policies](https://developers.google.com/maps/documentation/places/web-service/policies)), Serper, Brave Search API, Anthropic or OpenAI, Hunter, Resend, Twilio, Stripe ([terms](https://stripe.com/legal)), Cloudflare; DataForSEO (engine only, paid; [terms](https://dataforseo.com/terms-of-use)); Lighthouse 12.8.2 (Apache-2.0).
 
 Compliance notes describe engineering guardrails, not legal advice; review CAN-SPAM, TCPA, state law and provider terms for your use.

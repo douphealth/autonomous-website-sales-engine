@@ -36,7 +36,7 @@ JobFunc = Callable[..., Awaitable[Any]]
 F = TypeVar("F", bound=JobFunc)
 
 #: Modules imported by :func:`autodiscover` so their ``@job`` functions register (missing ones are skipped).
-JOB_MODULES: tuple[str, ...] = ("wse.app.pipeline",)
+JOB_MODULES: tuple[str, ...] = ("wse.app.pipeline", "wse.app.scheduler")
 #: Upper bound for one backoff delay, in seconds.
 DEFAULT_BACKOFF_CAP_S = 300.0
 #: How long ``InProcessQueue.stop()`` waits for cancelled workers before abandoning them.

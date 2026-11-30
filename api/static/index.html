@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Control plane for region and profession website sales campaigns.">
+<title>Sales Engine · Control plane</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+<script type="module" src="/static/app.js"></script>
+</head>
+<body>
+<svg class="sprite" aria-hidden="true" focusable="false">
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></symbol>
+  <symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1.9.4 1.8.7 2.7a2 2 0 0 1-.5 2.1L8 9.8a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.7.7a2 2 0 0 1 1.7 2z"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></symbol>
+  <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></symbol>
+  <symbol id="i-logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></symbol>
+  <symbol id="i-funnel" viewBox="0 0 24 24"><path d="M3 4h18l-7 8.5V19l-4 2v-8.5z"/></symbol>
+  <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></symbol>
+  <symbol id="i-mail" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 6L2 7"/></symbol>
+</svg>
+<template id="tpl-icon"><svg class="icon" aria-hidden="true" focusable="false"><use href=""></use></svg></template>
+
+<a class="skip-link" href="#main">Skip to main content</a>
+
+<div id="boot" class="boot" role="status">
+  <svg class="logo logo--lg" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><rect class="logo__bg" width="32" height="32" rx="9"/><path class="logo__ink" d="M8 9.5h16l-6.2 7.4v5.8l-3.6 1.8v-7.6z"/></svg>
+  <p>Loading the control plane&hellip;</p>
+</div>
+
+<section id="connect" class="connect" hidden aria-labelledby="connect-title">
+  <div class="connect__card card">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><rect class="logo__bg" width="32" height="32" rx="9"/><path class="logo__ink" d="M8 9.5h16l-6.2 7.4v5.8l-3.6 1.8v-7.6z"/></svg>
+      <span class="brand__name">Sales Engine</span>
+    </div>
+    <h1 id="connect-title">Connect to your API</h1>
+    <p id="connect-intro" class="muted">This control plane runs in your browser and talks to the Sales Engine API that you run yourself.</p>
+    <div id="connect-message" class="alert alert--warn" role="alert" hidden></div>
+    <form id="connect-form" class="form" novalidate>
+      <div class="field" id="connect-base-field">
+        <label for="connect-base">API address</label>
+        <input id="connect-base" name="base" type="url" inputmode="url" autocomplete="url" spellcheck="false" placeholder="http://localhost:8000" aria-describedby="connect-base-help connect-base-error">
+        <p id="connect-base-help" class="help">A local address such as http://localhost:8000, or an https:// tunnel to it.</p>
+        <p id="connect-base-error" class="field-error" hidden></p>
+      </div>
+      <div class="field">
+        <label for="connect-token">API token</label>
+        <input id="connect-token" name="token" type="password" autocomplete="off" spellcheck="false" aria-describedby="connect-token-help">
+        <p id="connect-token-help" class="help">The value of API_TOKEN on the server. Leave it empty only for an API on this computer that has no token.</p>
+      </div>
+      <div class="field">
+        <label class="check"><input id="connect-remember" type="checkbox"> <span>Remember on this device</span></label>
+        <p class="help">Otherwise the address and token are kept only until this tab is closed.</p>
+      </div>
+      <div class="actions">
+        <button class="btn btn--primary" id="connect-submit" type="submit"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-link"></use></svg><span>Connect</span></button>
+      </div>
+    </form>
+    <details class="connect__help" id="connect-help">
+      <summary>How to let this page reach your API</summary>
+      <ol>
+        <li>Start the API: <code>uvicorn api.main:app --host 127.0.0.1 --port 8000</code></li>
+        <li>In its environment set <code>API_TOKEN</code> to a long random value and <code id="connect-cors">CORS_ORIGINS=</code></li>
+        <li>From another computer, expose it through an https:// tunnel and enter the tunnel address.</li>
+      </ol>
+    </details>
+  </div>
+</section>
+
+<div id="app" class="app" hidden>
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="brand" href="#/" aria-label="Sales Engine home">
+        <svg class="logo" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><rect class="logo__bg" width="32" height="32" rx="9"/><path class="logo__ink" d="M8 9.5h16l-6.2 7.4v5.8l-3.6 1.8v-7.6z"/></svg>
+        <span class="brand__name">Sales Engine</span>
+        <span class="brand__sub">Control plane</span>
+      </a>
+      <div class="topbar__status">
+        <span id="mode-badge" class="mode-badge mode-badge--dry" title="">Dry run</span>
+        <span id="health" class="health" role="status"><span class="health__dot" aria-hidden="true"></span><span id="health-text">Checking API&hellip;</span></span>
+        <span id="connection" class="connection" hidden>
+          <span class="connection__host" id="connection-host"></span>
+          <button id="disconnect" class="btn btn--ghost btn--sm" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-logout"></use></svg><span>Disconnect</span></button>
+        </span>
+      </div>
+    </div>
+    <div class="providers">
+      <div class="providers__inner">
+        <h2 class="providers__label" id="providers-label">Integrations</h2>
+        <ul id="provider-chips" class="chips" aria-labelledby="providers-label"></ul>
+      </div>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="Campaigns">
+      <section class="card">
+        <h2 id="new-title" class="card__title">New campaign</h2>
+        <form id="new-campaign" class="form" novalidate aria-labelledby="new-title">
+          <div class="field">
+            <label for="nc-region">Region</label>
+            <input id="nc-region" name="region" required autocomplete="off" spellcheck="false" maxlength="300" placeholder="Austin, TX · Travis County, TX · 78701" aria-describedby="nc-region-help nc-region-error">
+            <p id="nc-region-help" class="help">A city (&ldquo;Austin, TX&rdquo;), county (&ldquo;Travis County, TX&rdquo;), ZIP code (&ldquo;78701&rdquo;) or a box &ldquo;min_lon,min_lat,max_lon,max_lat&rdquo;.</p>
+            <p id="nc-region-error" class="field-error" hidden></p>
+          </div>
+          <div class="field">
+            <label for="nc-profession">Profession</label>
+            <select id="nc-profession" name="profession" required aria-describedby="nc-profession-error">
+              <option value="">Loading&hellip;</option>
+            </select>
+            <p id="nc-profession-error" class="field-error" hidden></p>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="nc-max">Max leads <span class="optional">optional</span></label>
+              <input id="nc-max" name="max_leads" type="number" min="1" max="100000" step="1" inputmode="numeric" placeholder="No limit" aria-describedby="nc-max-error">
+              <p id="nc-max-error" class="field-error" hidden></p>
+            </div>
+            <div class="field">
+              <label for="nc-name">Name <span class="optional">optional</span></label>
+              <input id="nc-name" name="name" maxlength="200" autocomplete="off" placeholder="Automatic">
+            </div>
+          </div>
+          <div class="field">
+            <label class="check"><input id="nc-dry" type="checkbox" checked> <span>Dry run</span></label>
+            <p id="nc-dry-help" class="help">Nothing is sent to any business: pitches are generated and logged only.</p>
+          </div>
+          <div id="nc-error" class="alert alert--danger" role="alert" hidden></div>
+          <button class="btn btn--primary btn--block" id="nc-submit" type="submit"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-play"></use></svg><span>Start campaign</span></button>
+        </form>
+      </section>
+
+      <nav class="card card--list" aria-labelledby="list-title">
+        <div class="card__head">
+          <h2 id="list-title" class="card__title">Campaigns</h2>
+          <button id="campaigns-refresh" class="btn btn--icon btn--ghost" type="button" aria-label="Refresh campaigns"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg></button>
+        </div>
+        <ul id="campaign-list" class="campaign-list"></ul>
+      </nav>
+    </aside>
+
+    <main id="main" class="main" tabindex="-1">
+      <section id="empty-view" class="hero">
+        <div class="hero__art" aria-hidden="true">
+          <span class="hero__step">Discovered</span><span class="hero__arrow"></span>
+          <span class="hero__step">Active &amp; no site</span><span class="hero__arrow"></span>
+          <span class="hero__step">Preview built</span><span class="hero__arrow"></span>
+          <span class="hero__step hero__step--accent">Pitched</span>
+        </div>
+        <h1 id="hero-title">Find local businesses without a website, build them one, and pitch it.</h1>
+        <p class="muted">Pick a region and a profession to start a campaign. Every business is checked for a live website first, previews are built only for verified leads, and outreach stays in dry run until you switch it on.</p>
+        <ul class="hero__points">
+          <li><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-globe"></use></svg><span>Any city, county, ZIP code or bounding box</span></li>
+          <li><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-eye"></use></svg><span>A live preview site for every qualified lead</span></li>
+          <li><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-shield"></use></svg><span>Dry run by default, with approval before live sends</span></li>
+        </ul>
+      </section>
+
+      <section id="campaign-view" class="campaign" hidden aria-labelledby="cv-title">
+        <a class="back-link" href="#/"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chevron-left"></use></svg><span>All campaigns</span></a>
+        <div class="campaign__head">
+          <div class="campaign__heading">
+            <p class="eyebrow"><span id="cv-profession"></span><span class="sep" aria-hidden="true">·</span><span id="cv-region"></span></p>
+            <h1 id="cv-title" tabindex="-1"></h1>
+            <div class="campaign__meta">
+              <span id="cv-status"></span>
+              <span id="cv-dry"></span>
+              <span id="cv-feed" class="feed" role="status"></span>
+              <span id="cv-times" class="muted"></span>
+            </div>
+          </div>
+          <div class="campaign__actions">
+            <button id="cv-cancel" class="btn btn--danger-ghost" type="button" hidden><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-stop"></use></svg><span>Cancel</span></button>
+            <button id="cv-resume" class="btn" type="button" hidden><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-play"></use></svg><span>Resume</span></button>
+            <button id="cv-export-csv" class="btn" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-download"></use></svg><span>Export CSV</span></button>
+            <button id="cv-export-json" class="btn" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-download"></use></svg><span>Export JSON</span></button>
+          </div>
+        </div>
+
+        <div id="cv-error" class="alert alert--danger" role="alert" hidden></div>
+
+        <h2 class="sr-only">Pipeline progress</h2>
+        <ol id="cv-funnel" class="funnel"></ol>
+
+        <div class="stats">
+          <section class="card stat-card">
+            <h2 id="cv-now-title" class="card__title">In the pipeline now</h2>
+            <div id="cv-now"></div>
+          </section>
+          <section class="card stat-card">
+            <h2 id="cv-dq-title" class="card__title">Disqualified <span id="cv-dq-total" class="count"></span></h2>
+            <div id="cv-dq"></div>
+          </section>
+          <section class="card stat-card">
+            <h2 id="cv-sources-title" class="card__title">Sources</h2>
+            <div id="cv-sources"></div>
+          </section>
+          <section class="card stat-card">
+            <h2 id="cv-messages-title" class="card__title">Outreach and cost</h2>
+            <div id="cv-messages"></div>
+          </section>
+        </div>
+
+        <div class="tabs" role="tablist" aria-label="Campaign sections">
+          <button class="tab" role="tab" type="button" id="tab-leads" aria-controls="panel-leads" aria-selected="true">Leads <span class="count" id="tab-leads-count"></span></button>
+          <button class="tab" role="tab" type="button" id="tab-outreach" aria-controls="panel-outreach" aria-selected="false" tabindex="-1">Outreach <span class="count" id="tab-outreach-count"></span></button>
+          <button class="tab" role="tab" type="button" id="tab-calls" aria-controls="panel-calls" aria-selected="false" tabindex="-1">Call list <span class="count" id="tab-calls-count"></span></button>
+        </div>
+
+        <section class="tabpanel" role="tabpanel" id="panel-leads" aria-labelledby="tab-leads" tabindex="0">
+          <form id="leads-filters" class="filters" role="search" aria-label="Filter leads">
+            <div class="field field--search">
+              <label for="leads-q" class="sr-only">Search leads</label>
+              <svg class="icon field__icon" aria-hidden="true" focusable="false"><use href="#i-search"></use></svg>
+              <input id="leads-q" type="search" maxlength="200" placeholder="Search name, city, phone" autocomplete="off" spellcheck="false">
+            </div>
+            <div class="field field--inline">
+              <label for="leads-state">State</label>
+              <select id="leads-state"><option value="">All states</option></select>
+            </div>
+            <div class="field field--inline">
+              <label for="leads-sort">Sort</label>
+              <select id="leads-sort">
+                <option value="commercial_score">Commercial score</option>
+                <option value="confidence_score">Confidence</option>
+                <option value="name">Name</option>
+                <option value="updated_at">Recently updated</option>
+              </select>
+            </div>
+          </form>
+          <div id="leads-selection" class="bulkbar" hidden>
+            <span id="leads-selection-text"></span>
+            <button id="leads-selection-pitch" class="btn btn--sm" type="button">Pitch selected</button>
+            <button id="leads-selection-clear" class="btn btn--sm btn--ghost" type="button">Clear selection</button>
+          </div>
+          <div class="table-wrap">
+            <table class="table table--leads" aria-describedby="leads-summary">
+              <caption class="sr-only">Leads in this campaign</caption>
+              <thead>
+                <tr>
+                  <th scope="col" class="col-select"><input type="checkbox" id="leads-select-all" aria-label="Select all leads on this page"></th>
+                  <th scope="col">Business</th>
+                  <th scope="col">City</th>
+                  <th scope="col">Phone</th>
+                  <th scope="col">Website</th>
+                  <th scope="col" class="num">Confidence</th>
+                  <th scope="col" class="num">Commercial</th>
+                  <th scope="col">State</th>
+                  <th scope="col">Preview</th>
+                </tr>
+              </thead>
+              <tbody id="leads-body"></tbody>
+            </table>
+          </div>
+          <div class="pager">
+            <p id="leads-summary" class="muted" aria-live="polite"></p>
+            <div class="pager__buttons">
+              <button id="leads-prev" class="btn btn--sm" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chevron-left"></use></svg><span>Previous</span></button>
+              <button id="leads-next" class="btn btn--sm" type="button"><span>Next</span><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chevron-right"></use></svg></button>
+            </div>
+          </div>
+        </section>
+
+        <section class="tabpanel" role="tabpanel" id="panel-outreach" aria-labelledby="tab-outreach" tabindex="0" hidden>
+          <div class="outreach-grid">
+            <section class="card">
+              <h2 id="pitch-title" class="card__title">Pitch</h2>
+              <form id="pitch-form" class="form" novalidate>
+                <fieldset class="segmented">
+                  <legend>Mode</legend>
+                  <div class="segmented__options">
+                    <label class="segmented__option"><input type="radio" name="pitch-mode" value="dry_run" id="pitch-dry" checked><span>Dry run</span></label>
+                    <label class="segmented__option"><input type="radio" name="pitch-mode" value="live" id="pitch-live"><span>Live</span></label>
+                  </div>
+                </fieldset>
+                <p id="pitch-mode-help" class="help"></p>
+                <div id="pitch-blockers" class="alert alert--warn" hidden>
+                  <p class="alert__title">Live sending is not available yet</p>
+                  <ul id="pitch-blockers-list" class="bullets"></ul>
+                </div>
+                <fieldset class="radio-list">
+                  <legend>Leads</legend>
+                  <label class="check"><input type="radio" name="pitch-scope" value="all" checked> <span>Every eligible lead in this campaign</span></label>
+                  <label class="check"><input type="radio" name="pitch-scope" value="selected" id="pitch-scope-selected" disabled> <span id="pitch-scope-selected-label">Only selected leads (none selected)</span></label>
+                </fieldset>
+                <div class="field">
+                  <label class="check"><input type="checkbox" id="pitch-approve" aria-describedby="pitch-approve-help"> <span id="pitch-approve-label">Approve every queued email and SMS message in this campaign, plus the ones this run adds</span></label>
+                  <p id="pitch-approve-help" class="help"></p>
+                </div>
+                <button type="submit" id="pitch-run" class="btn btn--primary"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-send"></use></svg><span id="pitch-run-label">Run dry-run pitch</span></button>
+              </form>
+              <div id="pitch-result" class="result" aria-live="polite"></div>
+            </section>
+            <section class="card">
+              <h2 id="approval-title" class="card__title">Approval queue</h2>
+              <p id="approval-summary" class="approval__summary"></p>
+              <button id="approve-queued" class="btn" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-check"></use></svg><span>Approve queued messages</span></button>
+              <p class="help">Approved email and SMS messages are sent within the send window and daily caps. SMS only goes to contacts who opted in. Call tasks are worked from the Call list and never need approval.</p>
+            </section>
+          </div>
+          <section class="card">
+            <div class="card__head">
+              <h2 id="messages-title" class="card__title">Messages</h2>
+              <form id="messages-filters" class="filters filters--compact" aria-label="Filter messages">
+                <div class="field field--inline">
+                  <label for="messages-status">Status</label>
+                  <select id="messages-status">
+                    <option value="">All</option>
+                    <option value="QUEUED">Queued</option>
+                    <option value="APPROVED">Approved</option>
+                    <option value="SENT_DRY_RUN">Dry-run sent</option>
+                    <option value="SENT">Sent</option>
+                    <option value="FAILED">Failed</option>
+                    <option value="BLOCKED">Blocked</option>
+                    <option value="CANCELLED">Cancelled</option>
+                  </select>
+                </div>
+                <div class="field field--inline">
+                  <label for="messages-channel">Channel</label>
+                  <select id="messages-channel">
+                    <option value="">All</option>
+                    <option value="email">Email</option>
+                    <option value="sms">SMS</option>
+                    <option value="call">Call</option>
+                  </select>
+                </div>
+              </form>
+            </div>
+            <div id="messages-selection" class="bulkbar" hidden>
+              <span id="messages-selection-text"></span>
+              <button id="messages-approve-selected" class="btn btn--sm" type="button">Approve selected</button>
+              <button id="messages-selection-clear" class="btn btn--sm btn--ghost" type="button">Clear selection</button>
+            </div>
+            <div id="messages-list" class="message-list"></div>
+            <div class="pager">
+              <p id="messages-summary" class="muted" aria-live="polite"></p>
+              <div class="pager__buttons">
+                <button id="messages-prev" class="btn btn--sm" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chevron-left"></use></svg><span>Previous</span></button>
+                <button id="messages-next" class="btn btn--sm" type="button"><span>Next</span><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chevron-right"></use></svg></button>
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <section class="tabpanel" role="tabpanel" id="panel-calls" aria-labelledby="tab-calls" tabindex="0" hidden>
+          <div class="card">
+            <div class="card__head">
+              <h2 class="card__title" id="calls-title">Call list</h2>
+              <div class="card__tools">
+                <label class="check check--sm"><input type="checkbox" id="calls-show-done"> <span>Show completed calls</span></label>
+                <button id="calls-refresh" class="btn btn--icon btn--ghost" type="button" aria-label="Refresh call list"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg></button>
+              </div>
+            </div>
+            <p class="help">Businesses with a phone but no usable email get a call task. Nothing is dialed or sent automatically: call the business, then record what happened.</p>
+            <div id="calls-list" class="call-list" aria-labelledby="calls-title"></div>
+            <div class="pager">
+              <p id="calls-summary" class="muted" aria-live="polite"></p>
+              <div class="pager__buttons">
+                <button id="calls-prev" class="btn btn--sm" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chevron-left"></use></svg><span>Previous</span></button>
+                <button id="calls-next" class="btn btn--sm" type="button"><span>Next</span><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chevron-right"></use></svg></button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <footer class="footer">
+    <p><span id="footer-version"></span> Dry runs never contact any business or paid provider. Preview links open without sending a referrer.</p>
+  </footer>
+</div>
+
+<dialog id="lead-dialog" class="drawer" aria-labelledby="ld-title">
+  <div class="drawer__head">
+    <div class="drawer__heading">
+      <p class="eyebrow" id="ld-sub"></p>
+      <h2 id="ld-title">Lead</h2>
+      <div class="drawer__pills" id="ld-pills"></div>
+    </div>
+    <button class="btn btn--icon btn--ghost" id="ld-close" type="button" aria-label="Close lead details"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-x"></use></svg></button>
+  </div>
+  <div class="drawer__body" id="ld-body"></div>
+</dialog>
+
+<dialog id="confirm-dialog" class="modal" aria-labelledby="cd-title" aria-describedby="cd-body">
+  <form method="dialog" class="modal__form">
+    <h2 id="cd-title" class="modal__title"></h2>
+    <div id="cd-body" class="modal__body"></div>
+    <div class="modal__actions">
+      <button id="cd-cancel" class="btn" type="submit" value="cancel">Cancel</button>
+      <button id="cd-confirm" class="btn btn--primary" type="submit" value="confirm">Confirm</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toasts" class="toasts"></div>
+<div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>
