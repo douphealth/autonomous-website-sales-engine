@@ -1,6 +1,7 @@
 # Files served by Cloudflare Pages (and copied into the preview export) must keep LF
 # line endings on every platform, including Windows checkouts with core.autocrlf.
 site-shell/** text eol=lf
+api/static/** text eol=lf
 scripts/*.mjs text eol=lf
 package.json text eol=lf
 package-lock.json text eol=lf
