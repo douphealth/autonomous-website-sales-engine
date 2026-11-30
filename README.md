@@ -29,7 +29,10 @@ python -m wse run                                 # one full cycle; schedule hou
 python -m wse dashboard                           # data/reports/dashboard.html
 python -m wse.ops.e2e                             # full sales drill on a copy of the store (sandbox)
 python -m wse report                              # regenerate docs/BENCHMARKS.md (aggregates only)
+python -m wse export-demos --upload --project wse-previews   # publish previews (docs/CLOUDFLARE_PAGES.md)
 ```
+
+The Git-connected Cloudflare Pages project builds with `npm run build` (output `dist`) and publishes only the noindex `site-shell/`; preview sites are never in the repository and are uploaded separately (docs/CLOUDFLARE_PAGES.md).
 
 Every command prints aggregates only. Raw business data, pages, generated sites, outbox, backups and logs stay in `data/` (Git-ignored, owner-only permissions). Persistent stores refuse to open in CI.
 

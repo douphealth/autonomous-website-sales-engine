@@ -1,0 +1,200 @@
+"""Preview upload to Cloudflare Pages: project resolution, branch pinning and smoke check.
+
+No network: the Cloudflare API and Wrangler are mocked, and the smoke check runs
+against a local HTTP server on 127.0.0.1.
+"""
+import functools
+import http.server
+import io
+import json
+import os
+import shutil
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError
+
+from tests.helpers import TempDataCase
+from wse.sitegen import deploy
+
+CREDS = {"CLOUDFLARE_API_TOKEN": "test-token-not-real", "CLOUDFLARE_ACCOUNT_ID": "0123456789abcdef0123456789abcdef"}
+
+
+def project(**over):
+    p = {"name": "wse-previews", "subdomain": "wse-previews.pages.dev", "domains": ["wse-previews.pages.dev"],
+         "production_branch": "main"}
+    p.update(over)
+    return {"success": True, "errors": [], "result": p}
+
+
+class PreviewTargetTests(unittest.TestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, CREDS)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_requires_credentials(self):
+        with patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": "", "CLOUDFLARE_ACCOUNT_ID": ""}):
+            with self.assertRaisesRegex(RuntimeError, "CLOUDFLARE_API_TOKEN"):
+                deploy.preview_target("wse-previews", "https://wse-previews.pages.dev/")
+        with patch.dict(os.environ, {"CLOUDFLARE_ACCOUNT_ID": "../../x"}):
+            with self.assertRaisesRegex(RuntimeError, "32-character"):
+                deploy.preview_target("wse-previews", "https://wse-previews.pages.dev/")
+
+    def test_rejects_invalid_project_names_before_any_api_call(self):
+        with patch.object(deploy, "_cf_api") as api:
+            for bad in ("", "../etc", "Wse-Previews", "-lead", "trail-", "a" * 59, "x/y", "wse previews"):
+                with self.subTest(name=bad), self.assertRaises(ValueError):
+                    deploy.preview_target(bad, "https://wse-previews.pages.dev/")
+            api.assert_not_called()
+
+    def test_existing_direct_upload_project_uses_its_production_branch(self):
+        with patch.object(deploy, "_cf_api", return_value=(200, project(production_branch="production"))) as api:
+            t = deploy.preview_target("wse-previews", "https://wse-previews.pages.dev/")
+        self.assertEqual(t["production_branch"], "production")
+        self.assertFalse(t["created"])
+        api.assert_called_once_with("GET", f"/accounts/{CREDS['CLOUDFLARE_ACCOUNT_ID']}/pages/projects/wse-previews")
+
+    def test_missing_project_is_created_as_direct_upload(self):
+        calls = [(404, {"success": False, "errors": [{"code": 8000007, "message": "Project not found"}]}),
+                 (200, project())]
+        with patch.object(deploy, "_cf_api", side_effect=calls) as api:
+            t = deploy.preview_target("wse-previews", "https://wse-previews.pages.dev/")
+        self.assertTrue(t["created"])
+        method, path, body = api.call_args_list[1].args
+        self.assertEqual((method, path), ("POST", f"/accounts/{CREDS['CLOUDFLARE_ACCOUNT_ID']}/pages/projects"))
+        self.assertEqual(body, {"name": "wse-previews", "production_branch": "main"})   # no Git source
+
+    def test_refuses_a_git_connected_project(self):
+        git = project(name="autonomous-website-sales-engine", subdomain="autonomous-website-sales-engine.pages.dev",
+                      domains=["autonomous-website-sales-engine.pages.dev"],
+                      source={"type": "github", "config": {"owner": "o", "repo_name": "r"}})
+        with patch.object(deploy, "_cf_api", return_value=(200, git)):
+            with self.assertRaisesRegex(RuntimeError, "connected to Git"):
+                deploy.preview_target("autonomous-website-sales-engine",
+                                      "https://autonomous-website-sales-engine.pages.dev/")
+
+    def test_base_url_must_be_served_by_the_project(self):
+        # Pages subdomains are global: a taken name gets a suffixed subdomain.
+        taken = project(subdomain="wse-previews-3xk.pages.dev", domains=["wse-previews-3xk.pages.dev"])
+        with patch.object(deploy, "_cf_api", return_value=(200, taken)):
+            with self.assertRaisesRegex(RuntimeError, "wse-previews-3xk.pages.dev"):
+                deploy.preview_target("wse-previews", "https://wse-previews.pages.dev/")
+        custom = project(domains=["wse-previews.pages.dev", "previews.studio.example.test"])
+        with patch.object(deploy, "_cf_api", return_value=(200, custom)):
+            t = deploy.preview_target("wse-previews", "https://Previews.Studio.example.test/")
+        self.assertIn("previews.studio.example.test", t["hosts"])
+
+    def test_api_errors_are_reported_without_the_token(self):
+        with patch.object(deploy, "_cf_api", return_value=(403, {"success": False, "errors": [
+                {"code": 10000, "message": "Authentication error"}]})):
+            with self.assertRaises(RuntimeError) as ctx:
+                deploy.preview_target("wse-previews", "https://wse-previews.pages.dev/")
+        self.assertIn("Authentication error", str(ctx.exception))
+        self.assertNotIn(CREDS["CLOUDFLARE_API_TOKEN"], str(ctx.exception))
+
+    def test_cf_api_sends_bearer_token_in_header_only(self):
+        seen = {}
+
+        def fake_urlopen(req, timeout):
+            seen["req"] = req
+            raise HTTPError(req.full_url, 404, "Not Found", {}, io.BytesIO(b'{"success":false,"errors":[]}'))
+
+        with patch.object(deploy, "urlopen", side_effect=fake_urlopen):
+            status, payload = deploy._cf_api("GET", "/accounts/x/pages/projects/wse-previews")
+        self.assertEqual((status, payload["success"]), (404, False))
+        req = seen["req"]
+        self.assertEqual(req.get_header("Authorization"), f"Bearer {CREDS['CLOUDFLARE_API_TOKEN']}")
+        self.assertNotIn(CREDS["CLOUDFLARE_API_TOKEN"], req.full_url)
+        self.assertTrue(req.full_url.startswith("https://api.cloudflare.com/client/v4/"))
+
+
+class UploadTests(TempDataCase):
+    def test_wrangler_deploys_to_the_production_branch_explicitly(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        done = MagicMock(returncode=0, stdout="Deployment complete!", stderr="")
+        with patch.dict(os.environ, CREDS), patch.object(deploy.shutil, "which", return_value="/usr/bin/npx"), \
+                patch.object(deploy.subprocess, "run", return_value=done) as run:
+            out = deploy.upload_cloudflare(root, "wse-previews", "production")
+        self.assertEqual(out["returncode"], 0)
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[:6], ["/usr/bin/npx", "--yes", "wrangler@4", "pages", "deploy", str(root)])
+        self.assertEqual(cmd[cmd.index("--project-name") + 1], "wse-previews")
+        self.assertEqual(cmd[cmd.index("--branch") + 1], "production")   # never inferred from the Git checkout
+        self.assertIn("--commit-dirty=true", cmd)
+        kwargs = run.call_args.kwargs
+        self.assertEqual(kwargs["cwd"], str(root))
+        self.assertIn("npm_config_cache", kwargs["env"])
+        self.assertNotIn("shell", kwargs)
+
+    def test_cli_checks_the_target_before_exporting_and_deploys_to_its_branch(self):
+        from wse import cli
+        self.enterContext(patch.object(cli, "_store", return_value=self.store))   # no second open handle
+        with patch.dict(os.environ, {**CREDS, "WSE_DEMO_BASE_URL": "https://wse-previews.pages.dev/"}), \
+                patch.object(deploy, "preview_target", side_effect=RuntimeError("connected to Git")), \
+                patch.object(deploy, "export_demos") as export:
+            with self.assertRaisesRegex(RuntimeError, "connected to Git"):
+                cli.main(["export-demos", "--upload", "--project", "wse-previews"])
+            export.assert_not_called()
+        target = {"project": "wse-previews", "production_branch": "production", "hosts": ["wse-previews.pages.dev"],
+                  "created": False}
+        with patch.dict(os.environ, {**CREDS, "WSE_DEMO_BASE_URL": "https://wse-previews.pages.dev/"}), \
+                patch.object(deploy, "preview_target", return_value=target), \
+                patch.object(deploy, "export_demos", return_value={"exported": 0, "qa_failed": 0, "root": "."}), \
+                patch.object(deploy, "upload_cloudflare", return_value={"returncode": 1, "branch": "production",
+                                                                        "tail": ""}) as upload, \
+                patch.object(deploy, "smoke_check") as smoke, patch("builtins.print"):
+            cli.main(["export-demos", "--upload", "--project", "wse-previews"])
+        self.assertEqual(upload.call_args.args[1:], ("wse-previews", "production"))
+        smoke.assert_not_called()   # a failed upload is reported, not smoke-tested
+
+    def test_upload_refuses_without_credentials_or_with_a_bad_name(self):
+        with patch.dict(os.environ, {"CLOUDFLARE_API_TOKEN": ""}), self.assertRaises(RuntimeError):
+            deploy.upload_cloudflare(Path("."), "wse-previews", "main")
+        with patch.dict(os.environ, CREDS), self.assertRaises(ValueError):
+            deploy.upload_cloudflare(Path("."), "--help", "main")
+
+
+class _Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+class SmokeCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        handler = functools.partial(_Quiet, directory=str(self.root))
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}/"
+
+    def write_preview(self, token, canonical):
+        (self.root / token).mkdir()
+        (self.root / token / "index.html").write_text(f'<link rel="canonical" href="{canonical}">', encoding="utf-8")
+
+    def test_live_preview_and_real_404_pass(self):
+        token = "tok" + "a" * 21
+        self.write_preview(token, self.base + token + "/")
+        self.assertEqual(deploy.smoke_check(self.root, self.base, attempts=1),
+                         {"preview_ok": True, "unknown_path_404": True})
+
+    def test_preview_built_for_another_base_url_fails(self):
+        token = "tok" + "b" * 21
+        self.write_preview(token, "https://preview.invalid/" + token + "/")
+        out = deploy.smoke_check(self.root, self.base, attempts=1)
+        self.assertFalse(out["preview_ok"])
+
+    def test_report_contains_no_tokens(self):
+        token = "tok" + "c" * 21
+        self.write_preview(token, self.base + token + "/")
+        self.assertNotIn(token, json.dumps(deploy.smoke_check(self.root, self.base, attempts=1)))
+
+
+if __name__ == "__main__":
+    unittest.main()

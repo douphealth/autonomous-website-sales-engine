@@ -75,6 +75,14 @@ class DeployTests(TempDataCase):
         html = Path(out["root"], token, "index.html").read_text(encoding="utf-8")
         self.assertIn(f"https://previews.example.test/{token}/", html)
         self.assertIn("Disallow: /", Path(out["root"], "robots.txt").read_text(encoding="utf-8"))
+        # The export root is the repository's site-shell, byte for byte.
+        for name in deploy.SHELL_FILES:
+            served = Path(out["root"], name).read_bytes()
+            self.assertEqual(served, (deploy.SHELL_DIR / name).read_bytes().replace(b"\r\n", b"\n"))
+            self.assertNotIn(b"\r", served)
+        headers = Path(out["root"], "_headers").read_text(encoding="utf-8")
+        self.assertIn("Referrer-Policy: no-referrer", headers)
+        self.assertIn("X-Robots-Tag: noindex", headers)
 
 
 class ComplianceOutreachTests(TempDataCase):

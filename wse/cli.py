@@ -170,9 +170,16 @@ def cmd_build_sites(args):
 def cmd_export_demos(args):
     from .sitegen import deploy
     store = _store()
+    target = deploy.preview_target(args.project, deploy.demo_base_url()) if args.upload else None
     out = deploy.export_demos(store)
-    if args.upload:
-        out["upload"] = deploy.upload_cloudflare(Path(out["root"]), args.project)
+    if target:
+        out["target"] = {k: target[k] for k in ("project", "production_branch", "hosts", "created")}
+        out["upload"] = deploy.upload_cloudflare(Path(out["root"]), args.project, target["production_branch"])
+        if out["upload"]["returncode"] == 0:
+            out["smoke"] = deploy.smoke_check(Path(out["root"]), deploy.demo_base_url())
+        store.log("deploy", "demos_uploaded", None, {"project": args.project, "count": out["exported"],
+                                                     "returncode": out["upload"]["returncode"],
+                                                     "smoke": out.get("smoke")})
     _print(out)
 
 

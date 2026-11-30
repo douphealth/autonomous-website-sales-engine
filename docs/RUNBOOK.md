@@ -42,7 +42,7 @@ Overlapping cycles are prevented by `data/.cycle.lock` (taken over if its PID is
 | Phone outreach | Use generated call scripts; scrub numbers against the National DNC Registry; human-dialed only | TCPA |
 | Live payments | `STRIPE_SECRET_KEY=sk_live_…` **and** `WSE_PAYMENTS_LIVE=1` | Test keys default; live refused otherwise |
 | Paid data (DataForSEO) | `DATAFORSEO_LOGIN/PASSWORD`; cap `budgets.dataforseo_usd` (default 5.00) | Spend authorization |
-| Public demo hosting | Deploy `data/sites/<token>/` to your host; set `deploy.demo_base_url` | External publication |
+| Public demo hosting | Set `deploy.demo_base_url`, then `python -m wse export-demos --upload --project <name>` with `CLOUDFLARE_API_TOKEN`/`CLOUDFLARE_ACCOUNT_ID` (Direct Upload to a separate, neutrally named project; see [CLOUDFLARE_PAGES.md](CLOUDFLARE_PAGES.md)) | External publication |
 | Independent lead audit | `python -m wse audit export --n 50`, look each business up (name + city, then the phone number), fill the result file, `python -m wse audit import --file … --source operator_audit_v1` | Required before outreach may claim "no website" |
 
 ## 4. Daily operations

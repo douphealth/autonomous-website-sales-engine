@@ -52,7 +52,8 @@ Baseline inherited: commit `9c94297` (plumbing/electrical pilots, 71 tests, 0 in
 | Automated QA (structure, SEO, a11y, contrast, links, banned claims, NAP) | **Validated** | Runs on every build; claim scan now ignores the verified business name ("North Star …") but still blocks body claims |
 | Lighthouse | **Validated** | 8 real-lead previews: performance, accessibility, best practices 100; SEO 100 excluding the intentional preview `noindex` |
 | Visual regression | **Tested** | Desktop screenshot + Lighthouse mobile screenshot; Pillow diff against baseline |
-| Private demo deployment | **Tested** / Blocked for hosting | `export-demos` writes unlisted token paths; upload requires your Cloudflare (or other host) credentials |
+| Private demo deployment | **Tested** / Blocked for hosting | `export-demos` writes unlisted token paths under the shared `site-shell/` root (noindex, real 404, no-referrer headers); upload requires your Cloudflare API token for a separate Direct Upload project ([CLOUDFLARE_PAGES.md](CLOUDFLARE_PAGES.md)) |
+| Git-connected Cloudflare Pages build | **Validated** | Failed with ENOENT (no `package.json`). Now `npm run build` publishes only the noindex `site-shell/`; Cloudflare preview build succeeded and the live deployment was checked for headers, robots and 404 |
 
 ## E. Sales and revenue
 
@@ -97,6 +98,6 @@ An independent review of the fetcher, payments, outreach, compliance and privacy
 
 1. **Independent verification beyond 49 leads**: either add balance to the DataForSEO account (the $5 cap stays enforced), fix the assistant WebSearch backend, or complete the exported worksheet yourself (`python -m wse audit import --file … --source operator_audit_v1`).
 2. **Operator identity and sending**: business name, postal address, reply address, SMTP/sending domain in `data/settings.json` and environment.
-3. **Preview hosting**: Cloudflare Pages (or any static host) credentials and a preview domain.
+3. **Preview hosting**: a Cloudflare API token (Account → Cloudflare Pages → Edit) and account ID for a separate, neutrally named Direct Upload project or a custom domain ([CLOUDFLARE_PAGES.md](CLOUDFLARE_PAGES.md)). The Git-connected project only serves the repository's noindex shell.
 4. **Payments**: Stripe account; test keys first, then `WSE_PAYMENTS_LIVE=1` when you decide to go live.
 5. **Always-on host**: Task Scheduler/cron entry from RUNBOOK §2 on a machine that stays on.
