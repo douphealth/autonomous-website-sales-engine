@@ -13,7 +13,7 @@
 // indexing, stops the deployment.
 //
 // Usage: npm run build   (or: node scripts/build-pages.mjs) -> <repo>/dist
-import { copyFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -36,19 +36,23 @@ for (const name of ALLOWED) {
   if (!lstatSync(join(shell, name)).isFile()) fail(`site-shell/${name} is not a regular file`);
 }
 
-const text = (name) => readFileSync(join(shell, name), 'utf8');
-if (!/^User-agent: \*\s*$/m.test(text('robots.txt')) || !/^Disallow: \/\s*$/m.test(text('robots.txt'))) {
+// Read once, normalized to LF: a Windows checkout may have CRLF, and _headers and
+// robots.txt are served exactly as written.
+const content = Object.fromEntries(
+  ALLOWED.map((name) => [name, readFileSync(join(shell, name), 'utf8').replace(/\r\n/g, '\n')]),
+);
+if (!/^User-agent: \*$/m.test(content['robots.txt']) || !/^Disallow: \/$/m.test(content['robots.txt'])) {
   fail('robots.txt must disallow all crawlers');
 }
 for (const page of ['index.html', '404.html']) {
-  if (!/<meta name="robots" content="noindex/.test(text(page))) fail(`${page} must carry a noindex robots meta tag`);
-  if (/(?:src|href)="(?:https?:)?\/\//i.test(text(page))) fail(`${page} must not load external resources`);
+  if (!/<meta name="robots" content="noindex/.test(content[page])) fail(`${page} must carry a noindex robots meta tag`);
+  if (/(?:src|href)="(?:https?:)?\/\//i.test(content[page])) fail(`${page} must not load external resources`);
 }
-if (!/^\/\*\s*$/m.test(text('_headers')) || !/^\s+X-Robots-Tag: noindex/m.test(text('_headers'))) {
+if (!/^\/\*$/m.test(content['_headers']) || !/^\s+X-Robots-Tag: noindex/m.test(content['_headers'])) {
   fail('_headers must send X-Robots-Tag: noindex for /*');
 }
 
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
-for (const name of ALLOWED) copyFileSync(join(shell, name), join(out, name));
+for (const name of ALLOWED) writeFileSync(join(out, name), content[name]);
 console.log(`build-pages: wrote ${ALLOWED.length} files to ${out} (${ALLOWED.join(', ')})`);
