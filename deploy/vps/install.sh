@@ -54,6 +54,8 @@ if [ ! -f "$ENV_FILE" ]; then
   } > "$ENV_FILE"
 fi
 chmod 600 "$ENV_FILE"
+# Plain `docker compose --project-directory .../deploy/vps <command>` (logs, ps, restart) reads the same settings.
+ln -sfn ../../.env "$APP_DIR/deploy/vps/.env"
 grep -q '^API_TOKEN=.\{16,\}' "$ENV_FILE" || die "$ENV_FILE has no API_TOKEN"
 grep -q '^SITE_ADDRESS=.' "$ENV_FILE" || die "$ENV_FILE has no SITE_ADDRESS"
 

@@ -49,6 +49,8 @@ def test_install_script_never_prints_or_replaces_the_access_key() -> None:
     assert script.startswith("#!/usr/bin/env bash\n") and "set -euo pipefail" in script
     assert 'if [ ! -f "$ENV_FILE" ]; then' in script  # existing secrets are kept
     assert "umask 077" in script and 'chmod 600 "$ENV_FILE"' in script
+    # The documented status and log commands need the settings next to the compose file.
+    assert 'ln -sfn ../../.env "$APP_DIR/deploy/vps/.env"' in script
     assert "DRY_RUN=true" in script and "REQUIRE_APPROVAL=true" in script
     # The key is generated straight into the owner-only .env and never read back for display.
     assert 'echo "API_TOKEN=$(openssl rand -hex 32)"' in script
