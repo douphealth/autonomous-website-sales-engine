@@ -53,7 +53,7 @@ Baseline inherited: commit `9c94297` (plumbing/electrical pilots, 71 tests, 0 in
 | Lighthouse | **Validated** | 8 real-lead previews: performance, accessibility, best practices 100; SEO 100 excluding the intentional preview `noindex` |
 | Visual regression | **Tested** | Desktop screenshot + Lighthouse mobile screenshot; Pillow diff against baseline |
 | Private demo deployment | **Tested** (mocked API/Wrangler, real processes and local HTTP) / Blocked for hosting | `export-demos` writes unlisted token paths under the shared `site-shell/` root (noindex, real 404, no-referrer headers). `--upload` checks the project through the Cloudflare API first (refuses Git-connected projects and hosts the project does not serve), deploys to its production branch explicitly, smoke-checks the live site, and live outreach links only to the latest verified upload. Not yet run against Cloudflare: needs your API token for a separate Direct Upload project ([CLOUDFLARE_PAGES.md](CLOUDFLARE_PAGES.md)) |
-| Git-connected Cloudflare Pages build | **Validated** | Failed with ENOENT (no `package.json`). Now `npm run build` publishes only the noindex `site-shell/`; Cloudflare preview build succeeded and the live deployment was checked for headers, robots and 404 |
+| Git-connected Cloudflare Pages build | **Validated** | Failed with ENOENT (no `package.json`). Now `npm run build` publishes only the noindex `site-shell/`. Merged to `main` in PR #2 (`7c25621`); the production build succeeded and the live production site was checked: noindex/no-referrer headers on every response, real 404s, repository files not served |
 
 ## E. Sales and revenue
 
