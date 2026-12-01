@@ -10,7 +10,9 @@ import { CampaignView } from './js/campaign.js';
 import { CampaignsView } from './js/campaigns.js';
 import { Connect } from './js/connect.js';
 import { announce, byId, getPref, h, setPref, toast, withBusy } from './js/dom.js';
-import { humanize, isId, isTerminalStatus, parseRoute, relativeTime, routeHash, settingsIndex } from './js/helpers.js';
+import {
+  humanize, isId, isTerminalStatus, parseConnectLink, parseRoute, relativeTime, routeHash, settingsIndex,
+} from './js/helpers.js';
 import { InboxView } from './js/inbox.js';
 import { LeadDialog } from './js/lead.js';
 import { LeadsView } from './js/leads.js';
@@ -144,7 +146,7 @@ async function start(client, { sameOrigin }) {
     [config, health] = await Promise.all([client.config(), client.health()]);
   } catch (err) {
     if (err instanceof ApiError && err.isAuth) return; // onAuthError already showed the key prompt
-    connect.show({ mode: 'setup', base: client.base, probe: { kind: 'unreachable', base: client.base } });
+    connect.show({ base: client.base, fixed: !client.base, probe: { kind: 'unreachable', base: client.base } });
     return;
   }
   app.config = config || {};
@@ -524,7 +526,15 @@ function wire() {
   byId('theme-toggle').addEventListener('click', cycleTheme);
   byId('theme-toggle-sheet').addEventListener('click', cycleTheme);
   byId('offline-retry').addEventListener('click', (e) => retryNow(e.currentTarget));
-  window.addEventListener('hashchange', route);
+  window.addEventListener('hashchange', () => {
+    // A connect link opened while the dashboard runs goes to the connect screen (it never connects by itself).
+    if (parseConnectLink(location.hash)) {
+      if (app.started) stopApp();
+      connect.boot();
+      return;
+    }
+    route();
+  });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       rememberVisit();

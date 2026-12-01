@@ -144,6 +144,14 @@ const NOT_FOUND = `<!doctype html>
 `;
 
 const SVG_NAMESPACE = 'http://www.w3.org/2000/svg';
+// The only off-site addresses the page may name: the server guide and the Windows download, on the
+// connect screen. Allowed exactly, only in index.html, and only as the href of an <a> that opens in
+// a new tab with rel="noopener noreferrer" (a link the owner chooses to follow, never a resource the
+// page loads). Mirrored in tests/app/test_phase6_ui.py (DOC_LINKS).
+const DOC_LINKS = Object.freeze([
+  'https://github.com/douphealth/autonomous-website-sales-engine/blob/main/docs/DEPLOY_VPS.md',
+  'https://github.com/douphealth/autonomous-website-sales-engine/archive/refs/heads/main.zip',
+]);
 const LOOPBACK = /^(?:localhost|127(?:\.[0-9]{1,3}){3}|\[::1\])(?::[0-9]+)?$/i;
 const SECRET = /(sk_live_[0-9a-zA-Z]{8,}|rk_live_[0-9a-zA-Z]{8,}|gh[pousr]_[0-9A-Za-z]{30,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/;
 const SINKS = /\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\s*\(|new\s+Function\b|set(?:Timeout|Interval)\s*\(\s*['"`])/;
@@ -183,9 +191,22 @@ function externalUrls(text) {
   });
 }
 
+/** html with the href of each allowed documentation link (see DOC_LINKS) taken out of its <a> tag. */
+function withoutDocLinks(name, html) {
+  return html.replace(/<a\b[^>]*>/gi, (tag) => {
+    const href = /\shref="([^"]*)"/.exec(tag);
+    if (!href || !DOC_LINKS.includes(href[1])) return tag;
+    if (name !== 'index.html') fail(`${name} must not link to ${href[1]}`);
+    if (!/\srel="noopener noreferrer"/.test(tag) || !/\starget="_blank"/.test(tag)) {
+      fail(`${name}: the link to ${href[1]} needs target="_blank" rel="noopener noreferrer"`);
+    }
+    return tag.replace(href[0], '');
+  });
+}
+
 function checkHtml(name, html) {
   if (!html.includes('<meta name="robots" content="noindex, nofollow">')) fail(`${name} must carry a noindex robots meta tag`);
-  if (/(?:src|href|action|srcset|poster|data)\s*=\s*["']?\s*(?:https?:)?\/\//i.test(html)) {
+  if (/(?:src|href|action|srcset|poster|data)\s*=\s*["']?\s*(?:https?:)?\/\//i.test(withoutDocLinks(name, html))) {
     fail(`${name} must not load external resources`);
   }
   if (/<script\b(?![^>]*\bsrc=)[^>]*>/i.test(html)) fail(`${name} must not contain inline scripts`);
@@ -224,7 +245,7 @@ if (Object.keys(files).some((name) => !GENERATED.includes(name) && !Object.value
 for (const [name, text] of Object.entries(files)) {
   if (SECRET.test(text)) fail(`${name} contains something that looks like a secret`);
   if (text.includes('\u0000')) fail(`${name} is not a text file`);
-  const code = name.endsWith('.js') ? withoutCommentLines(text) : text;
+  const code = name.endsWith('.js') ? withoutCommentLines(text) : name.endsWith('.html') ? withoutDocLinks(name, text) : text;
   const external = externalUrls(name.endsWith('.css') ? text.replace(/\/\*[\s\S]*?\*\//g, '') : code);
   if (external.length) fail(`${name} references external URL(s): ${external.slice(0, 3).join(', ')}`);
   if (name.endsWith('.js') && SINKS.test(code)) fail(`${name} uses an HTML or code sink (${code.match(SINKS)[1]})`);

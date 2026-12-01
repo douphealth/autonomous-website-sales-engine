@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -89,7 +90,8 @@ def test_chrome_shows_badges_mode_autopilot_and_health() -> None:
     assert "if (document.hidden || !app.started) return;" in app
     assert "document.addEventListener('visibilitychange'" in app
     # Routing: hash routes, the back button (hashchange), the lead drawer as /lead/<id>, focus on the heading.
-    assert "window.addEventListener('hashchange', route);" in app
+    hashchange = app.split("window.addEventListener('hashchange', () => {", 1)[1].split("\n  });\n", 1)[0]
+    assert "if (parseConnectLink(location.hash)) {" in hashchange and hashchange.rstrip().endswith("route();")
     assert "parseRoute(location.hash)" in app and "heading.focus({ preventScroll: true })" in app
 
 
@@ -124,57 +126,49 @@ def test_every_literal_element_id_the_scripts_use_exists() -> None:
 
 def test_connect_screen_explains_itself_to_a_non_technical_owner() -> None:
     html = read("index.html")
-    assert "Your engine isn&rsquo;t connected yet" in html
-    assert '<label for="connect-token">Access key</label>' in html
-    assert "API token" not in html
+    screen = html.split('<section id="connect"', 1)[1].split("</section>\n\n<div id=\"app\"", 1)[0]
+    assert '<h1 id="connect-title" tabindex="-1">Connect to your engine</h1>' in screen
+    # One credential field for a pairing code (or an access key), one primary button, no test button.
+    assert '<label for="connect-token">Pairing code or access key</label>' in screen
+    assert "API token" not in html and "API_TOKEN" not in html
+    assert screen.count("btn--primary btn--lg") == 1 and 'id="connect-submit" type="submit"' in screen
+    assert "connect-test" not in html and "Test connection" not in html
     # "Remember on this device" is on by default.
-    assert '<input id="connect-remember" type="checkbox" checked>' in html
-    assert 'id="connect-test"' in html and "Test connection" in html
-    assert 'id="connect-result" class="probe" aria-live="polite"' in html
-    assert "How to start your engine" in html and "PowerShell" in html
-    for cmd in ("cmd-install", "cmd-start", "cmd-tunnel-install", "cmd-tunnel"):
-        assert f'<pre id="{cmd}" class="cmd__text"></pre>' in html
+    assert '<input id="connect-remember" type="checkbox" checked>' in screen
+    assert 'id="connect-result" class="probe" aria-live="polite"' in screen
+    # Help folds away: where a code comes from, and how to start an engine (server first, then this PC).
+    assert "Where do I get a code?" in screen and "<code>sales-engine pair</code>" in screen
+    assert "No engine running yet?" in screen
+    assert screen.index("On a server") < screen.index("On this Windows PC")
+    assert "Start Sales Engine.cmd" in screen and "docs/DEPLOY_VPS.md" in screen
+    # Both are real links (the two documentation addresses the Pages build allows), opening in a new tab.
+    repo = "https://github.com/douphealth/autonomous-website-sales-engine"
+    assert (f'<a href="{repo}/blob/main/docs/DEPLOY_VPS.md" target="_blank" rel="noopener noreferrer">'
+            "<strong>docs/DEPLOY_VPS.md</strong></a>") in screen
+    assert (f'<a href="{repo}/archive/refs/heads/main.zip" target="_blank" rel="noopener noreferrer">'
+            "Download the engine (ZIP)</a>") in screen
+    # Gone: the generated key, the PowerShell install blocks and the tunnel steps.
+    for gone in ("cmd-install", "cmd-start", "cmd-tunnel", "PowerShell", "cloudflared", "tunnel", "connect-key",
+                 "steps__item"):
+        assert gone not in screen, gone
     connect = read("js/connect.js")
-    assert "-m uvicorn api.main:app --host 127.0.0.1 --port 8000" in connect
-    # The install commands save the key and ADD this dashboard to CORS_ORIGINS (helpers.installCommands).
-    assert "installCommands({ pageOrigin: origin, key })" in connect
-    assert "copyButton(" in connect
+    for gone in ("accessKeyFromBytes", "installCommands", "envSetupCommands", "uvicorn", "cloudflared", "winget"):
+        assert gone not in connect, gone
 
 
-def test_tunnel_install_and_start_are_separate_steps_in_separate_windows() -> None:
-    """winget's MSI adds cloudflared to PATH for windows opened afterwards only: one block for both fails."""
-    connect = read("js/connect.js")
-    assert "const TUNNEL_INSTALL = 'winget install --id Cloudflare.cloudflared';" in connect
-    assert "const TUNNEL_START = `cloudflared tunnel --url ${LOCAL_ENGINE}`;" in connect
-    assert "byId('cmd-tunnel-install').textContent = TUNNEL_INSTALL;" in connect
-    assert "byId('cmd-tunnel').textContent = TUNNEL_START;" in connect
-    assert "copyButton(TUNNEL_INSTALL," in connect and "copyButton(TUNNEL_START," in connect
-    # No single copy block (or text) carries both lines.
-    assert not re.search(r"TUNNEL_INSTALL[^;\n]*TUNNEL_START|TUNNEL_START[^;\n]*TUNNEL_INSTALL", connect)
-    html = read("index.html")
-    guide = re.search(r"<summary>Use the dashboard from your phone or another computer</summary>(.*?)</details>",
-                      html, re.S)
-    assert guide
-    steps = re.findall(r'<li class="steps__item">(.*?)</li>', guide.group(1), re.S)
-    assert len(steps) >= 2
-    assert 'id="cmd-tunnel-install"' in steps[0] and 'id="cmd-tunnel"' not in steps[0]
-    assert "close that PowerShell window" in steps[0]
-    assert 'id="cmd-tunnel"' in steps[1] and "Open a new PowerShell window" in steps[1]
-    assert "The address changes every time the tunnel starts" in steps[1]
-
-
-def test_boot_order_is_preset_then_same_origin_then_saved_then_the_setup_screen() -> None:
+def test_boot_order_is_link_then_preset_then_same_origin_then_saved_then_the_connect_screen() -> None:
     connect = read("js/connect.js")
     boot = re.search(r"\n  async boot\(\) \{(.*?)\n  \}\n", connect, re.S)
     assert boot
     body = boot.group(1)
     steps = [body.index(marker) for marker in (
-        "await loadRuntimeConfig()", "if (this.runtime.apiUrl)", "new ApiClient({ token: saved && !saved.base",
-        "if (saved && saved.base)", "return this.show({ mode: 'setup' });")]
+        "parseConnectLink(globalThis.location.hash)", "history.replaceState(", "await loadRuntimeConfig()",
+        "if (link) return this.showLink(link);", "if (this.runtime.apiUrl)",
+        "new ApiClient({ token: saved && !saved.base", "if (saved && saved.base)", "return this.show({});")]
     assert steps == sorted(steps)
-    # A preset address only asks for the key; same origin with no key needed shows no form at all.
-    assert "probe.kind === 'needs_key' || probe.kind === 'wrong_key' ? 'key' : 'setup'" in body
+    # Same origin with no key needed shows no form at all; a preset or same-origin engine only asks for the code.
     assert "if (here.kind === 'ok')" in body
+    assert "return this.show({ base, fixed: true," in body and "return this.show({ base: '', fixed: true," in body
     api = read("js/api.js")
     assert "export const RUNTIME_CONFIG_PATH = './config.json';" in api
     assert "mode: 'no-cors'" in api  # tells "CORS not allowed" from "nothing answered"
@@ -628,22 +622,38 @@ test('probe: cors when only the no-cors request gets an answer, with a fix that 
   assert.equal(r.kind, 'cors');
   const info = H.describeProbe(r);
   assert.match(info.title, /does not allow this dashboard/);
-  // The fix ADDS this origin to CORS_ORIGINS and keeps the addresses already allowed (the engine
-  // reads the last line for a key, so an appended "CORS_ORIGINS=<this site>" would drop them).
-  assert.equal(info.fix, H.corsFixCommand('https://dash.example.pages.dev'));
-  assert.match(info.fix, /https:\/\/dash\.example\.pages\.dev/);
-  assert.doesNotMatch(info.fix, /Add-Content|>>/);
-  assert.match(info.message, /keeps every address already allowed/);
+  // An engine on this PC: its own dashboard needs no code (the button), or one short command run
+  // from a Command Prompt allows this https dashboard. No PowerShell wall, no .env rewriting.
+  assert.equal(info.open, 'http://localhost:8000/');
+  assert.equal(info.fix, '"Start Sales Engine.cmd" -AllowDashboard https://dash.example.pages.dev');
+  assert.match(info.message, /Command Prompt in the engine folder/);
+  for (const text of [info.fix, info.message, info.hint]) {
+    assert.doesNotMatch(text, /\[IO\.File\]|PowerShell|Add-Content|>>/);
+  }
+  // Started another way: the plain .env edit, adding to (never replacing) the addresses already allowed.
   assert.match(info.hint, /add https:\/\/dash\.example\.pages\.dev to the end of the CORS_ORIGINS line/);
   assert.match(info.hint, /comma/);
+  assert.match(info.hint, /restart the engine/);
   assert.match(info.hint, /CORS_ORIGINS=https:\/\/dash\.example\.pages\.dev$/);
+  // The start script only takes an https dashboard: a plain-http one gets the .env hint alone.
+  const plain = H.describeProbe({ kind: 'cors', base: 'http://localhost:8000', pageOrigin: 'http://127.0.0.1:8766' });
+  assert.equal(plain.fix, '');
+  assert.equal(plain.open, 'http://localhost:8000/');
+  assert.doesNotMatch(`${plain.message} ${plain.hint}`, /AllowDashboard|PowerShell|\[IO\.File\]/);
+  assert.match(plain.hint, /CORS_ORIGINS=http:\/\/127\.0\.0\.1:8766$/);
+  // An engine on another computer of the local network: no start-script command, no own-dashboard button.
+  const lan = H.describeProbe({ kind: 'cors', base: 'http://192.168.1.20:8000',
+    pageOrigin: 'https://dash.example.pages.dev' });
+  assert.equal(lan.fix, '');
+  assert.equal(lan.open, '');
+  assert.match(lan.hint, /CORS_ORIGINS/);
   // Without a usable page origin there is no command, only the plain explanation.
   const bare = H.describeProbe({ kind: 'cors', base: 'http://localhost:8000', pageOrigin: 'nonsense' });
   assert.equal(bare.fix, '');
   assert.match(bare.message, /CORS_ORIGINS/);
 });
 
-test('envSetupCommands, corsFixCommand and installCommands merge into .env instead of appending', () => {
+test('envSetupCommands and corsFixCommand merge into .env instead of appending', () => {
   const cmds = H.envSetupCommands({ pageOrigin: 'https://dash.example.pages.dev/#/x', key: 'Abc_-123' });
   assert.equal(cmds.length, 3);
   assert.match(cmds[0], /New-Item -ItemType File \.env/);
@@ -669,10 +679,9 @@ test('envSetupCommands, corsFixCommand and installCommands merge into .env inste
   assert.equal(H.corsFixCommand('https://dash.example.pages.dev'),
     H.envSetupCommands({ pageOrigin: 'https://dash.example.pages.dev' }).join('; '));
   assert.equal(H.corsFixCommand('javascript:alert(1)'), '');
-  const install = H.installCommands({ pageOrigin: PAGE, key: 'Abc' }).split('\n');
-  assert.equal(install[0], 'py -3.12 -m venv .venv');
-  assert.equal(install[2], 'if (-not (Test-Path .env)) { Copy-Item .env.example .env }');
-  assert.deepEqual(install.slice(3), H.envSetupCommands({ pageOrigin: PAGE, key: 'Abc' }));
+  // The connect screen no longer hands out install commands or generated keys.
+  assert.equal(H.installCommands, undefined);
+  assert.equal(H.accessKeyFromBytes, undefined);
 });
 
 test('probe: same origin never retries without CORS', async () => {
@@ -728,14 +737,6 @@ test('describeProbe has a title and a next step for every outcome', () => {
   assert.equal(H.describeProbe(null).kind, 'unknown');
   assert.equal(H.corsOriginsLine('https://dash.example.pages.dev/#/setup'), 'CORS_ORIGINS=https://dash.example.pages.dev');
   assert.equal(H.corsOriginsLine('nonsense'), 'CORS_ORIGINS=');
-});
-
-test('accessKeyFromBytes makes a URL-safe key', () => {
-  assert.equal(H.accessKeyFromBytes(Uint8Array.from([0, 1, 62, 63, 64, 255])), 'AB-_A_');
-  const key = H.accessKeyFromBytes(new Uint8Array(43).map((_, i) => i * 7));
-  assert.equal(key.length, 43);
-  assert.match(key, /^[A-Za-z0-9_-]+$/);
-  assert.equal(H.accessKeyFromBytes(undefined), '');
 });
 
 // ----- routes ---------------------------------------------------------------------------------
@@ -1231,6 +1232,51 @@ def test_pages_build_writes_config_json(tmp_path: Path, api_url: str | None, exp
     assert re.search(r"(?m)^/config\.json\n  Cache-Control: no-cache$", headers)
     published = re.search(r"const PUBLISH = \{(.*?)\};", BUILD_SCRIPT.read_text(encoding="utf-8"), re.S)
     assert published and "'config.json'" not in published.group(1)  # generated, never copied from api/static
+
+
+REPO_URL = "https://github.com/douphealth/autonomous-website-sales-engine"
+GUIDE = f"{REPO_URL}/blob/main/docs/DEPLOY_VPS.md"
+ZIP = f"{REPO_URL}/archive/refs/heads/main.zip"
+
+
+def test_pages_build_allows_exactly_the_two_documentation_links() -> None:
+    build = BUILD_SCRIPT.read_text(encoding="utf-8")
+    allowed = re.search(r"const DOC_LINKS = Object\.freeze\(\[(.*?)\]\);", build, re.S)
+    assert allowed and re.findall(r"'([^']+)'", allowed.group(1)) == [GUIDE, ZIP]
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@pytest.mark.parametrize(("change", "fails"), [
+    (None, ""),
+    # Another address on the same host, or one of the two used as a resource, still fails the build.
+    (lambda html: html.replace("</main>", f'<a href="{REPO_URL}/blob/main/README.md" target="_blank" '
+                               'rel="noopener noreferrer">x</a></main>', 1), "external"),
+    (lambda html: html.replace("</main>", f'<img src="{ZIP}" alt=""></main>', 1), "external"),
+    (lambda html: html.replace(f'href="{ZIP}" target="_blank" rel="noopener noreferrer"', f'href="{ZIP}"', 1),
+     "needs target"),
+    (lambda html: html.replace("</main>", f"<p>{GUIDE}</p></main>", 1), "references external URL"),
+])
+def test_pages_build_refuses_any_other_external_link(tmp_path: Path, change: Callable[[str], str] | None,
+                                                    fails: str) -> None:
+    root = tmp_path / "site"
+    shutil.copytree(REPO / "scripts", root / "scripts")
+    shutil.copytree(STATIC, root / "api" / "static")
+    index = root / "api" / "static" / "index.html"
+    if change is not None:
+        html = index.read_text(encoding="utf-8")
+        changed = change(html)
+        assert changed != html
+        index.write_text(changed, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != "WSE_API_URL"}
+    assert NODE is not None
+    result = subprocess.run([NODE, str(root / "scripts" / "build-pages.mjs")], cwd=root, capture_output=True,
+                            text=True, timeout=60, env=env, check=False)
+    if not fails:
+        assert result.returncode == 0, result.stderr
+        assert (root / "dist" / "index.html").read_text(encoding="utf-8").count(GUIDE) == 1
+        return
+    assert result.returncode != 0
+    assert fails in result.stderr, result.stderr
 
 
 # ---------------------------------------------------------------------------------------------

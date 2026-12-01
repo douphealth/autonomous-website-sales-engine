@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# sales-engine: everyday commands for the sales engine on this server. install.sh copies this file to
+# /usr/local/bin/sales-engine on every run, so after the first install you can type, from any folder:
+#
+#   sudo sales-engine pair            a one-time code that connects a browser or phone to the dashboard
+#   sudo sales-engine status          is it running and healthy, and the dashboard address
+#   sudo sales-engine logs            follow the engine's log (Ctrl+C stops following, not the engine)
+#   sudo sales-engine update          the latest code of the server's branch, rebuilt and restarted (runs install.sh)
+#   sudo sales-engine update main     the same, switching to another branch
+#   sudo sales-engine restart         restart both containers (also applies changes made to .env)
+#
+# Without sudo it asks for it itself. install.sh also links it as /usr/bin/sales-engine, where sudo finds it on
+# every distribution. Optional: APP_DIR (default /opt/sales-engine). It never prints the access key (API_TOKEN).
+set -euo pipefail
+
+APP_DIR="${APP_DIR:-/opt/sales-engine}"
+ENV_FILE="$APP_DIR/.env"
+HEALTH_URL="http://127.0.0.1:8000/api/health"
+ARGS=()
+
+usage() {
+  cat <<'EOF'
+sales-engine: manage the sales engine on this server.
+
+Usage: sudo sales-engine <command>
+
+  pair [minutes]   Show a one-time pairing code (default 15 minutes, at most 60). Open your dashboard on any
+                   device and enter the code to connect that device. Each code works once.
+  status           Show whether the engine is running and healthy, and the dashboard address.
+  logs [caddy]     Follow the engine's log (or Caddy's). Press Ctrl+C to stop following; the engine keeps running.
+  update [branch]  Download the latest version, rebuild and restart. Your settings and data are kept. It stays on
+                   the branch the server uses; name a branch to switch, for example: sudo sales-engine update main
+  restart          Restart the engine and Caddy (also applies changes made to the .env file).
+  help             Show this help.
+EOF
+}
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'sales-engine: %s\n' "$*" >&2; exit 1; }
+
+compose() {
+  docker compose --project-directory "$APP_DIR/deploy/vps" -f "$APP_DIR/deploy/vps/docker-compose.yml" \
+    --env-file "$ENV_FILE" "$@"
+}
+
+# The engine's settings file is readable by root only, and Docker needs it for every command. Not root: run this
+# same file again through sudo, by its absolute path, so sudo's secure_path cannot hide it.
+need_admin() {
+  if [ "$(id -u)" -ne 0 ]; then
+    local self
+    self="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+    # SUDO_USER set: this already is the sudo run (with a rule for another user); asking again would loop.
+    if [ -z "${SUDO_USER:-}" ] && command -v sudo >/dev/null 2>&1; then
+      say "sales-engine needs administrator rights on this server (the engine's settings are private); asking sudo." >&2
+      local run=(sudo)
+      # sudo drops the environment; pass APP_DIR on only when it is not the default (restrictive sudo rules may
+      # refuse variables).
+      [ "$APP_DIR" = /opt/sales-engine ] || run+=("APP_DIR=$APP_DIR")
+      [ -x "$self" ] || run+=(bash)
+      exec "${run[@]}" "$self" "${ARGS[@]}"
+    fi
+    say "sales-engine needs administrator rights on this server (the engine's settings are private)." >&2
+    say "Run it as root (sudo or su), for example:  sudo $self ${1:-help}" >&2
+    exit 1
+  fi
+  [ -d "$APP_DIR/deploy/vps" ] || die "no engine found in $APP_DIR (set APP_DIR, or install it first: see docs/DEPLOY_VPS.md)"
+  [ -f "$ENV_FILE" ] || die "$ENV_FILE is missing: run the installer first (see docs/DEPLOY_VPS.md)"
+  command -v docker >/dev/null 2>&1 || die "Docker is not installed on this server"
+  docker info >/dev/null 2>&1 || die "Docker is not running (try: sudo systemctl start docker)"
+}
+
+engine_running() {
+  compose ps --status running --services 2>/dev/null | grep -qx engine
+}
+
+site_address() {
+  sed -n 's/^SITE_ADDRESS=//p' "$ENV_FILE" | tail -1
+}
+
+wait_healthy() {
+  local _
+  for _ in $(seq 1 40); do
+    if curl -fsS --max-time 4 "$HEALTH_URL" 2>/dev/null | grep -q '"ok":true'; then
+      return 0
+    fi
+    sleep 3
+  done
+  return 1
+}
+
+cmd_pair() {
+  local minutes="${1:-15}"
+  case "$minutes" in
+    '' | *[!0-9]*) say "sales-engine: minutes must be a whole number from 1 to 60, for example: sales-engine pair 30" >&2; exit 2 ;;
+  esac
+  if [ "${#minutes}" -gt 2 ] || [ "$((10#$minutes))" -lt 1 ] || [ "$((10#$minutes))" -gt 60 ]; then
+    say "sales-engine: minutes must be a whole number from 1 to 60, for example: sales-engine pair 30" >&2
+    exit 2
+  fi
+  minutes="$((10#$minutes))"
+  need_admin pair
+  engine_running || die "the engine is not running. Start it with: sudo sales-engine restart"
+  # Exit 3 means only "this image has no pair command" (argparse: invalid choice: 'pair'); install.sh then points to
+  # the access key. Any other failure (the container restarting, Docker, the database) is passing trouble.
+  local probe_status=0 probe_errors
+  probe_errors="$(compose exec -T engine python -m wse.app.cli pair --help 2>&1 >/dev/null)" || probe_status=$?
+  if [ "$probe_status" -ne 0 ]; then
+    case "$probe_errors" in
+      *"invalid choice: 'pair'"*)
+        say "This engine version has no pairing codes yet (its image lacks the 'pair' command)." >&2
+        say "Update it with: sudo sales-engine update" >&2
+        exit 3 ;;
+    esac
+    [ -z "$probe_errors" ] || printf '%s\n' "$probe_errors" | tail -n 5 >&2
+    die "could not reach the engine right now. Try again in a minute: sudo sales-engine pair. If it keeps failing, look at: sudo sales-engine logs"
+  fi
+  compose exec -T engine python -m wse.app.cli pair --minutes "$minutes" ||
+    die "could not make a pairing code right now (see the message above). Try again in a minute: sudo sales-engine pair. If it keeps failing, look at: sudo sales-engine logs"
+}
+
+cmd_status() {
+  need_admin status
+  compose ps
+  local site
+  site="$(site_address)"
+  echo
+  if curl -fsS --max-time 4 "$HEALTH_URL" 2>/dev/null | grep -q '"ok":true'; then
+    say "Engine: running and healthy."
+  elif engine_running; then
+    say "Engine: running, but not healthy yet. If this lasts, look at: sudo sales-engine logs"
+  else
+    say "Engine: not running. Start it with: sudo sales-engine restart"
+  fi
+  [ -z "$site" ] || say "Dashboard: https://$site/"
+  say "Connect a device: sudo sales-engine pair"
+}
+
+cmd_logs() {
+  local service="${1:-engine}"
+  case "$service" in
+    engine | caddy) ;;
+    *) say "sales-engine: logs shows 'engine' (default) or 'caddy'" >&2; exit 2 ;;
+  esac
+  need_admin logs
+  compose logs -f --tail 100 "$service"
+}
+
+# install.sh keeps the branch the server has checked out unless BRANCH names another one. A branch given through
+# BRANCH (sudo BRANCH=main sales-engine update) travels as an argument, which the re-run through sudo keeps.
+cmd_update() {
+  local branch="${1:-${BRANCH:-}}"
+  case "$branch" in
+    -* | *[!A-Za-z0-9._/-]*)
+      say "sales-engine: '$branch' is not a branch name, for example: sudo sales-engine update main" >&2; exit 2 ;;
+  esac
+  [ -z "$branch" ] || ARGS=(update "$branch")
+  need_admin update
+  [ -f "$APP_DIR/deploy/vps/install.sh" ] || die "$APP_DIR/deploy/vps/install.sh is missing"
+  if [ -n "$branch" ]; then
+    export BRANCH="$branch"
+  fi
+  APP_DIR="$APP_DIR" exec bash "$APP_DIR/deploy/vps/install.sh"
+}
+
+cmd_restart() {
+  need_admin restart
+  say "Restarting the engine and Caddy (your data is kept)..."
+  compose up -d --no-build --force-recreate
+  if wait_healthy; then
+    say "Engine: running and healthy."
+  else
+    die "the engine did not report healthy within 2 minutes. Look at: sudo sales-engine logs"
+  fi
+}
+
+main() {
+  ARGS=("$@")  # for the re-run through sudo
+  local command="${1:-help}"
+  [ "$#" -eq 0 ] || shift
+  case "$command" in
+    pair) [ "$#" -le 1 ] || { usage >&2; exit 2; }; cmd_pair "$@" ;;
+    status) [ "$#" -eq 0 ] || { usage >&2; exit 2; }; cmd_status ;;
+    logs) [ "$#" -le 1 ] || { usage >&2; exit 2; }; cmd_logs "$@" ;;
+    update) [ "$#" -le 1 ] || { usage >&2; exit 2; }; cmd_update "$@" ;;
+    restart) [ "$#" -eq 0 ] || { usage >&2; exit 2; }; cmd_restart ;;
+    help | -h | --help) usage ;;
+    *) say "sales-engine: unknown command '$command'" >&2; echo >&2; usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"

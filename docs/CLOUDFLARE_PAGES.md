@@ -28,11 +28,11 @@ Environment variable (Settings → Variables and Secrets, for the Production env
 |---|---|
 | `WSE_API_URL` | The public https address of your engine, for example `https://engine.<your-domain>` (your Cloudflare Tunnel hostname; no path). Optional but recommended. |
 
-With `WSE_API_URL` set, the dashboard already knows where your engine is and only asks for the **access key** (the engine's `API_TOKEN`) the first time you open it on a device. Without it, the dashboard shows a "Your engine isn't connected yet" screen that asks for the engine's address too. That screen is what you see when the engine is not running, not reachable from your browser, or not set up yet: it explains each case, offers the start commands to copy, and its *Test connection* button says exactly what failed (engine unreachable, this site missing from `CORS_ORIGINS`, or a wrong access key). The variable is not a secret: the address ends up in the public `config.json`, never the key.
+With `WSE_API_URL` set, the dashboard already knows where your engine is and only asks for a **pairing code** the first time you open it on a device. Without it, the connect screen asks for the engine's address too (it remembers the last address used in that browser). That screen is also what you see when the engine is not running, not reachable from your browser, or not set up yet: its *Connect* button says exactly what failed (engine unreachable, this site missing from `CORS_ORIGINS`, a wrong, used or expired code) and *No engine running yet?* points to the two ways to start one. The variable is not a secret: the address ends up in the public `config.json`, never a key.
 
 `npm run build` runs `scripts/build-pages.mjs`. It has no dependencies and needs no network. It copies the UI from `api/static/` to `dist/` (`index.html` at the root, the stylesheet, scripts and icon under `/static/`, the same paths FastAPI serves) and writes `config.json` (`{"api_url": "<WSE_API_URL>"}`, or `""` when the variable is unset or not a valid https origin; served with `Cache-Control: no-cache`), `_headers`, a disallow-all `robots.txt` and a real `404.html`. When the engine serves the dashboard itself (`http://127.0.0.1:8000/`), its own `GET /config.json` answers `{"api_url": ""}` and the dashboard talks to that same origin, with no form at all when the API has no token. It fails closed: a file in `api/static/` outside its allowlist, a missing file or symlink, an external resource, an inline script or style, an HTML-parsing sink in the scripts, or anything that looks like a secret stops the deployment before `dist/` is written. `test_pages_build.py` runs the real build in a temporary copy.
 
-The published UI is code only. It holds no data and no credentials (at most your engine's address, from `WSE_API_URL`): every number it shows comes from your API, and it does nothing until you give it the access key. `_headers` sends `X-Robots-Tag: noindex` (Cloudflare adds it to preview deployments only, not to the production `*.pages.dev` address), `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a Content-Security-Policy that allows scripts and styles from the UI's own origin only; `connect-src` allows any http(s) address because your API may be on localhost or a tunnel host.
+The published UI is code only. It holds no data and no credentials (at most your engine's address, from `WSE_API_URL`): every number it shows comes from your API, and it does nothing until you connect it with a pairing code. `_headers` sends `X-Robots-Tag: noindex` (Cloudflare adds it to preview deployments only, not to the production `*.pages.dev` address), `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a Content-Security-Policy that allows scripts and styles from the UI's own origin only; `connect-src` allows any http(s) address because your API may be on localhost or a tunnel host.
 
 Optional tuning:
 
@@ -41,19 +41,69 @@ Optional tuning:
 
 Every commit gets a **Cloudflare Pages** check on GitHub with a link to its build log.
 
-### Connecting the hosted UI to your API safely
+### Connecting the hosted UI to your engine
 
-1. **Set a token.** In the API's `.env`, set `API_TOKEN` to a long random value (`python -c "import secrets; print(secrets.token_urlsafe(32))"`). Every `/api/*` route except `GET /api/health` and the signed webhooks then requires `Authorization: Bearer <API_TOKEN>`; the comparison is constant-time. Without a token the API serves loopback clients only.
-2. **Allow the UI's origin.** Set `CORS_ORIGINS=https://<project>.pages.dev` (exact origins, comma-separated, no trailing slash; add your custom domain if the project has one). Other origins get no CORS headers, so browsers refuse to let their pages read the API. Restart the API after changing `.env`.
-3. **Make the API reachable from the browser**, in one of two ways:
-   * **Same computer**: the UI calls `http://127.0.0.1:8000` directly. Browsers treat loopback addresses as potentially trustworthy ([MDN](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts)), so an https page may call them, and Chrome 142 and later show a one-time *local network access* permission prompt for the `pages.dev` site ([Chrome's announcement](https://developer.chrome.com/blog/local-network-access)); allow it. For allowed origins the API also answers the older Private Network Access preflight with `Access-Control-Allow-Private-Network: true`. If your browser still blocks the request, use the tunnel below.
-   * **Any computer**: publish the API through a [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/get-started/) at a hostname such as `https://api.<your-domain>`, and set `PUBLIC_BASE_URL` to the same address so claim, unsubscribe and webhook links work for prospects and providers. Without `API_TOKEN` the API refuses tunneled `/api` requests (403): besides a loopback peer it requires a loopback `Host` header and no proxy forwarding headers. **Never weaken that by rewriting the Host header in the tunnel; set `API_TOKEN`.** [Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) (`trycloudflare.com`) are for testing only.
-4. **Preset the address (recommended).** Set `WSE_API_URL` to the engine's public address in the Pages project (see the table above) and redeploy: the dashboard then asks only for the access key.
-5. **Connect.** Open the Pages address and enter the access key (and the engine's address, when `WSE_API_URL` is not set). *Remember on this device* is ticked by default: the address and key are then kept in the browser's local storage, so anyone with access to that browser profile can read the key; untick it on a shared computer to keep them only until the tab is closed (session storage). Rotate the key by changing `API_TOKEN` and restarting the API.
+**Engine on a server (recommended).** Install it with [DEPLOY_VPS.md](DEPLOY_VPS.md), then:
+
+1. **Allow the UI's origin** on the engine: `CORS_ORIGINS=https://<project>.pages.dev` in its `.env` (exact origins,
+   comma-separated, no trailing slash; add your custom domain if the project has one), then
+   `sudo sales-engine restart`. Other origins get no CORS headers, so browsers refuse to let their pages read the API.
+2. **Preset the address**: set `WSE_API_URL` to the engine's https address in the Pages project (see the table above)
+   and redeploy.
+3. **Connect**: run `sudo sales-engine pair` on the server (or use **System > Connect another device** in a dashboard
+   that is already connected), open the Pages address and enter the code. `sales-engine pair` also prints a ready
+   link per https origin in `CORS_ORIGINS` (`https://<project>.pages.dev/#/connect?engine=...&code=...`). A link never
+   connects on its own: the dashboard asks first, because a code from someone else could connect you to their engine.
+
+**Engine on this Windows PC.** Start it with the dashboard's address allowed, in a Command Prompt or PowerShell
+window opened in the engine folder (in File Explorer, right-click the folder and choose **Open in Terminal**):
+
+```
+.\"Start Sales Engine.cmd" -AllowDashboard https://<project>.pages.dev
+```
+
+It adds the address to `CORS_ORIGINS` in `.env` (keeping the others) and starts the engine on `http://localhost:8000`.
+Enter that address on the hosted dashboard; no code or key is needed, because the request comes from the same PC.
+Browsers treat loopback addresses as potentially trustworthy ([MDN](https://developer.mozilla.org/en-US/docs/Web/Security/Defenses/Secure_Contexts)),
+so an https page may call them, and Chrome 142 and later show a one-time *local network access* permission prompt for
+the `pages.dev` site ([Chrome's announcement](https://developer.chrome.com/blog/local-network-access)); allow it. For
+allowed origins the API also answers the older Private Network Access preflight with
+`Access-Control-Allow-Private-Network: true`. Simpler still: the engine serves the same dashboard itself at
+http://localhost:8000.
+
+**Your phone and an engine on your PC (tunnel).** Your phone cannot reach `localhost` on your computer. A free
+Cloudflare quick tunnel gives the engine a temporary https address:
+
+1. Keep the engine's window open. Open a second Command Prompt or PowerShell window and install the tunnel program
+   once: `winget install --id Cloudflare.cloudflared`. Close that window when it has finished (Windows only finds a
+   newly installed program in windows opened afterwards).
+2. In a new window, run `cloudflared tunnel --url http://localhost:8000` and keep it open. It prints an address
+   ending in `trycloudflare.com`.
+3. On the PC's dashboard, open **System > Connect another device**. On the phone, open the `trycloudflare.com`
+   address (the engine serves the dashboard there) and enter the code.
+
+The address changes every time the tunnel starts; enter the new one after a restart. Requests through a tunnel never
+count as "this PC": without a paired device's key (or `API_TOKEN`) the API refuses them, because it also checks for a
+loopback `Host` header and the absence of proxy forwarding headers. **Never weaken that by rewriting the Host header in
+the tunnel.** [Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) are for testing
+only; for a permanent address use a [named Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/get-started/)
+with your own hostname (set `PUBLIC_BASE_URL` to it so claim, unsubscribe and webhook links work) or, better, a server.
+
+**Keys and devices.** A pairing code (8 characters, shown as `XXXX-XXXX`) is valid 15 minutes (the CLI accepts
+`--minutes` 1 to 60) and works once; after 5 wrong codes from one address (an IPv6 address counts as its /64), or 1000 in total, within 15
+minutes, pairing pauses for new devices (devices that are already signed in are never locked out). Redeeming a code gives that browser its own **device key**: every `/api/*` route except `GET /api/health`,
+`POST /api/pair` and the signed webhooks requires `Authorization: Bearer <device key or API_TOKEN>`, compared in
+constant time. No page ever displays a key. *Remember on this device* (ticked by default) keeps the engine address
+and the device key in the browser's local storage, so anyone with access to that browser profile can use it; untick
+it on a shared computer to keep them only until the tab is closed (session storage). Revoke a device on
+**System > Devices**; it is refused at once. The master key `API_TOKEN` (created by the server installer, never
+printed) still works in the connect screen's field as an advanced fallback, for example for an engine version
+without pairing; a browser connected with it can switch to its own device key from the System page. Rotate it by
+changing `API_TOKEN` and restarting the engine.
 
 Once connected, everything else is managed from the dashboard, with no terminal: business details, email sender, search and payment keys, alerts and the safety switches (Setup, All settings; secrets are encrypted at rest and never shown again), the autopilot, approvals, replies and calls. Only `DATABASE_URL`, `REDIS_URL`, `API_TOKEN`, `CORS_ORIGINS` and `SECRET_KEY` stay in the engine's `.env`, because a wrong value could lock you out of the dashboard.
 
-What stays public on the API even with a token, because prospects and providers must reach it: the UI itself (`/`, `/static/*`), previews (`/preview/{slug}/`), claim pages (`/claim/{slug}`), unsubscribe links (`/u/{token}`), `GET /api/health`, and the webhooks `POST /api/webhooks/reply` and `POST /api/webhooks/stripe`, which verify their own signatures (`REPLY_WEBHOOK_SECRET`, `STRIPE_WEBHOOK_SECRET`). If you add Cloudflare Access in front of the API hostname, exclude those paths, or prospects will hit a login page.
+What stays public on the API even with a token, because prospects and providers must reach it: the UI itself (`/`, `/static/*`), previews (`/preview/{slug}/`), claim pages (`/claim/{slug}`), unsubscribe links (`/u/{token}`), `GET /api/health`, `POST /api/pair` (a valid code is the credential; failures are rate limited), and the webhooks `POST /api/webhooks/reply` and `POST /api/webhooks/stripe`, which verify their own signatures (`REPLY_WEBHOOK_SECRET`, `STRIPE_WEBHOOK_SECRET`). If you add Cloudflare Access in front of the API hostname, exclude those paths, or prospects will hit a login page.
 
 ## 2. Campaign-app previews: Worker + KV
 
