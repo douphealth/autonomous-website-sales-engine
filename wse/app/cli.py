@@ -4,6 +4,15 @@
                                    [--pitch dry_run] [--timeout SECONDS]
     python -m wse.app.cli status <campaign_id>
     python -m wse.app.cli professions
+    python -m wse.app.cli pair [--minutes N] [--json]
+
+``pair`` makes a single-use pairing code (valid 15 minutes by default, 1 to 60) for connecting a browser or phone
+to this engine, and prints it with ready links to the connect screen: the engine's own dashboard when
+PUBLIC_BASE_URL is https or this machine, and each https dashboard in CORS_ORIGINS (with ``engine=`` set). The links
+come from the server's environment (.env) only, never from a PUBLIC_BASE_URL saved on the dashboard: any paired
+device can change dashboard settings, and a link the server prints must not send a fresh code somewhere else. When
+the dashboard value differs, ``pair`` says so instead (``--json`` adds ``dashboard_public_base_url_ignored``). It
+never prints API_TOKEN; the paired device gets its own key. ``--json`` prints ``{"code", "expires_at", "links"}``.
 
 ``campaign`` creates a campaign and starts its pipeline. With ``REDIS_URL`` the job goes to the ARQ worker
 (``python -m wse.app.worker``) and ``--wait`` follows it; without Redis the pipeline runs in this process, which
@@ -22,16 +31,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import ipaddress
 import json
 import sys
 import time
 from collections.abc import Callable, Sequence
+from datetime import timedelta
 from typing import Any
+from urllib.parse import quote, urlsplit
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from . import db, professions
+from .devices import DEFAULT_TTL, MAX_TTL, MIN_TTL, create_pairing_code
 from .models import Campaign, CampaignStatus
 from .outreach.pitch import pitch_campaign
 from .pipeline import (
@@ -44,7 +58,8 @@ from .pipeline import (
     get_deps,
 )
 from .queue import ArqQueue, InProcessQueue, JobQueue, autodiscover
-from .settings import Settings, get_settings
+from .settings import Settings, get_settings, normalize_origin
+from .settings_store import effective_settings
 from .taxonomy import SOURCES
 
 Out = Callable[[str], Any]
@@ -87,7 +102,95 @@ def build_parser() -> argparse.ArgumentParser:
     status = sub.add_parser("status", help="print a campaign's funnel")
     status.add_argument("campaign_id")
     sub.add_parser("professions", help="list the professions a campaign can target")
+    pair = sub.add_parser("pair", help="make a one-time code that connects a browser or phone to this engine")
+    pair.add_argument("--minutes", type=_pair_minutes, default=int(DEFAULT_TTL.total_seconds() // 60),
+                      help="how long the code stays valid (1 to 60 minutes, default 15)")
+    pair.add_argument("--json", action="store_true", help="print JSON: code, expires_at, links")
     return parser
+
+
+def _pair_minutes(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a whole number of minutes") from None
+    if not MIN_TTL <= timedelta(minutes=value) <= MAX_TTL:
+        raise argparse.ArgumentTypeError("must be between 1 and 60")
+    return value
+
+
+def _serves_dashboard_safely(url: str) -> bool:
+    """https, or plain http on this machine (a browser treats loopback as secure)."""
+    parts = urlsplit(url)
+    if parts.scheme == "https":
+        return True
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "http" or not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def pairing_links(settings: Settings, code: str) -> list[str]:
+    """Connect-screen links for ``code``: the engine's own dashboard (PUBLIC_BASE_URL), then each https dashboard
+    in CORS_ORIGINS pointed at this engine. None when PUBLIC_BASE_URL is plain http on another machine (an https
+    page cannot call it, and the code would cross the network in clear)."""
+    base = settings.public_base_url.rstrip("/")
+    if not _serves_dashboard_safely(base):
+        return []
+    links = [f"{base}/#/connect?code={code}"]
+    own = normalize_origin(base)
+    engine = quote(base, safe="")
+    for origin in settings.cors_origins:
+        if origin.startswith("https://") and origin != own:
+            links.append(f"{origin}/#/connect?engine={engine}&code={code}")
+    return links
+
+
+async def _ignored_dashboard_base_url(session_factory: async_sessionmaker[AsyncSession], settings: Settings
+                                      ) -> str | None:
+    """A PUBLIC_BASE_URL saved on the dashboard that differs from the environment's, else None. Pairing links never
+    use it (any paired device may edit dashboard settings); ``pair`` only reports it, so a change nobody made is
+    noticed and a dashboard-only address explains why a link is missing."""
+    dashboard = (await effective_settings(session_factory, settings)).public_base_url.rstrip("/")
+    return dashboard if dashboard != settings.public_base_url.rstrip("/") else None
+
+
+async def _pair(args: argparse.Namespace, settings: Settings, session_factory: async_sessionmaker[AsyncSession],
+                out: Out) -> int:
+    try:
+        async with session_factory() as session:
+            issued = await create_pairing_code(session, created_by="cli", ttl=timedelta(minutes=args.minutes))
+    except SQLAlchemyError as exc:
+        out(f"error: could not create a pairing code ({type(exc).__name__}). Is the database up to date? "
+            "Run: alembic upgrade head")
+        return 1
+    links = pairing_links(settings, issued.code)  # the environment only: see the module docstring
+    ignored = await _ignored_dashboard_base_url(session_factory, settings)
+    if args.json:
+        doc: dict[str, Any] = {"code": issued.code, "expires_at": issued.expires_at.isoformat(), "links": links}
+        if ignored is not None:
+            doc["dashboard_public_base_url_ignored"] = ignored
+        out(json.dumps(doc))
+        return 0
+    minutes = args.minutes
+    out(f"Pairing code: {issued.code} (valid {minutes} minute{'s' if minutes != 1 else ''}, works once)")
+    out("Enter it on your dashboard's connect screen.")
+    if links:
+        out("Or open one of these links on the device you want to connect:")
+        for link in links:
+            out(f"  {link}")
+    else:
+        out("(Set PUBLIC_BASE_URL in the server's .env to this engine's https address to get a ready link as well.)")
+    if ignored is not None:
+        out(f"Note: PUBLIC_BASE_URL was changed on the dashboard to {ignored}. Pairing links use only the "
+            f"server's own setting ({settings.public_base_url.rstrip('/')}). If you did not make that change, "
+            "clear it in Settings and revoke any device you do not recognise (System > Devices).")
+    return 0
 
 
 def join_option_values(argv: Sequence[str], options: Sequence[str] = ("--region",)) -> list[str]:
@@ -267,6 +370,8 @@ async def run_cli(argv: Sequence[str] | None = None, *, out: Out = emit, setting
     factory = db.session_factory(engine=engine)
     try:
         await ensure_schema(s, engine=engine)
+        if args.command == "pair":
+            return await _pair(args, s, factory, out)
         if args.command == "status":
             snapshot = await _snapshot(factory, args.campaign_id)
             if snapshot is None:

@@ -1,7 +1,8 @@
 """ASGI middleware: CORS with Private Network Access, baseline security headers, and access-log redaction.
 
 CORS: only origins listed in ``CORS_ORIGINS`` (exact match) get ``Access-Control-Allow-Origin``. Preflights allow
-the methods GET, POST, PATCH, OPTIONS and the headers Authorization and Content-Type, and answer a Private Network
+the methods GET, POST, PATCH, DELETE (revoking a device), OPTIONS and the headers Authorization and Content-Type,
+and answer a Private Network
 Access request (``Access-Control-Request-Private-Network: true``) with ``Access-Control-Allow-Private-Network:
 true``, so a UI on ``https://<project>.pages.dev`` can call an API on localhost
 (https://wicg.github.io/private-network-access/#headers, https://fetch.spec.whatwg.org/#http-cors-protocol).
@@ -18,7 +19,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from wse.app.settings import normalize_origin
 
-ALLOWED_METHODS = ("GET", "POST", "PATCH", "OPTIONS")
+ALLOWED_METHODS = ("GET", "POST", "PATCH", "DELETE", "OPTIONS")
 ALLOWED_HEADERS = ("Authorization", "Content-Type")
 #: Request headers browsers may always send (CORS-safelisted); allowed in preflights without listing.
 SAFELISTED = frozenset({"accept", "accept-language", "content-language", "content-type"})

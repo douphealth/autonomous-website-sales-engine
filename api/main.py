@@ -5,10 +5,11 @@
   ``python -m wse.app.worker`` runs the jobs and the scheduler.
 * A local SQLite database is migrated to the Alembic head at startup; PostgreSQL is migrated by the operator
   (``alembic upgrade head``, the compose ``migrate`` service).
-* ``/api/*`` needs ``Authorization: Bearer <API_TOKEN>`` when ``API_TOKEN`` is set, and is loopback-only when it is
-  not (see :mod:`api.auth`); ``GET /api/health`` and the signed webhooks are public, as are the UI shell
-  (``/``, ``/static``), previews (``/preview/{slug}``), the claim redirect (``/claim/{slug}``) and unsubscribe
-  links (``/u/{token}``).
+* ``/api/*`` needs ``Authorization: Bearer <API_TOKEN>`` (or a paired device's own ``wsed_`` key) when
+  ``API_TOKEN`` is set, and is loopback-only (or a device key) when it is not (see :mod:`api.auth`);
+  ``GET /api/health``, ``POST /api/pair`` (a single-use pairing code, failures rate-limited per client and in
+  total) and the signed webhooks are public, as are the UI shell (``/``, ``/static``), previews
+  (``/preview/{slug}``), the claim redirect (``/claim/{slug}``) and unsubscribe links (``/u/{token}``).
 * CORS (with Private Network Access) only for origins in ``CORS_ORIGINS``. Request bodies are limited to 1 MiB.
 * Settings are the environment's with the owner's dashboard values on top (:mod:`wse.app.settings_store`): the
   lifespan loads them, every request re-reads them when they are older than two seconds, and ``PATCH /api/settings``
@@ -62,7 +63,7 @@ from .middleware import (
     install_access_log_redaction,
 )
 from .routes import autopilot as autopilot_routes
-from .routes import campaigns, leads, messages, public, system, webhooks
+from .routes import campaigns, devices, leads, messages, public, system, webhooks
 from .routes import settings as settings_routes
 
 try:  # the insights routes (overview, activity, attention, cross-campaign leads and messages, revenue)
@@ -265,6 +266,8 @@ def create_app(
     app.add_middleware(CorsMiddleware)  # outermost: preflights are answered before anything else
     app.include_router(system.public)
     app.include_router(system.router)
+    app.include_router(devices.public)  # the pairing limiter and device-key cache live on AppState
+    app.include_router(devices.router)
     app.include_router(webhooks.router)
     app.include_router(campaigns.router)
     app.include_router(leads.router)

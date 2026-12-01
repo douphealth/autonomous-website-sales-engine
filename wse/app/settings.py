@@ -10,6 +10,7 @@ database and are layered on top of these (see :mod:`wse.app.settings_store`).
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 from collections.abc import Mapping
@@ -138,6 +139,9 @@ class Settings:
     # API (Phase 6): bearer token for /api/* (unset: loopback clients only), exact CORS origins, scheduler tick.
     api_token: str | None = _secret()
     cors_origins: tuple[str, ...] = ()
+    #: Phase 8: reverse proxies (IP addresses or networks, normalized like "10.0.0.0/8") whose X-Forwarded-For is
+    #: believed when they are the TCP peer (the pairing limiter's client address; never the loopback rule).
+    trusted_proxies: tuple[str, ...] = ()
     scheduler_interval_s: float = 60.0
     # Phase 7: the owner's alert channel (a JSON POST per event; a secret, like any webhook URL) and the key that
     # encrypts secrets saved from the dashboard (unset: a key file in the data directory).
@@ -219,6 +223,7 @@ class Settings:
             operator_sender_name=r.opt("OPERATOR_SENDER_NAME"),
             api_token=check_api_token(r.opt("API_TOKEN")),
             cors_origins=r.origins("CORS_ORIGINS"),
+            trusted_proxies=r.networks("TRUSTED_PROXIES"),
             scheduler_interval_s=r.number("SCHEDULER_INTERVAL_S", 60.0, minimum=0.05),
             # Not format-checked here (a bad value only disables alerts, and the error must never echo it); the
             # dashboard refuses anything but an http(s) URL.
@@ -424,6 +429,26 @@ class _Reader:
                                  f"(no wildcard, path or query), got {item!r}")
             if origin not in out:
                 out.append(origin)
+        return tuple(out)
+
+    def networks(self, name: str) -> tuple[str, ...]:
+        """Comma-separated IP addresses or CIDR networks, normalized (``127.0.0.1`` -> ``127.0.0.1/32``, host bits
+        dropped); empty when unset."""
+        raw = self.opt(name)
+        if raw is None:
+            return ()
+        out: list[str] = []
+        for part in raw.split(","):
+            item = part.strip()
+            if not item:
+                continue
+            try:
+                network = str(ipaddress.ip_network(item, strict=False))
+            except ValueError:
+                raise ValueError(f"{name} must list IP addresses or networks such as 10.0.0.0/8 or 127.0.0.1, "
+                                 f"got {item!r}") from None
+            if network not in out:
+                out.append(network)
         return tuple(out)
 
 

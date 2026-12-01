@@ -11,6 +11,7 @@ import httpx
 from fastapi import HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from wse.app.devices import DeviceKeys, PairingLimiter
 from wse.app.models import Channel
 from wse.app.outreach.channels import OutreachChannel
 from wse.app.pipeline import PipelineDeps
@@ -49,6 +50,10 @@ class AppState:
     shutdown: asyncio.Event = field(default_factory=asyncio.Event)
     extras: dict[str, Any] = field(default_factory=dict)
     store: SettingsStore | None = None
+    #: Device-key lookups for :func:`api.auth.require_api` (short cache; revocations here apply at once).
+    devices: DeviceKeys = field(default_factory=DeviceKeys)
+    #: Failed ``POST /api/pair`` attempts per client address and in total (in memory, this process only).
+    pair_limiter: PairingLimiter = field(default_factory=PairingLimiter)
 
     @property
     def settings(self) -> Settings:

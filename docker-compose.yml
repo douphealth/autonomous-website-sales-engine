@@ -2,7 +2,8 @@
 #
 #   cp .env.example .env        # then set API_TOKEN and POSTGRES_PASSWORD (see .env.example)
 #   docker compose up -d --build
-#   open http://127.0.0.1:8000  # paste API_TOKEN into the UI when it asks
+#   docker compose exec api python -m wse.app.cli pair    # prints a one-time pairing code
+#   open http://127.0.0.1:8000  # enter that code on the connect screen (the browser gets its own key)
 #
 # The API is published on 127.0.0.1 only. PostgreSQL and Redis are reachable only on the internal
 # compose network (no published ports; Redis has no password and must never be exposed).
@@ -82,6 +83,9 @@ services:
     environment:
       <<: *app-env
       API_TOKEN: ${API_TOKEN:?set API_TOKEN in .env}
+      # Only host processes reach the published port (127.0.0.1) and they arrive from the Docker bridge, so a
+      # local proxy or tunnel there may name the real client in X-Forwarded-For (pairing rate limit only).
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:

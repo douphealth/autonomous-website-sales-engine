@@ -53,7 +53,8 @@ def _backend(settings: Settings) -> str:
 
 @public.get("/api/health", response_model=HealthOut, tags=["system"])
 async def health(request: Request) -> JSONResponse:
-    """Liveness for load balancers and Docker: ``ok`` is true when the database answers."""
+    """Liveness for load balancers and Docker: ``ok`` is true when the database answers. ``pairing`` tells the
+    dashboard that this engine accepts pairing codes (older engines lack it)."""
     state = getattr(request.app.state, "wse", None)
     if not isinstance(state, AppState):
         body = HealthOut(ok=False, db="unknown", queue="none", dry_run=True, version=__version__)
