@@ -1,0 +1,18 @@
+# HTTPS front door for the engine. SITE_ADDRESS is a hostname that points at this server, for example
+# 203-0-113-7.sslip.io (free, no domain needed) or engine.example.com. Caddy obtains and renews the
+# certificate automatically (ports 80 and 443 must be reachable).
+{$SITE_ADDRESS} {
+	encode zstd gzip
+
+	request_body {
+		max_size 2MB
+	}
+
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000"
+	}
+
+	# The engine streams campaign progress (text/event-stream); Caddy flushes it immediately.
+	reverse_proxy engine:8000
+}

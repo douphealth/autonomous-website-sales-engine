@@ -43,14 +43,10 @@ def open_index(path=None):
     else:
         if os.environ.get("GITHUB_ACTIONS","").lower()=="true":
             raise RuntimeError("Persistent raw evidence index forbidden in CI")
+        from wse.privacy import private_file
         path = Path(path).expanduser()
-        path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
-        fd = os.open(path,os.O_CREAT|os.O_RDWR|getattr(os,"O_NOFOLLOW",0),0o600)
-        try:
-            if os.fstat(fd).st_mode & 0o077:
-                raise PermissionError("Evidence database must be private (0600)")
-        finally:
-            os.close(fd)
+        # Portable owner-only permissions: mode 0600 on POSIX, user-only ACL on Windows.
+        private_file(path)
         db = sqlite3.connect(path)
     db.row_factory = sqlite3.Row
     db.executescript(SCHEMA)

@@ -1,0 +1,12 @@
+{% extends "base.html.j2" %}
+{#- Auto repair: book-a-visit call CTA, service categories, hours up front. -#}
+{% block main %}
+{%- import "_macros.html.j2" as m with context -%}
+{{ m.hero(biz, copy, cta) }}
+{{ m.services(copy.services, services_heading, services_intro, services_note, 'car') }}
+{{ m.hours(biz, 'soft') }}
+{{ m.facts(biz) }}
+{{ m.about(biz, copy) }}
+{{ m.faq(copy) }}
+{{ m.contact(biz, contact_heading) }}
+{% endblock %}

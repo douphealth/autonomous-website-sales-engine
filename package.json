@@ -2,7 +2,7 @@
   "name": "autonomous-website-sales-engine",
   "version": "0.0.0",
   "private": true,
-  "description": "Cloudflare Pages build for the Git-connected project. Publishes only the static noindex site-shell; preview sites are deployed separately by Direct Upload (docs/CLOUDFLARE_PAGES.md).",
+  "description": "Cloudflare Pages build for the Git-connected project. Publishes only the static control-plane UI (api/static) with noindex and strict CSP headers; it talks to an API you run yourself. Preview sites are deployed separately by Direct Upload (docs/CLOUDFLARE_PAGES.md).",
   "license": "UNLICENSED",
   "scripts": {
     "build": "node scripts/build-pages.mjs"

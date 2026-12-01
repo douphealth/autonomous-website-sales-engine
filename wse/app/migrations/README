@@ -1,0 +1,2 @@
+Alembic migrations for the campaign app (async env; URL from DATABASE_URL via wse.app.settings).
+Revisions must stay portable between PostgreSQL and SQLite (batch mode is enabled for SQLite).

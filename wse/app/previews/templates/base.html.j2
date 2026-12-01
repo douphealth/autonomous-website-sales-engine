@@ -1,0 +1,66 @@
+{%- import "_macros.html.j2" as m with context -%}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ page.title }}</title>
+<meta name="description" content="{{ page.description }}">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<link rel="canonical" href="{{ page.canonical }}">
+<meta name="theme-color" content="{{ palette.brand }}">
+<meta name="referrer" content="no-referrer">
+<meta property="og:title" content="{{ page.title }}">
+<meta property="og:description" content="{{ page.description }}">
+<meta property="og:type" content="website">
+<link rel="icon" href="{{ favicon }}">
+<style>:root{--brand:{{ palette.brand }};--brand-dark:{{ palette.brand_dark }};--accent:{{ palette.accent }};--accent-ink:{{ palette.accent_ink }}}{{ css }}</style>
+<script type="application/ld+json">{{ jsonld }}</script>
+</head>
+<body class="bg-white pb-20 font-sans text-base leading-relaxed text-ink antialiased md:pb-0">
+<a class="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-60 focus:rounded-md focus:bg-white focus:px-4 focus:py-2 focus:font-bold focus:text-ink" href="#main">Skip to content</a>
+<aside id="claim-bar" aria-label="Preview notice" class="sticky top-0 z-50 bg-ink text-white shadow-md">
+  <div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2 text-sm sm:text-base">
+    <p>Free preview made for <strong>{{ biz.name }}</strong>.</p>
+    <a class="inline-flex min-h-10 items-center rounded-full bg-accent px-4 py-1.5 font-bold text-accent-ink hover:brightness-95" href="{{ claim_url }}" rel="noopener">Claim this website</a>
+  </div>
+</aside>
+<header class="border-b border-line bg-white">
+  <div class="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-4">
+    <a class="min-w-0 text-lg leading-tight font-extrabold break-words text-ink no-underline" href="#top">{{ biz.name }}<span class="block text-sm font-semibold text-muted">{{ biz.label }}{% if biz.city %} &middot; {{ biz.city }}{% endif %}</span></a>
+    <nav aria-label="Main" class="hidden md:block">
+      <ul class="flex gap-6 font-semibold" role="list">
+        {% for href, label in nav %}
+        <li><a class="text-ink hover:text-brand" href="{{ href }}">{{ label }}</a></li>
+        {% endfor %}
+      </ul>
+    </nav>
+    {% if biz.tel_href %}
+    <a class="hidden shrink-0 items-center gap-2 rounded-full bg-brand px-4 py-2 font-bold text-white hover:bg-brand-dark sm:inline-flex" href="{{ biz.tel_href }}">{{ m.icon('phone', 'size-5') }}<span>{{ biz.phone_display }}</span></a>
+    {% endif %}
+  </div>
+</header>
+<main id="main">
+{% block main %}{% endblock %}
+</main>
+<footer class="bg-ink text-white">
+  <div class="mx-auto grid max-w-6xl gap-6 px-4 py-10 sm:grid-cols-2">
+    <div>
+      <p class="text-lg font-bold">{{ biz.name }}</p>
+      <p class="mt-1">{{ biz.label }}{% if biz.place %} &middot; {{ biz.place }}{% endif %}</p>
+      {% if biz.address_line %}<p class="mt-1">{{ biz.address_line }}</p>{% endif %}
+      {% if biz.tel_href %}<p class="mt-1"><a class="font-semibold text-white underline underline-offset-4" href="{{ biz.tel_href }}">{{ biz.phone_display }}</a></p>{% endif %}
+    </div>
+    <div class="text-sm sm:text-right">
+      <p>Business details on this preview come from public listing information. {{ biz.name }} checks and confirms every detail before the site goes live.</p>
+      {% if biz.data_credits %}<p class="mt-2">Listing data: {{ biz.data_credits | join('; ') }}.</p>{% endif %}
+    </div>
+  </div>
+</footer>
+{% if biz.tel_href %}
+<div class="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-white p-3 md:hidden">
+  <a class="flex min-h-12 w-full items-center justify-center gap-2 rounded-full bg-brand px-4 py-3 font-bold text-white" href="{{ biz.tel_href }}">{{ m.icon('phone', 'size-5') }}{{ cta.bar }}</a>
+</div>
+{% endif %}
+</body>
+</html>

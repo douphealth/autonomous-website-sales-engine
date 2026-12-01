@@ -1,0 +1,17 @@
+{
+  "name": "wse-preview-tailwind",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Build-time Tailwind CSS compiler for the preview templates. The compiled, minified CSS (../static/preview.css) is committed and inlined into every preview page; nothing here runs at request time.",
+  "license": "UNLICENSED",
+  "scripts": {
+    "build": "tailwindcss --input ./input.css --output ../static/preview.css --minify"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "4.3.5",
+    "tailwindcss": "4.3.5"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,0 +1,13 @@
+{% extends "base.html.j2" %}
+{#- Restaurants: hours and location first, an empty menu block (no invented dishes or prices),
+    and a call-ahead CTA. -#}
+{% block main %}
+{%- import "_macros.html.j2" as m with context -%}
+{{ m.hero(biz, copy, cta) }}
+{{ m.hours(biz, 'white') }}
+{{ m.menu_placeholder(biz) }}
+{{ m.location(biz) }}
+{{ m.about(biz, copy) }}
+{{ m.faq(copy) }}
+{{ m.contact(biz, contact_heading) }}
+{% endblock %}

@@ -1,0 +1,168 @@
+"""Public pages: the web UI shell, hosted previews, the claim redirect and unsubscribe links (no token needed)."""
+from __future__ import annotations
+
+import logging
+import mimetypes
+from datetime import UTC
+from typing import Any
+
+from fastapi import APIRouter
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+
+from wse.app.models import BusinessLead, ConversionEvent, ConversionKind, utcnow
+from wse.app.outreach.errors import ChannelError, ConfigError
+from wse.app.outreach.inbound import unsubscribe
+from wse.app.outreach.payments import client_reference, create_checkout, payment_link_url
+from wse.app.outreach.tokens import verify_unsubscribe_token
+from wse.app.previews.suppression import suppression_kind
+from wse.app.settings import Settings
+from wse.app.states import LeadState
+
+from .. import pages
+from ..serialize import SCREENSHOT_NAMES, latest_previews, screenshot_file
+from . import SessionDep, StateDep
+
+log = logging.getLogger("api.public")
+router = APIRouter(include_in_schema=False)
+
+#: The control plane's policy, the same as the Cloudflare Pages build sends (scripts/build-pages.mjs): only its own
+#: scripts and styles; images, API calls and preview frames may also come from the operator's API on another host
+#: (localhost or a tunnel); no plugins, no <base>, never framed.
+UI_CSP = "; ".join((
+    "default-src 'self'", "script-src 'self'", "style-src 'self'", "img-src 'self' data: http: https:",
+    "connect-src 'self' http: https:", "frame-src 'self' http: https:", "object-src 'none'", "base-uri 'none'",
+    "frame-ancestors 'none'"))
+UI_HEADERS = {"Content-Security-Policy": UI_CSP, "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache",
+              "X-Frame-Options": "DENY", "Cross-Origin-Opener-Policy": "same-origin",
+              "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=()",
+              "X-Robots-Tag": "noindex, nofollow"}
+REDIRECT_HEADERS = {"Referrer-Policy": "no-referrer", "Cache-Control": "no-store", "X-Robots-Tag": "noindex"}
+
+
+def preview_headers(settings: Settings) -> dict[str, str]:
+    """Previews may not run scripts or load anything external; inline styles and self/data images are fine. Only
+    this app's own pages (and the UI origins in CORS_ORIGINS) may frame them."""
+    ancestors = " ".join(["'self'", *settings.cors_origins])
+    csp = ("default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; "
+           f"base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}")
+    return {"Content-Security-Policy": csp, "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer",
+            "Cache-Control": "no-cache"}
+
+
+@router.get("/", response_class=HTMLResponse)
+async def index(state: StateDep) -> Response:
+    page = state.static_dir / "index.html"
+    if page.is_file():
+        return FileResponse(page, media_type="text/html; charset=utf-8", headers=UI_HEADERS)
+    return pages.ui_fallback()
+
+
+async def _serve_preview(state: Any, session: Any, slug: str, path: str) -> Response:
+    lead = await session.scalar(select(BusinessLead).where(BusinessLead.slug == slug))
+    if lead is None or lead.state == LeadState.DISQUALIFIED:
+        return pages.not_found()
+    preview = (await latest_previews(session, [lead.id])).get(lead.id)
+    if preview is None or await suppression_kind(session, lead) is not None:
+        return pages.not_found()
+    headers = preview_headers(state.settings)
+    name = path.strip("/") or "index.html"
+    if name in SCREENSHOT_NAMES.values():
+        stored = preview.screenshot_desktop if name == SCREENSHOT_NAMES["desktop"] else preview.screenshot_mobile
+        file = screenshot_file(stored, state.extras["data_dir"])
+        if file is None:
+            return pages.not_found()
+        return FileResponse(file, media_type="image/png", headers=headers)
+    content = (preview.files or {}).get(name)
+    if not isinstance(content, str):
+        return pages.not_found()
+    media_type = mimetypes.guess_type(name)[0] or "text/plain"
+    if media_type.startswith("text/") or media_type in ("application/javascript", "application/json"):
+        media_type += "; charset=utf-8"
+    return Response(content, media_type=media_type, headers=headers)
+
+
+@router.get("/preview/{slug}")
+async def preview(slug: str, state: StateDep, session: SessionDep) -> Response:
+    """The latest QA-passed preview of a lead (404 page otherwise)."""
+    return await _serve_preview(state, session, slug, "")
+
+
+@router.get("/preview/{slug}/{path:path}")
+async def preview_file(slug: str, path: str, state: StateDep, session: SessionDep) -> Response:
+    return await _serve_preview(state, session, slug, path)
+
+
+async def _record_claim(session: Any, lead: BusinessLead, target: str) -> None:
+    """One CHECKOUT_STARTED event per lead and UTC day (repeat clicks and link scanners are not counted again)."""
+    day = utcnow().astimezone(UTC).date().isoformat()
+    external_id = f"claim:{lead.id}:{day}"
+    if await session.scalar(select(ConversionEvent.id).where(ConversionEvent.external_id == external_id)):
+        return
+    try:
+        async with session.begin_nested():
+            session.add(ConversionEvent(lead_id=lead.id, campaign_id=lead.campaign_id,
+                                        kind=ConversionKind.CHECKOUT_STARTED, source="claim_page",
+                                        external_id=external_id, payload={"target": target}))
+    except IntegrityError:
+        pass
+
+
+@router.get("/claim/{slug}")
+async def claim(slug: str, state: StateDep, session: SessionDep) -> Response:
+    """Record the click and send the owner to Stripe Checkout (session or payment link) or the booking page."""
+    settings = state.settings
+    lead = await session.scalar(select(BusinessLead).where(BusinessLead.slug == slug))
+    if lead is None or lead.state == LeadState.DISQUALIFIED:
+        return pages.not_found()
+    if lead.state == LeadState.CLOSED:
+        return pages.claim_closed()
+    target: str | None = None
+    kind = "none"
+    if settings.stripe_secret_key:
+        try:
+            result = await create_checkout(session, lead, settings, http=state.http)
+            target, kind = result.url, "stripe"
+        except (ConfigError, ChannelError) as exc:
+            log.warning("claim: checkout session unavailable (%s)", type(exc).__name__)
+    if target is None and settings.stripe_payment_link:
+        try:
+            target, kind = payment_link_url(settings.stripe_payment_link, client_reference(lead)), "payment_link"
+        except ConfigError as exc:
+            log.warning("claim: payment link unusable (%s)", type(exc).__name__)
+    if target is None and settings.cal_booking_url:
+        target, kind = settings.cal_booking_url, "booking"
+    if kind != "stripe":  # create_checkout records its own CHECKOUT_STARTED event for a session
+        await _record_claim(session, lead, kind)
+    await session.commit()
+    if target is None:
+        return pages.claim_unavailable(settings.operator_reply_email)
+    return RedirectResponse(target, status_code=303, headers=REDIRECT_HEADERS)
+
+
+@router.get("/u/{token}")
+async def unsubscribe_page(token: str, state: StateDep) -> Response:
+    """Confirmation page (a GET never unsubscribes: link scanners fetch every link)."""
+    if verify_unsubscribe_token(token, state.settings) is None:
+        return pages.unsubscribe_invalid()
+    return pages.unsubscribe_confirm()
+
+
+@router.post("/u/{token}")
+async def unsubscribe_post(token: str, state: StateDep, session: SessionDep) -> Response:
+    """The confirm button and RFC 8058 one-click (``List-Unsubscribe=One-Click``) both land here."""
+    try:
+        result = await unsubscribe(session, token, state.settings)
+        await session.commit()
+    except Exception as exc:  # never show a trace on a public page
+        await session.rollback()
+        log.error("unsubscribe failed (%s)", type(exc).__name__)
+        return pages.page("Unsubscribe", ["We could not process this right now. Reply \"unsubscribe\" to the "
+                                          "message you received and we will remove you right away."], status=503)
+    if result.status in ("unsubscribed", "already"):
+        return pages.unsubscribe_done()
+    return pages.unsubscribe_invalid()
+
+
+__all__ = ["UI_CSP", "UI_HEADERS", "preview_headers", "router"]
