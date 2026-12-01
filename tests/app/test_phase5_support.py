@@ -22,10 +22,12 @@ from .factories import make_campaign, make_lead
 
 REPLY_SECRET = "fixture-reply-secret"
 STRIPE_SECRET = "whsec_fixture_stripe_secret"
-#: Tuesday 10:00 in New York: inside the weekday send window.
-LIVE_NOW = datetime(2026, 12, 1, 15, 0, tzinfo=UTC)
+#: Tuesday 10:00 in New York: inside the weekday send window. Kept far in the future on purpose: code paths that
+#: default to the real clock (queue scheduled_at, backup names) must stamp rows *before* this instant, or a test
+#: that sends "now=LIVE_NOW" finds nothing due once the wall clock passes it.
+LIVE_NOW = datetime(2037, 12, 1, 15, 0, tzinfo=UTC)
 #: Saturday: outside the send window.
-WEEKEND = datetime(2026, 12, 5, 15, 0, tzinfo=UTC)
+WEEKEND = datetime(2037, 12, 5, 15, 0, tzinfo=UTC)
 OPERATOR_ADDRESS = "100 Example Ave, Exampleville, OH 43215"
 
 
