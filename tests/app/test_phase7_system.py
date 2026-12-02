@@ -346,7 +346,8 @@ async def test_backup_now_and_retention(settings: Settings, session_factory: asy
         result = await backups.backup_now(settings, data_dir=tmp_path, now=LIVE_NOW + timedelta(minutes=n))
         assert result.ok
     files = backups.list_backups(tmp_path)
-    assert len(files) == backups.KEEP and files[-1].name.startswith("app-20261201-151500")
+    newest = (LIVE_NOW + timedelta(minutes=15)).strftime("app-%Y%m%d-%H%M%S")
+    assert len(files) == backups.KEEP and files[-1].name.startswith(newest)
 
 
 async def test_daily_backup_is_claimed_once_a_day(settings: Settings,

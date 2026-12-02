@@ -157,10 +157,21 @@ export function isLoopbackHost(host) {
   return /^127(\.[0-9]{1,3}){3}$/.test(h);
 }
 
+/** True when url is an http(s) address on this computer (see isLoopbackHost). */
+export function isLoopbackUrl(url) {
+  try {
+    return isLoopbackHost(new URL(String(url ?? '')).hostname);
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Normalize what an operator typed as the API address. Returns {url} (origin plus any path
- * prefix, no trailing slash) or {error}. A bare host gets http:// when it is loopback and
- * https:// otherwise.
+ * Normalize what an operator typed or pasted as the API address. Returns {url} (origin plus any
+ * path prefix, no trailing slash) or {error}. A bare host gets http:// when it is loopback and
+ * https:// otherwise. What follows the address in a copied address bar (#/overview, a ?query, a
+ * trailing /index.html) is dropped; when that was a connect link, {url, link} also carries what
+ * parseConnectLink read from it, so the caller can ask before using its code.
  */
 export function normalizeBaseUrl(input) {
   let text = String(input ?? '').trim();
@@ -179,11 +190,13 @@ export function normalizeBaseUrl(input) {
     return { error: 'Use an http:// or https:// address.' };
   }
   if (url.username || url.password) {
-    return { error: 'Do not put credentials in the address; use the API token field.' };
+    return { error: 'Leave out the name and password: put your pairing code or access key in the field below.' };
   }
-  if (url.search || url.hash) return { error: 'Remove the query string or fragment from the address.' };
   if (!url.hostname) return { error: 'That is not a valid address.' };
-  return { url: url.origin + url.pathname.replace(/\/+$/, '') };
+  const out = { url: url.origin + url.pathname.replace(/\/index\.html$/i, '').replace(/\/+$/, '') };
+  const link = url.hash ? parseConnectLink(url.hash) : null;
+  if (link && (link.code || link.engine || link.badEngine)) out.link = link;
+  return out;
 }
 
 /** True for private-network IP literals (RFC 1918, link-local) and .local names. */
@@ -605,81 +618,162 @@ export function corsFixCommand(pageOrigin) {
   return origin ? envSetupCommands({ pageOrigin: origin }).join('; ') : '';
 }
 
-/** The first-run PowerShell commands: install, create .env, save the key and allow this dashboard. */
-export function installCommands({ pageOrigin, key } = {}) {
-  return [
-    'py -3.12 -m venv .venv',
-    '.\\.venv\\Scripts\\python.exe -m pip install -r requirements.txt -r requirements-app.txt',
-    'if (-not (Test-Path .env)) { Copy-Item .env.example .env }',
-    ...envSetupCommands({ pageOrigin, key }),
-  ].join('\n');
+/**
+ * Whether the engine a probe talked to runs on this computer or the local network (a Windows PC
+ * with the start script) rather than on a server: the advice differs (keep its window open, start
+ * it again with Start Sales Engine.cmd) from a server's (sales-engine status, restart). Unknown
+ * counts as local.
+ */
+function isLocalEngine(p) {
+  const host = hostnameOf(p.base || p.pageOrigin);
+  return !host || isLoopbackHost(host) || isPrivateNetworkHost(host);
 }
 
-/** A random access key (base64url, no padding) from the given random bytes. */
-export function accessKeyFromBytes(bytes) {
-  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-  let out = '';
-  for (const b of bytes || []) out += alphabet[Number(b) & 63];
-  return out;
+function hostnameOf(value) {
+  try {
+    return new URL(String(value ?? '')).hostname;
+  } catch {
+    return '';
+  }
+}
+
+// Servers set up before the sales-engine command existed get it (and the engine update) from the
+// installer, which updates itself first. The old installer stops unless it runs as root.
+export const UPDATE_COMMAND = 'sudo bash /opt/sales-engine/deploy/vps/install.sh';
+const MISSING_COMMAND = ` If that command is not found, run ${UPDATE_COMMAND} once first.`;
+
+/** An engine whose health check answered without "pairing" is older than pairing codes. */
+export function isOldEngine(probe) {
+  const health = probe && typeof probe === 'object' ? probe.health : null;
+  return Boolean(health && typeof health === 'object' && health.pairing !== true);
+}
+
+function updateAdvice(local) {
+  return local
+    ? 'Update it: download the latest ZIP of the Sales Engine and start it with Start Sales Engine.cmd.'
+    : `Update it: on the server run ${UPDATE_COMMAND} (it also adds the sales-engine command).`;
+}
+
+function keyAdvice(local) {
+  return local
+    ? 'Until then, paste its access key: the API_TOKEN line in the .env file in the engine folder.'
+    : 'Until then, paste its access key: the API_TOKEN line in /opt/sales-engine/.env on the server '
+      + '(sudo grep ^API_TOKEN= /opt/sales-engine/.env shows it).';
 }
 
 /**
  * What a connection attempt found, in plain words. probe is what api.js#probeConnection saw:
- * {kind, status?, hadKey?, base?, pageOrigin?, detail?}. Returns {ok, kind, title, message, fix}
- * where fix is an optional exact value to set on the engine (for example the CORS_ORIGINS line).
+ * {kind, status?, hadKey?, base?, pageOrigin?, detail?, health?}. Returns {ok, kind, title, message,
+ * fix, hint, open} where fix is an optional short exact value or command to copy, and open is the
+ * address of the dashboard the engine serves itself, when using that one is the quickest way out.
+ * An engine older than pairing codes (health without "pairing") gets update advice instead of
+ * being asked for a code it cannot take.
  */
 export function describeProbe(probe) {
   const p = probe && typeof probe === 'object' ? probe : {};
-  const where = p.base ? hostOf(p.base) : 'this computer';
-  const out = (kind, title, message, fix = '', hint = '') => ({ ok: kind === 'ok', kind, title, message, fix, hint });
+  const pageHost = p.base ? '' : hostnameOf(p.pageOrigin) && new URL(p.pageOrigin).host;
+  const where = p.base ? hostOf(p.base) : pageHost || 'this computer';
+  const local = isLocalEngine(p);
+  const old = isOldEngine(p);
+  const out = (kind, title, message, fix = '', hint = '', open = '') => ({ ok: kind === 'ok', kind, title, message, fix, hint, open });
+  const getCode = 'To get a code, run sales-engine pair on the server, or open System and choose Connect another '
+    + `device on a device that is already connected.${local ? '' : MISSING_COMMAND}`;
   switch (p.kind) {
     case 'ok':
-      return out('ok', 'Connected', `Your engine at ${where} answered and accepted the access key.`);
+      return out('ok', 'Connected', `Your engine at ${where} answered and accepted this browser.`);
     case 'mixed_content':
-      return out('mixed_content', 'This address cannot be used from this page',
-        'This dashboard is served over a secure (https) address, so your browser blocks a plain http:// '
-        + 'address on another computer. Use the https:// address of a tunnel to your engine instead.');
+      return out('mixed_content', 'Use the secure address',
+        'This dashboard is on a secure (https) address, so your browser blocks plain http:// addresses on other '
+        + 'computers. Use your engine’s https:// address instead.');
     case 'invalid_address':
       return out('invalid_address', 'Check the address', p.detail || 'That is not a valid address.');
     case 'unreachable':
-      return out('unreachable', 'Your engine did not answer',
-        `Nothing answered at ${where}. Make sure the engine is running (the PowerShell window with it must `
-        + 'stay open), that the address and port are right, and, if your browser asks to allow access to '
-        + 'devices on your local network, choose Allow.');
+      return local
+        ? out('unreachable', 'Your engine did not answer',
+          `Nothing answered at ${where}. Make sure the engine is running (keep its window open), that the address `
+          + 'and port are right, and, if your browser asks to allow access to devices on your local network, '
+          + 'choose Allow.')
+        : out('unreachable', 'Your engine did not answer',
+          `Nothing answered at ${where}. Check the address and that the server is on. On the server, `
+          + `sales-engine status shows whether the engine is running.${MISSING_COMMAND}`);
     case 'cors': {
       // Adding to CORS_ORIGINS, never replacing it: other dashboards the owner already allowed keep working.
       const origin = pageOriginOf(p.pageOrigin);
+      const title = 'Your engine is running but does not allow this dashboard yet';
+      if (!local) {
+        const engine = safeHttpUrl(p.base) ? `${new URL(p.base).origin}/` : '';
+        return out('cors', title,
+          `The engine at ${where} answered, but this dashboard${origin ? ` (${origin})` : ''} is not in its `
+          + 'CORS_ORIGINS setting. The quickest way in: use the dashboard your engine serves itself.', '',
+          `To use this dashboard instead, add ${origin || 'its address'} to the CORS_ORIGINS line in the engine’s `
+          + 'settings file (.env) on the server, separated from any address already there by a comma, then run '
+          + `sales-engine restart.${MISSING_COMMAND}`, engine);
+      }
       if (!origin) {
-        return out('cors', 'Your engine is running but does not allow this dashboard yet',
+        return out('cors', title,
           `The engine at ${where} answered, but it does not list this dashboard's address in CORS_ORIGINS `
           + '(the engine settings file, .env). Add the address of this page there and restart the engine.');
       }
-      return out('cors', 'Your engine is running but does not allow this dashboard yet',
+      // An engine on this PC: its own dashboard needs no code or key. The Windows start script can
+      // allow an https dashboard by itself (it refuses plain-http origins).
+      const engineUrl = safeHttpUrl(p.base) ? new URL(p.base) : null;
+      const onThisPc = Boolean(engineUrl && isLoopbackHost(engineUrl.hostname));
+      const open = onThisPc ? `${engineUrl.origin}/` : '';
+      const envHint = `add ${origin} to the end of the CORS_ORIGINS line in the engine’s settings file (.env), `
+        + 'separated from any address already there by a comma, then restart the engine. If there is no such '
+        + `line, add ${corsOriginsLine(origin)}`;
+      if (onThisPc && origin.startsWith('https:')) {
+        return out('cors', title,
+          `The engine at ${where} answered, but it does not allow this dashboard (${origin}) yet. To allow it: `
+          + 'close the engine’s window, open a Command Prompt in the engine folder (in File Explorer, type cmd in '
+          + 'the address bar and press Enter), run this command, then press Connect here again. No code is needed '
+          + 'on this PC.',
+          `"Start Sales Engine.cmd" -AllowDashboard ${origin}`,
+          'Quicker: open your engine’s own dashboard with the button above; it needs no code or key on this PC. '
+          + `Started the engine another way? Then ${envHint}`, open);
+      }
+      return out('cors', title,
         `The engine at ${where} answered, but this dashboard's address (${origin}) is not in its CORS_ORIGINS `
-        + 'setting yet. In a PowerShell window in the engine folder, run this command, then restart the engine. '
-        + 'It adds this address and keeps every address already allowed.',
-        corsFixCommand(origin),
-        `Or edit the settings file (.env) yourself: add ${origin} to the end of the CORS_ORIGINS line, separated `
-        + `from any address already there by a comma. If there is no such line, add ${corsOriginsLine(origin)}`);
+        + `setting yet.${onThisPc ? ' The quickest way in: open your engine’s own dashboard on this PC; it needs '
+          + 'no code or key.' : ''}`,
+        '', `To use this dashboard instead, ${envHint}`, open);
     }
     case 'not_engine':
       return out('not_engine', 'That is not a Sales Engine',
         `Something answered at ${where}, but it is not the Sales Engine. Check the address and the port.`);
     case 'needs_key':
-      return out('needs_key', 'Enter your access key',
-        'Your engine is protected with an access key (API_TOKEN). Enter the same value here.');
+      if (old) {
+        return out('needs_key', 'Your engine needs a quick update',
+          `Your engine at ${where} is running, but it is older than pairing codes. ${updateAdvice(local)}`, '',
+          keyAdvice(local));
+      }
+      return out('needs_key', 'Enter a pairing code',
+        `Your engine at ${where} is running and protected. Enter a pairing code to connect this browser.`, '', getCode);
     case 'wrong_key':
-      return out('wrong_key', 'The access key was not accepted',
-        'Your engine refused this key. Copy the API_TOKEN value from the engine settings (the .env file) again, '
-        + 'without spaces.');
+      if (old) {
+        return out('wrong_key', 'That key was not accepted',
+          'Your engine refused the key this browser used: it was mistyped or changed. Paste the current access '
+          + `key. This engine is older than pairing codes. ${updateAdvice(local)}`, '', keyAdvice(local));
+      }
+      return out('wrong_key', 'That key was not accepted',
+        'Your engine refused the key this browser used: it was mistyped, changed or revoked. Enter a new pairing '
+        + 'code instead.', '', getCode);
     case 'loopback_only':
-      return out('loopback_only', 'Your engine only accepts this computer',
-        'Your engine has no access key yet, so it only answers the computer it runs on. Set API_TOKEN in the '
-        + 'engine settings (the .env file), restart it, and enter the same key here.');
+      if (old) {
+        return out('loopback_only', 'Your engine only answers its own computer',
+          'Your engine only accepts the computer it runs on, and it is older than pairing codes, so this device '
+          + 'cannot be paired yet. On that computer, open http://localhost:8000 to use it there. To pair other '
+          + 'devices, update the engine first: download the latest ZIP of the Sales Engine and start it with '
+          + 'Start Sales Engine.cmd.');
+      }
+      return out('loopback_only', 'Your engine only answers its own computer',
+        'Until this browser is paired, your engine only accepts the computer it runs on. On that computer, open '
+        + 'http://localhost:8000, go to System and choose Connect another device, then enter the code here.');
     case 'server_error':
       return out('server_error', 'Your engine had a problem',
-        `The engine answered with an error${p.status ? ` (HTTP ${p.status})` : ''}. Restart it, and check the `
-        + 'PowerShell window for a message.');
+        `The engine answered with an error${p.status ? ` (HTTP ${p.status})` : ''}. `
+        + (local ? 'Restart it, and check its window for a message.'
+          : `On the server, sales-engine restart restarts it and sales-engine logs shows what happened.${MISSING_COMMAND}`));
     default:
       return out('unknown', 'Could not connect', p.detail || 'Something went wrong while connecting.');
   }
@@ -691,6 +785,226 @@ function hostOf(base) {
   } catch {
     return String(base);
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pairing: a short single-use code turns into this browser's own revocable device key
+// ---------------------------------------------------------------------------------------------
+
+/** The symbols a pairing code uses: no 0/O, 1/I/L, so a code read aloud or off a phone is unambiguous. */
+export const PAIRING_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+const PAIRING_RE = new RegExp(`^[${PAIRING_ALPHABET}]{8}$`);
+
+/** "k7qm 4xpa" -> "K7QM4XPA" when it is a well-formed pairing code, else "". */
+export function normalizePairingCode(text) {
+  const raw = String(text ?? '');
+  if (raw.length > 32) return '';
+  const code = raw.toUpperCase().replace(/[\s-]+/g, '');
+  return PAIRING_RE.test(code) ? code : '';
+}
+
+/** A pairing code as shown to people: "K7QM-4XPA" (or "" when it is not one). */
+export function formatPairingCode(text) {
+  const code = normalizePairingCode(text);
+  return code ? `${code.slice(0, 4)}-${code.slice(4)}` : '';
+}
+
+/**
+ * What the owner typed in the one "Pairing code or access key" field. Returns {kind, value, error}:
+ * kind "code" (value "XXXX-XXXX"), "key" (an access key, value with a pasted "API_TOKEN=" prefix,
+ * quotes and line breaks removed), "empty", or "invalid" with a plain error. A key is at least
+ * ACCESS_KEY_MIN_LENGTH characters: the shortest API_TOKEN the engine accepts, and twice a code.
+ *
+ * What `sales-engine pair` prints may be pasted whole: the "Pairing code: K7QM-4XPA (valid ...)"
+ * line, one of its connect links or its --json output all give the code. A code pasted as part of
+ * a connect link also carries link: {engine, origin} (the link's engine= value and the address it
+ * opens), so the caller can check which engine it was made for before sending it anywhere. A code is
+ * only looked for in text that cannot be a key (a link, a "Pairing code" label, spaces, JSON): a key
+ * may itself contain a run like "-K7QM-4XPA-".
+ */
+export const ACCESS_KEY_MIN_LENGTH = 16;
+
+const CODE_DASHED = new RegExp(`^[${PAIRING_ALPHABET}]{4}-[${PAIRING_ALPHABET}]{4}$`, 'i');
+const CODE_PLAIN = new RegExp(`^[${PAIRING_ALPHABET}]{8}$`); // as printed: upper case, so no English word matches
+const CODE_LABEL = /^pairing\s*code\b\s*:?/i;
+const PASTE_HINT = 'Paste just the code, like K7QM-4XPA.';
+
+function codeFromLink(raw) {
+  const token = raw.split(/\s+/).find((t) => t.includes('#/connect')) || '';
+  const url = token.replace(/^[^A-Za-z#]+/, '').replace(/["'),;\]}>]+$/, '');
+  const link = parseConnectLink(url.slice(url.indexOf('#')));
+  if (!link || !link.code) return { kind: 'invalid', value: '', error: `That link has no pairing code in it. ${PASTE_HINT}` };
+  if (link.badEngine) {
+    return { kind: 'invalid', value: '', error: `That link names an engine this dashboard cannot use. ${PASTE_HINT}` };
+  }
+  const opens = safeHttpUrl(url.slice(0, url.indexOf('#')));
+  return { kind: 'code', value: link.code, error: '', link: { engine: link.engine, origin: opens ? presetApiUrl(new URL(opens).origin) : '' } };
+}
+
+function codeFromWords(raw) {
+  const words = raw.replace(CODE_LABEL, ' ').split(/[\s()"',;:{}[\]]+/);
+  const codes = new Set(words.filter((w) => CODE_DASHED.test(w) || CODE_PLAIN.test(w)).map(formatPairingCode));
+  return codes.size === 1 ? [...codes][0] : codes.size ? null : '';
+}
+
+export function classifyCredential(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return { kind: 'empty', value: '', error: '' };
+  const invalid = (error) => ({ kind: 'invalid', value: '', error });
+  if (raw.length > 4096) return invalid(`That is too long for a code or a key. ${PASTE_HINT}`);
+  const code = formatPairingCode(raw);
+  if (code) return { kind: 'code', value: code, error: '' };
+  if (raw.includes('#/connect')) return codeFromLink(raw);
+  const labelled = CODE_LABEL.test(raw);
+  if (labelled || /[ \t]/.test(raw) || raw.startsWith('{')) {
+    const found = codeFromWords(raw);
+    if (found) return { kind: 'code', value: found, error: '' };
+    if (labelled || found === null) return invalid(`That holds ${found === null ? 'more than one code' : 'no code'}. ${PASTE_HINT}`);
+  }
+  let key = raw.replace(/^(?:export\s+)?API_TOKEN\s*=\s*/i, '').trim();
+  const quoted = /^(['"])(.*)\1$/s.exec(key);
+  if (quoted) key = quoted[2];
+  // A key wrapped across lines is joined again; a space inside it means it is not one key.
+  key = key.replace(/[ \t]*[\r\n]+[ \t]*/g, '');
+  // The engine refuses keys shorter than 16 characters or with fewer than 8 different ones.
+  if (key.length >= ACCESS_KEY_MIN_LENGTH && key.length <= 512 && /^[\x21-\x7e]+$/.test(key) && new Set(key).size >= 8) {
+    return { kind: 'key', value: key, error: '' };
+  }
+  return invalid('That doesn’t look like a pairing code. A code has 8 letters and numbers, like K7QM-4XPA.');
+}
+
+function isPublicIpv4(host) {
+  const m = /^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$/.exec(host);
+  if (!m) return false;
+  const parts = m.slice(1).map(Number);
+  if (parts.some((n) => n > 255) || m.slice(1).some((p) => p.length > 1 && p.startsWith('0'))) return false;
+  const [a, b] = parts;
+  if (a === 0 || a >= 224 || isLoopbackHost(host) || isPrivateNetworkHost(host)) return false;
+  return !(a === 100 && b >= 64 && b <= 127); // shared address space (carrier-grade NAT)
+}
+
+/**
+ * A bare public IPv4 address (with or without http(s)://, a port or a trailing slash) is almost
+ * always the server the installer set up: it serves the engine over https at a-b-c-d.sslip.io.
+ * Returns that address, or "".
+ */
+export function sslipSuggestion(input) {
+  const m = /^(?:https?:\/\/)?([0-9.]+)(?::[0-9]{1,5})?\/?$/i.exec(String(input ?? '').trim());
+  if (!m || !isPublicIpv4(m[1])) return '';
+  return `https://${m[1].replace(/\./g, '-')}.sslip.io`;
+}
+
+/**
+ * A connect link: "#/connect?engine=<urlencoded engine origin>&code=XXXX-XXXX". Returns null when
+ * hash is not the connect route, else {engine, code, badEngine, clean}: engine is a usable engine
+ * origin ("" when omitted or not allowed: then the preset or this origin is meant), code the
+ * formatted pairing code or "", badEngine whether an engine was named but refused, and clean the
+ * hash to leave in the address bar: just "#/connect", so neither the code nor the engine survives
+ * a reload (an engine named without its code is not something to trust on its own).
+ */
+export function parseConnectLink(hash) {
+  const text = String(hash ?? '');
+  const m = /^#\/connect\/?(?:\?(.*))?$/.exec(text);
+  if (!m) return null;
+  let params;
+  try {
+    params = new URLSearchParams(m[1] || '');
+  } catch {
+    params = new URLSearchParams();
+  }
+  const rawEngine = params.get('engine') || '';
+  const engine = rawEngine ? presetApiUrl(rawEngine) : '';
+  const code = formatPairingCode(params.get('code') || '');
+  return {
+    engine,
+    code,
+    badEngine: Boolean(rawEngine) && !engine,
+    clean: '#/connect',
+  };
+}
+
+/**
+ * The link another device opens to connect: this dashboard, plus the engine when it is elsewhere.
+ * "" when the link would send the other device to localhost (an engine that runs on this PC only):
+ * on a phone, localhost is the phone itself.
+ */
+export function connectLink({ dashboard, engine = '', code }) {
+  const page = safeHttpUrl(String(dashboard ?? ''));
+  const formatted = formatPairingCode(code);
+  if (!page || !formatted) return '';
+  const url = new URL(page);
+  const engineOrigin = engine ? presetApiUrl(engine) : '';
+  if (isLoopbackUrl(engineOrigin || url.origin)) return '';
+  const query = engineOrigin && engineOrigin !== url.origin ? `engine=${encodeURIComponent(engineOrigin)}&` : '';
+  return `${url.origin}${url.pathname}#/connect?${query}code=${formatted}`;
+}
+
+/** "Chrome on Windows", "Safari on iPhone": the name a paired device gets, from its user agent. */
+export function deviceNameFromUserAgent(ua, { maxTouchPoints = 0 } = {}) {
+  const s = String(ua ?? '');
+  const browsers = [
+    [/EdgiOS|EdgA|Edg\//, 'Edge'], [/OPR\/|Opera|OPiOS/, 'Opera'], [/SamsungBrowser/, 'Samsung Internet'],
+    [/Firefox|FxiOS/, 'Firefox'], [/CriOS|Chrome|Chromium/, 'Chrome'], [/Safari/, 'Safari'],
+  ];
+  const systems = [
+    [/iPhone|iPod/, 'iPhone'], [/iPad/, 'iPad'], [/Android/, 'Android'], [/Windows/, 'Windows'], [/CrOS/, 'ChromeOS'],
+    [/Macintosh|Mac OS X/, Number(maxTouchPoints) > 1 ? 'iPad' : 'Mac'], [/Linux|X11/, 'Linux'],
+  ];
+  const browser = (browsers.find(([re]) => re.test(s)) || [])[1] || '';
+  const system = (systems.find(([re]) => re.test(s)) || [])[1] || '';
+  if (browser && system) return `${browser} on ${system}`;
+  return browser || system || 'Browser';
+}
+
+/**
+ * What a failed POST /api/pair means, in plain words: {reason, message}. err is the ApiError
+ * (status, body {detail, reason}, retryAfter seconds). reason "too_old" is for an engine whose
+ * health check does not offer pairing at all.
+ */
+export function pairingError(err) {
+  const e = err && typeof err === 'object' ? err : {};
+  const body = e.body && typeof e.body === 'object' ? e.body : {};
+  const reason = e.reason || body.reason || (e.status === 429 ? 'locked' : e.status === 404 ? 'too_old' : '');
+  switch (reason) {
+    case 'invalid':
+      return { reason, message: 'That pairing code is not right. Check it, or make a new one.' };
+    case 'expired':
+      return { reason, message: 'That pairing code has expired or was replaced by a newer one. Make a new one.' };
+    case 'used':
+      return { reason, message: 'That pairing code was already used: each code works once. Make a new one.' };
+    case 'locked': {
+      const seconds = Number(e.retryAfter);
+      const fromDetail = /(\d+)\s*minute/.exec(String(body.detail || ''));
+      const minutes = Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds / 60) : fromDetail ? Number(fromDetail[1]) : 15;
+      return { reason, message: `Too many tries. Wait ${minutes} minute${minutes === 1 ? '' : 's'}, then try again.` };
+    }
+    case 'too_old':
+      return {
+        reason,
+        message: `This engine is older than pairing codes. Update it: on the server run ${UPDATE_COMMAND} (on a `
+          + 'Windows PC: download the latest ZIP and start it with Start Sales Engine.cmd). Or paste its access key: '
+          + 'the API_TOKEN line in /opt/sales-engine/.env on the server, or in .env in the engine folder.',
+      };
+    default:
+      return { reason: 'other', message: (e.message && String(e.message)) || 'The pairing code could not be used. Try again.' };
+  }
+}
+
+/** "14:05" for the time left until expiresAt, or "" once it has passed. */
+export function countdownText(expiresAt, now = Date.now()) {
+  const end = new Date(expiresAt).getTime();
+  if (!Number.isFinite(end)) return '';
+  const left = Math.ceil((end - now) / 1000);
+  if (left <= 0) return '';
+  return `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
+}
+
+/** How a request was let in (GET /api/devices "auth") or, before that is known, what the saved key looks like. */
+export function keyKind(token, auth = '') {
+  if (auth === 'master' || auth === 'device' || auth === 'loopback') return auth;
+  const t = String(token ?? '');
+  if (!t) return 'none';
+  return t.startsWith('wsed_') ? 'device' : 'master';
 }
 
 // ---------------------------------------------------------------------------------------------

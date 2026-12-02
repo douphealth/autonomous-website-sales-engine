@@ -642,11 +642,11 @@ async def autopilot_tick(settings: Settings, session_factory: async_sessionmaker
         return result
     try:
         if config.enabled:
-            await _guarded(session_factory, "autopilot notices", _notices(settings, session_factory, config, now))
+            await _guarded(session_factory, now, "autopilot notices", _notices(settings, session_factory, config, now))
             if handle_finished:
-                await _guarded(session_factory, "autopilot pitching",
+                await _guarded(session_factory, now, "autopilot pitching",
                                _handle_finished(settings, session_factory, config, now, result))
-        await _guarded(session_factory, "autopilot start",
+        await _guarded(session_factory, now, "autopilot start",
                        _start_due(settings, session_factory, config, now, result))
     finally:
         await _release_lease(session_factory, owner, now, ticked=handle_finished, started=bool(result.started))
@@ -660,12 +660,14 @@ async def autopilot_tick(settings: Settings, session_factory: async_sessionmaker
     return result
 
 
-async def _guarded(session_factory: async_sessionmaker[AsyncSession], where: str, step: Awaitable[None]) -> None:
+async def _guarded(session_factory: async_sessionmaker[AsyncSession], now: datetime, where: str,
+                   step: Awaitable[None]) -> None:
     try:
         await step
     except Exception as exc:
         log.error("%s failed (%s)", where, type(exc).__name__)
-        await record_error(session_factory, "autopilot", f"{where} failed ({type(exc).__name__})")
+        # Stamp the tick's clock, like every other autopilot event, so pruning and "recent errors" agree with it.
+        await record_error(session_factory, "autopilot", f"{where} failed ({type(exc).__name__})", now=now)
 
 
 async def live_allowed(session: AsyncSession, settings: Settings) -> bool:

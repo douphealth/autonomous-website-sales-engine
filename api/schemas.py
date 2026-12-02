@@ -224,6 +224,8 @@ class HealthOut(BaseModel):
     queue: str
     dry_run: bool
     version: str
+    #: This engine accepts pairing codes (``POST /api/pair``); older engines lack the field.
+    pairing: bool = True
 
 
 class ProfessionOut(BaseModel):
@@ -500,3 +502,48 @@ class BackupOut(BaseModel):
 class RuntimeConfigOut(BaseModel):
     #: The API the dashboard should talk to ("" = the origin that served it).
     api_url: str
+
+
+# ------------------------------------------------------------------------------------------------ devices (phase 8)
+class PairIn(_In):
+    #: The pairing code as typed (``K7QM-4XPA``; case, spaces and dashes do not matter).
+    code: StrictStr = Field(max_length=32)
+    #: How this browser calls itself, e.g. "Chrome on Windows" (cleaned and cut to 60 characters).
+    name: StrictStr | None = Field(default=None, max_length=200)
+
+
+class DeviceOut(BaseModel):
+    id: str
+    name: str
+    created_at: datetime
+
+
+class PairOut(BaseModel):
+    #: This device's own API key (``wsed_...``), returned once: send it as ``Authorization: Bearer <token>``.
+    token: str
+    device: DeviceOut
+
+
+class PairErrorOut(BaseModel):
+    detail: str
+    #: invalid (malformed or unknown code), expired, used, locked (too many failures: see ``Retry-After``).
+    reason: Literal["invalid", "expired", "used", "locked"]
+
+
+class PairingCodeOut(BaseModel):
+    #: ``XXXX-XXXX``, valid once until ``expires_at``.
+    code: str
+    expires_at: datetime
+    ttl_s: int
+
+
+class DeviceItemOut(DeviceOut):
+    last_used_at: datetime | None
+    #: The device this request was made with.
+    current: bool
+
+
+class DevicesOut(BaseModel):
+    devices: list[DeviceItemOut]
+    #: How this request was let in: the master API_TOKEN, a device key, or loopback (no API_TOKEN set).
+    auth: Literal["master", "device", "loopback"]

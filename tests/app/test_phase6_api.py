@@ -293,14 +293,14 @@ async def test_cors_and_private_network_preflight(settings: Settings, session_fa
         assert preflight.status_code == 204
         assert preflight.headers["access-control-allow-origin"] == UI_ORIGIN
         assert preflight.headers["access-control-allow-private-network"] == "true"
-        assert preflight.headers["access-control-allow-methods"] == "GET, POST, PATCH, OPTIONS"
+        assert preflight.headers["access-control-allow-methods"] == "GET, POST, PATCH, DELETE, OPTIONS"
         assert preflight.headers["access-control-allow-headers"] == "Authorization, Content-Type"
         no_pna = await api.client.options("/api/campaigns", headers={
             "Origin": UI_ORIGIN, "Access-Control-Request-Method": "GET"})
         assert no_pna.status_code == 204 and "access-control-allow-private-network" not in no_pna.headers
         for headers in ({"Origin": "https://other.pages.dev", "Access-Control-Request-Method": "GET",
                          "Access-Control-Request-Private-Network": "true"},
-                        {"Origin": UI_ORIGIN, "Access-Control-Request-Method": "DELETE"},
+                        {"Origin": UI_ORIGIN, "Access-Control-Request-Method": "PUT"},
                         {"Origin": UI_ORIGIN, "Access-Control-Request-Method": "GET",
                          "Access-Control-Request-Headers": "x-custom"}):
             refused = await api.client.options("/api/campaigns", headers=headers)
@@ -329,7 +329,7 @@ async def test_health_and_config(settings: Settings, session_factory: async_sess
     async with serve(settings, session_factory, tmp_path) as api:
         health = await api.client.get("/api/health")
         assert health.json() == {"ok": True, "db": "sqlite", "queue": "inprocess", "dry_run": True,
-                                 "version": "1.0.0"}
+                                 "version": "1.0.0", "pairing": True}
         config = (await api.client.get("/api/config")).json()
         assert config["dry_run"] is True and config["require_approval"] is True
         keys = [p["key"] for p in config["professions"]]

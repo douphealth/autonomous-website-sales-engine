@@ -306,8 +306,10 @@ async def test_resend_received_email_fetches_the_body(session: AsyncSession, set
     s = dry_settings(settings, reply_webhook_secret=SVIX_SECRET, resend_api_key="re_fixture")
     lead, message = await _pitched(session, s)
     email_id = "56761188-7520-42d8-8898-ff6fc54ce618"
-    event = {"type": "email.received", "created_at": "2026-12-01T15:05:00.000Z", "data": {
-        "email_id": email_id, "created_at": "2026-12-01T15:04:59.000Z", "from": message.to_address,
+    stamp = "%Y-%m-%dT%H:%M:%S.000Z"
+    event = {"type": "email.received", "created_at": (LIVE_NOW + timedelta(minutes=5)).strftime(stamp), "data": {
+        "email_id": email_id, "created_at": (LIVE_NOW + timedelta(seconds=299)).strftime(stamp),
+        "from": message.to_address,
         "to": ["hello@studio.example.com"], "subject": "Re: A free website preview", "message_id": "<in-1@x.invalid>",
         "attachments": []}}
     body = json.dumps(event).encode()

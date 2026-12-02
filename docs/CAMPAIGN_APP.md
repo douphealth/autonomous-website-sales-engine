@@ -10,9 +10,10 @@ It is built next to the evidence engine (`wse/`, `python -m wse …`) and reuses
 api/                        FastAPI control plane (uvicorn api.main:app)
   main.py                   create_app(settings=None) -> FastAPI; the lifespan opens the database, migrates a
                             local SQLite file, starts the in-process queue and the scheduler (no REDIS_URL)
-  auth.py, middleware.py    bearer token / loopback rule, CSRF origin check, CORS + Private Network Access,
-                            security headers, access-log redaction
-  routes/                   system (health, config), campaigns, leads, messages, webhooks, public pages
+  auth.py, middleware.py    master key / device keys / loopback rule, CSRF origin check, CORS + Private Network
+                            Access, security headers, access-log redaction
+  routes/                   system (health, config), devices (pairing), campaigns, leads, messages, webhooks,
+                            public pages
   schemas.py, serialize.py  request validation and the JSON shapes the UI reads
   pages.py                  small server-rendered pages (claim, unsubscribe, not found)
   static/                   the single-page UI (plain ES modules and one stylesheet; no CDN, no build step)
@@ -24,7 +25,8 @@ wse/app/                    async application core
   queue.py, worker.py       job registry; ARQ on Redis when REDIS_URL is set, in-process asyncio queue otherwise
   pipeline.py               campaign_run and preview_rebuild jobs wiring the phases together; funnel statistics
   scheduler.py              scheduler_tick: resume campaigns, follow-ups, due sends
-  cli.py                    python -m wse.app.cli campaign | status | professions
+  cli.py                    python -m wse.app.cli campaign | status | professions | pair
+  devices.py                pairing codes and device keys (hashed at rest), redeem, revoke
   professions.py            the 13 professions: keys, aliases, template family, value tier
   taxonomy.py               profession -> Overture categories, OSM tags, Google place types
   geocoding.py              Nominatim (1 request/s, cached 30 days) -> bounding box
@@ -86,7 +88,9 @@ Pitching is a separate, explicit operator action (`POST /api/campaigns/{id}/pitc
 
 | Route | Purpose |
 |---|---|
-| `GET /api/health` (public) | `{ok, db, queue, dry_run, version}` |
+| `GET /api/health` (public) | `{ok, db, queue, dry_run, version, pairing}` (`pairing`: this engine accepts pairing codes) |
+| `POST /api/pair` (public, origin-checked, rate limited) | `{code, name?}` -> `{token, device}`: redeems a pairing code for a new device key (400 invalid, 410 expired or used, 429 locked with `Retry-After`) |
+| `POST /api/devices/pairing-code`, `GET /api/devices`, `DELETE /api/devices/{id}` | make a pairing code (15 minutes, single use); list connected devices (newest first, `current` marks the caller); revoke one |
 | `GET /api/config` | dry-run and approval flags, professions, which providers are configured (booleans only), `live_ready` and `live_blockers` |
 | `POST /api/campaigns`, `GET /api/campaigns` | create and launch (`{region, profession, name?, dry_run?, limits?}`; 422 for an unknown profession or an unusable region), list |
 | `GET /api/campaigns/{id}` | funnel (leads per state), cumulative stages, disqualification reasons, source reports, message counts, cost, plus a page of leads (`state`, `q`, `limit`, `offset`, `sort`) |
@@ -163,7 +167,9 @@ Once, at the start: fill in Setup (business details, email sender with its webho
 
 ## Security model
 
-* **Authentication.** With `API_TOKEN` set, every `/api/*` route except health and the webhooks needs `Authorization: Bearer <API_TOKEN>`, compared in constant time (401 otherwise). Without it the API serves only requests from the same machine: the TCP peer must be 127.0.0.1 or ::1, the `Host` header must name a loopback host (so a DNS-rebinding page cannot pass) and no proxy forwarding header may be present (so a local reverse proxy or tunnel is refused); others get 403 and a message to set `API_TOKEN`. Docker Compose requires the token, because container traffic never comes from loopback. The event stream uses the same header (the UI reads it with `fetch()` streaming, because `EventSource` cannot send headers), so the token never appears in a URL.
+* **Authentication.** Every `/api/*` route except health, `POST /api/pair` and the webhooks accepts `Authorization: Bearer <API_TOKEN>` (the master key, compared in constant time) or a device key. Without `API_TOKEN`, requests without a valid key are served only when they come from the same machine: the TCP peer must be 127.0.0.1 or ::1, the `Host` header must name a loopback host (so a DNS-rebinding page cannot pass) and no proxy forwarding header may be present (so a local reverse proxy or tunnel is refused); others get 403 and a message to set `API_TOKEN`. Docker Compose requires the token, because container traffic never comes from loopback.
+* **Pairing and device keys.** A pairing code is 8 symbols from a 31-symbol alphabet without look-alikes (`XXXX-XXXX`, about 40 bits), valid 15 minutes (CLI `pair --minutes` 1 to 60, the server installer prints a 30-minute one), single use (redeemed with one conditional `UPDATE`, so two devices cannot both win), at most 5 open at once, and stored only as a SHA-256 hash. Redeeming one (`POST /api/pair`, no key needed, origin-checked) returns a new device key `wsed_...` once; the engine keeps only its SHA-256 hash, the device's name (from the browser, e.g. "Chrome on Windows") and when it was added and last used. Device keys work whether or not `API_TOKEN` is set, are revoked one by one (`DELETE /api/devices/{id}`, refused at once). Failed redeems are limited per client address (5; an IPv6 client counts as its /64) and in total (1000) per rolling 15 minutes, callers already signed in are not limited (429 with `Retry-After`); behind a reverse proxy the client address is the rightmost `X-Forwarded-For` entry, trusted only when the peer is in `TRUSTED_PROXIES` (the VPS compose file lists the private networks; forwarding headers still disable the loopback rule). The event log records codes created, devices paired and revoked, never codes, keys or hashes. No page displays a key: the connect screen and **System > Devices** show codes (short-lived) and device names only.
+* **Event stream.** The event stream uses the same header (the UI reads it with `fetch()` streaming, because `EventSource` cannot send headers), so the token never appears in a URL.
 * **Cross-site requests.** A state-changing request (POST, PATCH, PUT, DELETE) that carries an `Origin` header must come from the API's own origin or one listed in `CORS_ORIGINS`, whatever the authentication mode. Request bodies are limited to 1 MiB.
 * **CORS.** Off by default (same origin). `CORS_ORIGINS` lists exact origins; only those get CORS headers (methods GET, POST, PATCH, OPTIONS; headers Authorization and Content-Type), and for them preflights also answer Private Network Access (`Access-Control-Allow-Private-Network: true`), so a UI on `https://<project>.pages.dev` can reach an API on localhost (Chrome 142 and later ask the user for local network access instead). Credentials are a bearer header, not cookies, so a foreign page cannot ride on a logged-in browser.
 * **Previews.** Self-contained pages (inline CSS, no scripts) served with `X-Robots-Tag: noindex, nofollow`, `Referrer-Policy: no-referrer` and `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; …; form-action 'none'; frame-ancestors 'self' <CORS_ORIGINS>` (the UI may frame them, nothing else). The Worker export sends the same kind of headers with `frame-ancestors 'none'`. A disqualified or suppressed lead's preview answers 404. Slugs are `<name>-<city>-<8 hex>`, the hash derived from the campaign's random id: unlisted and hard to guess, but not a secret.

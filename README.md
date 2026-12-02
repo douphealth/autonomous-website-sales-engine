@@ -5,6 +5,8 @@ Two tools share this repository:
 * **Campaign app** (`api/`, `wse/app/`): pick a region and a profession in a web UI. The app discovers the operating businesses there, checks which ones have no live website, builds a preview website for each qualified business, and pitches them with a self-serve claim and checkout flow. It runs in `DRY_RUN` mode (nothing leaves your machine) until you deliberately switch to `LIVE`. **Start here.**
 * **Evidence engine** (`python -m wse …`, [below](#evidence-engine)): the original measured pipeline for home-service trades in six Ohio metros, with calibrated absence estimates and independent audits. It is still maintained and tested.
 
+**New here?** Go to [Quick start: three ways to run it](#quick-start-three-ways-to-run-it): on your own server, on this Windows PC with a double-click, or through the hosted dashboard.
+
 Architecture and decisions: [docs/CAMPAIGN_APP.md](docs/CAMPAIGN_APP.md). Hosting on Cloudflare: [docs/CLOUDFLARE_PAGES.md](docs/CLOUDFLARE_PAGES.md).
 
 ## Campaign app
@@ -19,22 +21,54 @@ Architecture and decisions: [docs/CAMPAIGN_APP.md](docs/CAMPAIGN_APP.md). Hostin
 | 4. Build a preview website | Templates per profession family (home services with click-to-call, restaurant, dental, auto, generic), mobile-first, compiled Tailwind inlined, a sticky claim bar, automated QA (fact check, accessibility, contrast, no external requests). Optional LLM copy (`ANTHROPIC_API_KEY` or `OPENAI_API_KEY`) must pass the same fact check or the template copy is used. Served at `/preview/{slug}/`; exportable to a Cloudflare Worker + KV. | Pages use listing facts only: no reviews, ratings, prices or invented claims. Screenshots need Playwright or a local Chrome/Edge (not in the Docker image). |
 | 5. Pitch and convert | Contact enrichment (listing email and phone, optional Hunter), email through Resend or SMTP, a manual call list for leads with only a phone, one follow-up, suppression and signed one-click unsubscribe, a reply webhook with intent classification, a claim page, Stripe (Payment Link or Checkout) and a payment webhook that closes the lead. CSV/JSON export. | `LIVE` needs your sender identity, a verified sending domain, public https URLs and an approval per batch. Cold SMS is never sent and nothing is auto-dialed. |
 
-### Quickstart: Windows PowerShell
+### Quick start: three ways to run it
 
-Python 3.12. From the repository root:
+Pick one. All three show the same dashboard, and the engine always starts in **practice mode**: it finds
+businesses and builds previews, but nothing is sent to anyone until you switch practice mode off yourself.
 
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt -r requirements-app.txt
-Copy-Item .env.example .env
-alembic upgrade head
-uvicorn api.main:app --host 127.0.0.1 --port 8000
+**1. On your own server (recommended: runs 24/7, use it from your phone).** You need a small Linux server (VPS)
+with Docker. Log in to it and run, as root (replace `203-0-113-7` with the server's IP address, written with dashes):
+
+```bash
+git clone https://github.com/douphealth/autonomous-website-sales-engine.git /opt/sales-engine
+SITE_ADDRESS=203-0-113-7.sslip.io bash /opt/sales-engine/deploy/vps/install.sh
 ```
 
-Open http://127.0.0.1:8000. If PowerShell refuses to run `Activate.ps1` (script execution disabled), skip that line and call the virtual environment's programs directly, for example `.\.venv\Scripts\python.exe -m uvicorn api.main:app --host 127.0.0.1 --port 8000`.
+The installer ends with your dashboard address and a one-time **pairing code** such as `K7QM-4XPA`. Open the
+address on your computer or phone, type the code, press **Connect**: done. Step by step, with the everyday
+`sales-engine` commands: [docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md).
 
-### Quickstart: bash (Linux, macOS, Git Bash)
+**2. On this Windows PC (quick to try; runs while the PC is on).**
+
+1. Download the engine: [main.zip](https://github.com/douphealth/autonomous-website-sales-engine/archive/refs/heads/main.zip).
+2. Right-click the zip, choose **Extract All**, and open the extracted folder.
+3. Double-click **`Start Sales Engine.cmd`**.
+
+The dashboard opens at http://localhost:8000 by itself; this PC needs no code or key. The first start installs
+what the engine needs and takes a few minutes. It needs Python 3.12 or newer: if it is missing, the window says so
+and opens the Python download page (tick *Add python.exe to PATH* in the installer). Keep the window open while you
+use the engine; closing it stops the engine. Next time, double-click the same file again. If Windows asks whether
+to run the file, choose **Run** (or **More info > Run anyway**): it asks because the file came from a download.
+
+**3. The hosted dashboard (Cloudflare Pages).** If your dashboard is published at `https://<project>.pages.dev`,
+open it and connect it to an engine from 1 or 2 with a pairing code. With the Pages variable `WSE_API_URL` set to
+your engine's address, it finds the engine by itself and asks only for the code. For an engine on this PC, start it
+with `.\"Start Sales Engine.cmd" -AllowDashboard https://<project>.pages.dev` (in a Command Prompt or PowerShell
+window opened in the engine folder: in File Explorer, right-click the folder and choose **Open in Terminal**) so the
+hosted dashboard may use it, then enter `http://localhost:8000` as the engine address on that PC (no code needed
+there). Details: [docs/CLOUDFLARE_PAGES.md](docs/CLOUDFLARE_PAGES.md).
+
+### Connecting more devices
+
+* On the server: `sudo sales-engine pair` prints a new code (valid 15 minutes, works once; the installer's own code lasts 30).
+* In a dashboard that is already connected: **System > Connect another device** shows a code and a link for your
+  phone.
+* Every device gets its own key, kept only in that browser and never shown on screen. **System > Devices** lists
+  them; **Revoke** disconnects one (a lost phone, say) without touching the others.
+
+### Manual setup (developers; Linux, macOS, Git Bash)
+
+Python 3.12. From the repository root:
 
 ```bash
 python3.12 -m venv .venv
@@ -69,7 +103,7 @@ cp .env.example .env      # set API_TOKEN and POSTGRES_PASSWORD in it
 docker compose up -d --build
 ```
 
-Compose starts PostgreSQL 17 and Redis 7 (internal network only), runs `alembic upgrade head` once, then the API on http://127.0.0.1:8000 and one worker. Requests reach a container from the Docker bridge, not from loopback, so compose refuses to start without `API_TOKEN`; the UI asks for it once. The image runs as an unprivileged user and contains no `data/`, `.env`, tests or Node modules. **Docker was not available where this was written: the Dockerfile and compose file are checked structurally (YAML parsed, every referenced path present, every pip wheel resolved for linux x86_64 and aarch64) but have not been built or run.**
+Compose starts PostgreSQL 17 and Redis 7 (internal network only), runs `alembic upgrade head` once, then the API on http://127.0.0.1:8000 and one worker. Requests reach a container from the Docker bridge, not from loopback, so compose refuses to start without `API_TOKEN`. Connect a browser with a pairing code from `docker compose exec api python -m wse.app.cli pair` (the token also works, as an advanced fallback). The image runs as an unprivileged user and contains no `data/`, `.env`, tests or Node modules. **Docker was not available where this was written: the Dockerfile and compose file are checked structurally (YAML parsed, every referenced path present, every pip wheel resolved for linux x86_64 and aarch64) but have not been built or run.**
 
 ### CLI smoke test
 
@@ -114,9 +148,9 @@ Businesses without a website rarely publish an email address, and US law (TCPA) 
 ### Hosting
 
 * **Control plane** (API, database, jobs): your machine or any VPS, with `uvicorn` or Docker Compose. Cloudflare Pages serves static files only and cannot run it.
-* **Public address for the API**: prospects and providers must reach the claim links (`/claim/{slug}`), unsubscribe links (`/u/{token}`) and webhooks, so LIVE needs the API on a public https address, for example through a [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/get-started/) with `PUBLIC_BASE_URL` set to it (and `API_TOKEN` set: everything under `/api` stays behind the token).
+* **Public address for the API**: prospects and providers must reach the claim links (`/claim/{slug}`), unsubscribe links (`/u/{token}`) and webhooks, so LIVE needs the API on a public https address: the server install above gives it one, or use a [Cloudflare Tunnel](https://developers.cloudflare.com/tunnel/get-started/) with `PUBLIC_BASE_URL` set to it. Everything under `/api` then needs a paired device's key (or `API_TOKEN`).
 * **Preview sites**: served by the API at `/preview/{slug}/` (public, noindex), or exported to a Cloudflare Worker + KV with `scripts/deploy_preview_cf.py` so they are served from the edge and stay online while your machine is off. Set `PREVIEW_BASE_URL=https://preview.<your-domain>/` and a public `PUBLIC_BASE_URL` before the previews are built (or rebuild them); the export refuses pages that still link to localhost. Preview the export plan with `python scripts/deploy_preview_cf.py --dry-run`; publishing needs `DRY_RUN=false`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` and `--hostname preview.<your-domain> --zone-name <your-domain>` (not run here: it needs a Cloudflare account).
-* **Control-plane UI on Cloudflare Pages**: the Git-connected Pages project publishes the same static dashboard; it needs your engine running somewhere it can reach. Set `API_TOKEN` and `CORS_ORIGINS=https://<project>.pages.dev` in the engine's `.env`, set the Pages build variable `WSE_API_URL` to the engine's public https address and redeploy: the dashboard then asks only for the access key (`API_TOKEN`). Without `WSE_API_URL` it shows a "Your engine isn't connected yet" screen that asks for the address too and tests the connection. See [docs/CLOUDFLARE_PAGES.md](docs/CLOUDFLARE_PAGES.md).
+* **Control-plane UI on Cloudflare Pages**: the Git-connected Pages project publishes the same static dashboard; it needs your engine running somewhere it can reach. Add the Pages address to `CORS_ORIGINS` in the engine's `.env`, set the Pages build variable `WSE_API_URL` to the engine's public https address and redeploy: the dashboard then asks only for a pairing code. Without `WSE_API_URL` the connect screen asks for the engine's address too. See [docs/CLOUDFLARE_PAGES.md](docs/CLOUDFLARE_PAGES.md).
 
 ### Tests and lint
 

@@ -81,87 +81,86 @@
   <p>Starting your dashboard&hellip;</p>
 </div>
 
-<!-- Connect: shown when the dashboard cannot reach the engine by itself. -->
+<!-- Connect: shown when the dashboard cannot reach the engine by itself, and at #/connect. -->
 <section id="connect" class="connect" hidden aria-labelledby="connect-title">
-  <div id="connect-wrap" class="connect__wrap">
+  <div class="connect__wrap">
     <div class="connect__card card card--raised">
       <div class="brand">
         <svg class="logo" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><rect class="logo__bg" width="32" height="32" rx="9"/><path class="logo__ink" d="M8 9.5h16l-6.2 7.4v5.8l-3.6 1.8v-7.6z"/></svg>
         <span class="brand__name">Sales Engine</span>
       </div>
-      <h1 id="connect-title" tabindex="-1">Your engine isn&rsquo;t connected yet</h1>
-      <p id="connect-intro" class="lead">This dashboard is the remote control for your Sales Engine, the program that finds local businesses without a website and builds them one. The engine runs on your own computer or server; this page needs to know where.</p>
-      <div id="connect-message" class="alert alert--warn" role="alert" hidden></div>
-      <form id="connect-form" class="form" novalidate>
+      <div class="connect__head">
+        <h1 id="connect-title" tabindex="-1">Connect to your engine</h1>
+        <p id="connect-intro" class="lead">Enter your engine&rsquo;s address and a pairing code. This browser then stays connected.</p>
+      </div>
+      <p id="connect-invite" class="alert alert--warn connect__invite" hidden><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-shield"></use></svg><span id="connect-invite-text">Only continue if you created this code yourself.</span></p>
+      <form id="connect-form" class="form connect__form" novalidate>
+        <div id="connect-engine" class="connect__engine" hidden>
+          <span class="connect__engine-icon" aria-hidden="true"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-server"></use></svg></span>
+          <p class="connect__engine-text"><span class="connect__engine-label">Engine</span> <strong id="connect-engine-host"></strong></p>
+          <button id="connect-change" class="btn btn--ghost btn--sm" type="button" aria-label="Change the engine address">Change</button>
+        </div>
         <div class="field" id="connect-base-field">
           <label for="connect-base">Engine address</label>
-          <input id="connect-base" name="base" type="url" inputmode="url" autocomplete="url" spellcheck="false" placeholder="http://localhost:8000" aria-describedby="connect-base-help connect-base-error">
-          <p id="connect-base-help" class="help">On the computer that runs the engine this is http://localhost:8000. From a phone or another computer, use the https:// address of a tunnel to it.</p>
+          <input id="connect-base" name="base" type="url" inputmode="url" autocomplete="url" autocapitalize="off" spellcheck="false" placeholder="your-server.sslip.io" aria-describedby="connect-base-help connect-base-error">
+          <p id="connect-base-help" class="help">The address you open your engine at, like 12-34-56-78.sslip.io. On the engine&rsquo;s own computer: localhost:8000.</p>
           <p id="connect-base-error" class="field-error" hidden></p>
+          <div id="connect-base-suggest" class="field-hint connect__suggest" hidden>
+            <p id="connect-base-suggest-text">That looks like your server&rsquo;s IP address. Use its secure address, the one the server installer sets up:</p>
+            <button id="connect-base-use" class="btn btn--sm connect__suggest-btn" type="button" aria-describedby="connect-base-suggest-text"></button>
+          </div>
         </div>
         <div class="field">
-          <label for="connect-token">Access key</label>
+          <label for="connect-token">Pairing code or access key</label>
           <div class="input-group">
-            <input id="connect-token" name="token" type="password" autocomplete="off" spellcheck="false" aria-describedby="connect-token-help">
-            <button id="connect-token-show" class="btn btn--ghost btn--sm" type="button" aria-pressed="false" aria-controls="connect-token">Show</button>
+            <input id="connect-token" class="connect__code" name="credential" type="text" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" placeholder="K7QM-4XPA" aria-describedby="connect-token-help connect-token-error">
+            <button id="connect-token-show" class="btn btn--ghost btn--sm" type="button" aria-pressed="false" aria-controls="connect-token" hidden>Show</button>
           </div>
-          <p id="connect-token-help" class="help">The API_TOKEN value from your engine settings. Leave it empty only when the engine runs on this computer without a key.</p>
+          <p id="connect-token-help" class="help">8 letters and numbers. A code works once and expires soon: 15 minutes unless it was made for longer.</p>
+          <p id="connect-token-error" class="field-error" hidden></p>
         </div>
         <div class="field">
           <label class="check"><input id="connect-remember" type="checkbox" checked> <span>Remember on this device</span></label>
-          <p class="help">Untick this on a shared computer: the key is then forgotten when you close this tab.</p>
+          <p class="help">Untick this on a shared computer: the connection is then forgotten when you close the tab.</p>
         </div>
-        <div class="actions">
-          <button class="btn btn--primary" id="connect-submit" type="submit"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-link"></use></svg><span>Connect</span></button>
-          <button class="btn" id="connect-test" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-activity"></use></svg><span>Test connection</span></button>
-          <button class="btn btn--ghost" id="connect-change" type="button" hidden>Use a different address</button>
-        </div>
+        <button class="btn btn--primary btn--lg btn--block" id="connect-submit" type="submit"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-link"></use></svg><span id="connect-submit-label">Connect</span></button>
+        <button class="btn btn--ghost btn--block" id="connect-again" type="button" hidden>Connect again with this code</button>
+        <button class="btn btn--ghost btn--block" id="connect-cancel" type="button" hidden>Not now</button>
         <div id="connect-result" class="probe" aria-live="polite"></div>
       </form>
-    </div>
 
-    <section id="connect-guide" class="card guide" aria-labelledby="guide-title">
-      <h2 id="guide-title">How to start your engine</h2>
-      <p class="muted">On Windows, about five minutes the first time. You only need to do this once; after that the engine runs and you manage everything from this dashboard.</p>
-      <ol class="steps">
-        <li class="steps__item">
-          <h3>Open PowerShell in the engine folder</h3>
-          <p>In File Explorer, open the folder you downloaded the engine into (it contains a file named README). Click the address bar at the top, type <kbd>powershell</kbd> and press <kbd>Enter</kbd>. A blue or black window opens.</p>
-        </li>
-        <li class="steps__item">
-          <h3>First time only: install it and create your access key</h3>
-          <p>Copy these lines, paste them into the PowerShell window (right-click pastes) and press <kbd>Enter</kbd>. It needs Python 3.12 from python.org.</p>
-          <div class="cmd"><pre id="cmd-install" class="cmd__text"></pre><div class="cmd__bar" id="cmd-install-bar"></div></div>
-          <p class="help">This saves a new access key in the engine&rsquo;s settings file (.env) and adds this dashboard&rsquo;s address to the addresses it allows, keeping any already there. Copying also fills the key in above.</p>
-        </li>
-        <li class="steps__item">
-          <h3>Start the engine</h3>
-          <div class="cmd"><pre id="cmd-start" class="cmd__text"></pre><div class="cmd__bar" id="cmd-start-bar"></div></div>
-          <p class="help">Keep that window open: closing it stops the engine. Next time, open PowerShell in the folder and run only this line.</p>
-        </li>
-        <li class="steps__item">
-          <h3>Connect this dashboard</h3>
-          <p>Enter <strong>http://localhost:8000</strong> and the access key above, then press <strong>Test connection</strong>. If your browser asks to allow access to devices on your local network, choose <strong>Allow</strong>.</p>
-        </li>
-      </ol>
-      <details class="guide__more">
-        <summary>Use the dashboard from your phone or another computer</summary>
-        <p>Your phone cannot reach localhost on your computer. A free Cloudflare quick tunnel gives the engine a temporary https address. Leave the engine&rsquo;s window open and use a second PowerShell window.</p>
-        <ol class="steps">
-          <li class="steps__item">
-            <h3>Install the tunnel program (once)</h3>
-            <div class="cmd"><pre id="cmd-tunnel-install" class="cmd__text"></pre><div class="cmd__bar" id="cmd-tunnel-install-bar"></div></div>
-            <p class="help">If it asks you to agree to terms, type <kbd>Y</kbd> and press <kbd>Enter</kbd>. When it has finished, <strong>close that PowerShell window</strong>: Windows only finds a newly installed program in a window opened after the installation.</p>
-          </li>
-          <li class="steps__item">
-            <h3>Start the tunnel</h3>
-            <p>Open a new PowerShell window (any folder) and run:</p>
-            <div class="cmd"><pre id="cmd-tunnel" class="cmd__text"></pre><div class="cmd__bar" id="cmd-tunnel-bar"></div></div>
-            <p class="help">It prints an address ending in trycloudflare.com. Enter that address here with your access key, and keep this window open too. The address changes every time the tunnel starts, so enter the new one after a restart. For a permanent address, see the Cloudflare Tunnel guide in the engine&rsquo;s README.</p>
-          </li>
-        </ol>
-      </details>
-    </section>
+      <div class="connect__help">
+        <details class="connect__more">
+          <summary><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-key"></use></svg><span>Where do I get a code?</span><svg class="icon connect__chev" aria-hidden="true" focusable="false"><use href="#i-chevron-down"></use></svg></summary>
+          <ul class="connect__ways">
+            <li><strong>On your server:</strong> run <code>sales-engine pair</code> in PuTTY or any SSH window.</li>
+            <li><strong>On a device that&rsquo;s already connected:</strong> open System and choose Connect another device.</li>
+            <li><strong>Just installed the engine?</strong> The installer printed a code at the end.</li>
+            <li><strong>Older server, and <code>sales-engine</code> is not found?</strong> Run <code>sudo bash /opt/sales-engine/deploy/vps/install.sh</code> once: it updates the engine and adds the command.</li>
+          </ul>
+        </details>
+        <details class="connect__more">
+          <summary><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-rocket"></use></svg><span>No engine running yet?</span><svg class="icon connect__chev" aria-hidden="true" focusable="false"><use href="#i-chevron-down"></use></svg></summary>
+          <div class="connect__paths">
+            <section class="path" aria-labelledby="path-server-title">
+              <p class="path__badge">Recommended</p>
+              <h2 id="path-server-title" class="path__title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-server"></use></svg>On a server</h2>
+              <p>Runs around the clock, even when your computer is off. One command installs it, sets up a secure address and prints your first pairing code.</p>
+              <p>Follow the server guide, <a href="https://github.com/douphealth/autonomous-website-sales-engine/blob/main/docs/DEPLOY_VPS.md" target="_blank" rel="noopener noreferrer"><strong>docs/DEPLOY_VPS.md</strong></a>, in the Sales Engine project on GitHub (<span class="path__repo">douphealth/autonomous-website-sales-engine</span>).</p>
+            </section>
+            <section class="path" aria-labelledby="path-pc-title">
+              <h2 id="path-pc-title" class="path__title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-monitor"></use></svg>On this Windows PC</h2>
+              <ol class="path__steps">
+                <li><a href="https://github.com/douphealth/autonomous-website-sales-engine/archive/refs/heads/main.zip" target="_blank" rel="noopener noreferrer">Download the engine (ZIP)</a> from the Sales Engine project on GitHub (<span class="path__repo">douphealth/autonomous-website-sales-engine</span>) and unzip it.</li>
+                <li>Double-click <strong>Start Sales Engine.cmd</strong> in the unzipped folder.</li>
+                <li>Your dashboard opens at localhost:8000 by itself. Keep the engine&rsquo;s window open while you use it.</li>
+              </ol>
+            </section>
+          </div>
+        </details>
+      </div>
+      <p class="connect__foot"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-shield"></use></svg><span>Each device gets its own key, which you can revoke any time under System &rsaquo; Devices.</span></p>
+    </div>
   </div>
 </section>
 
@@ -212,7 +211,7 @@
         <svg class="icon offline-banner__icon" aria-hidden="true" focusable="false"><use href="#i-alert"></use></svg>
         <div class="offline-banner__text">
           <p class="offline-banner__title">Your engine isn&rsquo;t answering</p>
-          <p>Check that the computer running it is switched on and awake, and that the engine&rsquo;s PowerShell window is still open. The dashboard keeps trying on its own.</p>
+          <p>Check that the server or computer running it is on. On a server, <code>sales-engine status</code> shows whether the engine runs (not found? run <code>sudo bash /opt/sales-engine/deploy/vps/install.sh</code> once first); on a Windows PC, keep the engine&rsquo;s window open. The dashboard keeps trying on its own.</p>
           <p id="offline-banner-when" class="offline-banner__when"></p>
         </div>
         <button id="offline-retry" class="btn btn--sm" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg><span>Try again</span></button>
@@ -952,7 +951,7 @@
         <header class="page-head">
           <div class="page-head__text">
             <h1 id="sys-title" tabindex="-1">System</h1>
-            <p class="lead">Health of the engine, backups, alerts and this browser&rsquo;s connection.</p>
+            <p class="lead">Health of the engine, backups, alerts, this browser&rsquo;s connection and your devices.</p>
           </div>
           <div class="page-head__actions">
             <button id="sys-refresh" class="btn" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg><span>Refresh</span></button>
@@ -982,9 +981,20 @@
           <section class="card" aria-labelledby="sys-conn-title">
             <div class="card__head"><h2 id="sys-conn-title" class="card__title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-link"></use></svg>This browser</h2></div>
             <div id="sys-connection"></div>
+            <p id="sys-devices-old" class="help" hidden>Update your engine to manage devices: on the server, run <code>sudo bash /opt/sales-engine/deploy/vps/install.sh</code> (it also adds the <code>sales-engine</code> command); on a Windows PC, download the latest ZIP and start it with Start Sales Engine.cmd.</p>
             <div class="form-actions">
               <button id="disconnect" class="btn btn--danger-ghost" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-logout"></use></svg><span>Disconnect</span></button>
             </div>
+          </section>
+          <section id="sys-devices-card" class="card sys-devices" aria-labelledby="sys-devices-title" hidden>
+            <div class="card__head">
+              <h2 id="sys-devices-title" class="card__title" tabindex="-1"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-users"></use></svg>Devices</h2>
+              <button id="sys-pair-new" class="btn btn--sm btn--primary" type="button" aria-controls="sys-pair-panel" aria-expanded="false"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-plus"></use></svg><span>Connect another device</span></button>
+            </div>
+            <p class="muted sys-devices__intro">Each browser and phone connected to your engine has its own key. Revoke one and it is signed out at once; the others keep working.</p>
+            <div id="sys-pair-panel" class="pair-panel" role="region" aria-label="Pairing code for another device" hidden></div>
+            <div id="sys-devices-key"></div>
+            <div id="sys-devices"></div>
           </section>
           <section class="card sys-errors" aria-labelledby="sys-errors-title">
             <div class="card__head"><h2 id="sys-errors-title" class="card__title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-alert"></use></svg>Recent problems</h2></div>

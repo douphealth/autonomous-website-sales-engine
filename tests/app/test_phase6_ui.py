@@ -63,7 +63,12 @@ CONTRACT_PHASE7 = {
     # What came of a reply (closes its inbox item) and an unsubscribe received by hand (phase 7 review fixes).
     ("POST", "/api/leads/{id}/reply-outcome"), ("POST", "/api/leads/{id}/opt-out"),
 }
-CONTRACT = CONTRACT_PHASE6 | CONTRACT_PHASE7
+#: Phase 8: pairing codes and per-device keys (the connect screen and the System page Devices card).
+CONTRACT_PHASE8 = {
+    ("POST", "/api/pair"), ("GET", "/api/devices"), ("POST", "/api/devices/pairing-code"),
+    ("DELETE", "/api/devices/{id}"),
+}
+CONTRACT = CONTRACT_PHASE6 | CONTRACT_PHASE7 | CONTRACT_PHASE8
 
 SVG_NAMESPACE = "http://www.w3.org/2000/svg"
 LOOPBACK_HOST = re.compile(r"^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?$", re.I)
@@ -85,6 +90,20 @@ def without_comments(rel: str, text: str) -> str:
     return text
 
 
+# The only off-site addresses the page may name, exactly: the server guide and the Windows download on the
+# connect screen, each as the href of an <a> opening in a new tab. Mirrors DOC_LINKS in scripts/build-pages.mjs.
+DOC_LINKS = (
+    "https://github.com/douphealth/autonomous-website-sales-engine/blob/main/docs/DEPLOY_VPS.md",
+    "https://github.com/douphealth/autonomous-website-sales-engine/archive/refs/heads/main.zip",
+)
+DOC_ANCHOR = re.compile(r'<a href="([^"]+)" target="_blank" rel="noopener noreferrer">')
+
+
+def without_doc_links(html: str) -> str:
+    """index.html with each allowed documentation link's <a href> taken out (nothing else is exempt)."""
+    return DOC_ANCHOR.sub(lambda m: "<a>" if m.group(1) in DOC_LINKS else m.group(0), html)
+
+
 def external_urls(text: str) -> list[str]:
     found = []
     for url in URL.findall(text):
@@ -101,7 +120,7 @@ def ui_routes() -> dict[str, tuple[str, str]]:
     text = read("js/api.js")
     block = re.search(r"export const ROUTES = Object\.freeze\(\{(.*?)\}\);", text, re.S)
     assert block, "js/api.js must define ROUTES"
-    pairs = re.findall(r"(\w+): '(GET|POST|PATCH) (/api/[^']*)'", block.group(1))
+    pairs = re.findall(r"(\w+): '(GET|POST|PATCH|DELETE) (/api/[^']*)'", block.group(1))
     assert pairs, "ROUTES is empty"
     return {name: (method, path) for name, method, path in pairs}
 
@@ -133,8 +152,12 @@ def test_index_html_is_safe_under_a_strict_csp() -> None:
     assert not re.search(r"<script\b(?![^>]*\bsrc=)[^>]*>", html), "inline script"
     assert not re.search(r"<style\b|\sstyle\s*=", html, re.I), "inline style"
     assert not re.search(r"\son[a-z]+\s*=", html, re.I), "inline event handler"
-    for value in re.findall(r"\b(?:src|href)=\"([^\"]*)\"", html):
+    for value in re.findall(r"\b(?:src|href)=\"([^\"]*)\"", without_doc_links(html)):
         assert value == "" or value.startswith(("/static/", "#")), value
+    # The two documentation links: each exactly once, only on an <a> that opens in a new tab.
+    for link in DOC_LINKS:
+        assert html.count(link) == 1, link
+        assert f'<a href="{link}" target="_blank" rel="noopener noreferrer">' in html, link
     # Landmarks and live regions the UI relies on for accessibility.
     for marker in ('<main id="main"', "<header", "<nav", 'aria-live="polite"', 'role="tablist"',
                    'class="skip-link" href="#main"', '<html lang="en">'):
@@ -166,6 +189,8 @@ def test_scripts_have_no_html_or_code_sinks(rel: str) -> None:
 @pytest.mark.parametrize("rel", sorted(UI_FILES))
 def test_no_external_urls_outside_comments(rel: str) -> None:
     text = without_comments(rel, read(rel))
+    if rel == "index.html":
+        text = without_doc_links(text)
     assert external_urls(text) == [], rel
     if rel.endswith(".css"):
         assert "@import" not in text and not re.search(r"url\(\s*['\"]?(?!data:)", text), rel
@@ -670,7 +695,11 @@ test('normalizeBaseUrl accepts API addresses and explains bad ones', () => {
   assert.deepEqual(H.normalizeBaseUrl('api.example.test'), { url: 'https://api.example.test' });
   assert.deepEqual(H.normalizeBaseUrl('https://tunnel.example.test/engine//'),
     { url: 'https://tunnel.example.test/engine' });
-  const bads = ['', 'ftp://x.test', 'https://u:p@x.test', 'https://x.test/?a=1', 'https://x.test/#f', 'javascript:x'];
+  // A copied address bar keeps only the address: its ?query, #page and index.html are dropped.
+  assert.deepEqual(H.normalizeBaseUrl('https://x.test/?a=1'), { url: 'https://x.test' });
+  assert.deepEqual(H.normalizeBaseUrl('https://x.test/#f'), { url: 'https://x.test' });
+  assert.deepEqual(H.normalizeBaseUrl('https://x.test/index.html#/overview'), { url: 'https://x.test' });
+  const bads = ['', 'ftp://x.test', 'https://u:p@x.test', 'javascript:x'];
   for (const bad of bads) {
     const result = H.normalizeBaseUrl(bad);
     assert.ok(result.error && !result.url, bad);
@@ -851,8 +880,8 @@ test('client refuses a response that is not an event stream', async () => {
   await assert.rejects(new ApiClient({}).stream(ID, {}), ApiError);
 });
 
-test('ROUTES are GET, POST or PATCH paths under /api', () => {
-  for (const spec of Object.values(ROUTES)) assert.match(spec, /^(GET|POST|PATCH) \/api\/[a-z{}/-]*$/);
+test('ROUTES are GET, POST, PATCH or DELETE paths under /api', () => {
+  for (const spec of Object.values(ROUTES)) assert.match(spec, /^(GET|POST|PATCH|DELETE) \/api\/[a-z{}/-]*$/);
 });
 """
 

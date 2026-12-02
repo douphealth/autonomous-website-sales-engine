@@ -41,6 +41,10 @@ export const ROUTES = Object.freeze({
   system: 'GET /api/system',
   testAlert: 'POST /api/system/test-alert',
   backup: 'POST /api/system/backup',
+  pair: 'POST /api/pair',
+  devices: 'GET /api/devices',
+  createPairingCode: 'POST /api/devices/pairing-code',
+  revokeDevice: 'DELETE /api/devices/{id}',
 });
 
 /** Where the deployment's runtime configuration lives (dist/config.json on Pages, a route on the engine). */
@@ -63,11 +67,13 @@ export async function loadRuntimeConfig() {
 }
 
 export class ApiError extends Error {
-  constructor(status, message, body = null) {
+  constructor(status, message, body = null, retryAfter = 0) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.body = body;
+    /** Seconds from a Retry-After header (429), else 0. */
+    this.retryAfter = retryAfter;
   }
 
   get isAuth() {
@@ -134,6 +140,27 @@ export function clearConnection() {
     } catch {
       // ignore
     }
+  }
+}
+
+// The last engine ADDRESS this browser connected to (never a key), so the connect screen can
+// prefill it after a disconnect or on the next visit.
+const LAST_ENGINE_KEY = 'wse.controlPlane.lastEngine';
+
+export function loadLastEngine() {
+  try {
+    const value = globalThis.localStorage ? globalThis.localStorage.getItem(LAST_ENGINE_KEY) : '';
+    return typeof value === 'string' && /^https?:\/\/[^\s]+$/.test(value) && value.length <= 300 ? value : '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveLastEngine(base) {
+  try {
+    if (base) globalThis.localStorage.setItem(LAST_ENGINE_KEY, String(base));
+  } catch {
+    // blocked storage: the address is simply not prefilled next time
   }
 }
 
@@ -206,28 +233,29 @@ export class ApiClient {
     return { method, url: `${this.base}${path}${buildQuery(query)}` };
   }
 
-  headers(accept, json) {
+  headers(accept, json, auth = true) {
     const headers = { Accept: accept };
     if (json) headers['Content-Type'] = 'application/json';
-    if (this.token) headers.Authorization = `Bearer ${this.token}`;
+    if (this.token && auth) headers.Authorization = `Bearer ${this.token}`;
     return headers;
   }
 
   /**
    * Call a route. Resolves with the parsed JSON body (or the Response when raw is set) and
-   * rejects with ApiError for HTTP errors and network failures.
+   * rejects with ApiError for HTTP errors and network failures. auth false sends no
+   * Authorization header and no cookies (pairing: the code is the only credential).
    */
-  async request(route, { id, query, body, signal, raw = false, accept = 'application/json', quiet = false } = {}) {
+  async request(route, { id, query, body, signal, raw = false, accept = 'application/json', quiet = false, auth = true } = {}) {
     const { method, url } = this.target(route, id, query);
     let res;
     try {
       res = await fetch(url, {
         method,
-        headers: this.headers(accept, body !== undefined),
+        headers: this.headers(accept, body !== undefined, auth),
         body: body === undefined ? undefined : JSON.stringify(body),
         signal,
         cache: 'no-store',
-        credentials: this.base ? 'omit' : 'same-origin',
+        credentials: this.base || !auth ? 'omit' : 'same-origin',
         referrerPolicy: 'no-referrer',
       });
     } catch (err) {
@@ -243,7 +271,8 @@ export class ApiClient {
     const data = await readBody(res);
     this.reachable(!gatewayDown(res.status, data));
     if (!res.ok) {
-      const err = new ApiError(res.status, errorMessage(res.status, data), data);
+      const wait = Number.parseInt(res.headers.get('retry-after') || '', 10);
+      const err = new ApiError(res.status, errorMessage(res.status, data), data, Number.isFinite(wait) && wait > 0 ? wait : 0);
       if (err.isAuth && this.onAuthError && !quiet) this.onAuthError(err);
       throw err;
     }
@@ -333,6 +362,26 @@ export class ApiClient {
   testAlert() { return this.request('testAlert', { body: {} }); }
 
   backup() { return this.request('backup', { body: {} }); }
+
+  /**
+   * Trade a pairing code for this browser's own device key: {token, device}. Sends no
+   * Authorization header and no cookies; failures reject with ApiError (body.reason invalid,
+   * expired, used or locked; retryAfter seconds when locked) and never sign the app out.
+   */
+  /** Redeem a pairing code. signedIn: send this browser's current key too, so the engine does not count a mistake
+   *  against the pairing limit (used when a connected browser swaps its master key for a device key). */
+  pair(code, name, { signedIn = false } = {}) {
+    return this.request('pair', { body: { code, name: name || null }, auth: signedIn, quiet: true });
+  }
+
+  /** {devices: [{id, name, created_at, last_used_at, current}], auth: master | device | loopback}. */
+  devices(signal) { return this.request('devices', { signal }); }
+
+  /** {code: "XXXX-XXXX", expires_at, ttl_s}: a single-use code for another device. */
+  createPairingCode() { return this.request('createPairingCode', { body: {} }); }
+
+  /** Revoke a device's key at once (this browser's own included). quiet: a 401 does not sign out. */
+  revokeDevice(id, { quiet = false } = {}) { return this.request('revokeDevice', { id, quiet }); }
 
   /**
    * Find out whether this connection works, for the Connect screen. Never throws. Returns

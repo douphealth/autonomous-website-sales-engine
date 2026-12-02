@@ -454,9 +454,41 @@ class AutopilotRun(Base):
     handled_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
+# ------------------------------------------------------------------------------------------------ phase 8
+class Device(Base):
+    """A browser or phone paired with a pairing code (:mod:`wse.app.devices`). Its API key is shown once, at
+    pairing; only the key's SHA-256 is stored (``token_hash``: unique, so indexed). A revoked device keeps its row
+    (``revoked_at``) and is no longer accepted."""
+
+    __tablename__ = "devices"
+
+    id: Mapped[str] = _id_column()
+    name: Mapped[str] = mapped_column(String(60), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    created_at: Mapped[datetime] = _created_at()
+    #: Written at most every few minutes per device, not on every request.
+    last_used_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class PairingCode(Base):
+    """A short single-use pairing code (stored only as its SHA-256). ``used_at`` is set by the one redeem that
+    wins; ``created_by`` is "cli" or "dashboard"."""
+
+    __tablename__ = "pairing_codes"
+
+    id: Mapped[str] = _id_column()
+    code_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    created_by: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = _created_at()
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
 __all__ = [
     "AppEvent", "AppSetting", "AutopilotRun", "Base", "BusinessLead", "Campaign", "CampaignStatus", "Channel",
-    "ConversionEvent", "ConversionKind", "GeocodeCache", "LeadState", "LeadTransition", "NAMING_CONVENTION",
-    "OutreachMessage", "OutreachStatus", "PreviewSite", "StrEnumType", "Suppression", "SuppressionKind",
-    "SystemState", "UTCDateTime", "VerificationEvidence", "WebsiteStatus", "new_id", "utcnow",
+    "ConversionEvent", "ConversionKind", "Device", "GeocodeCache", "LeadState", "LeadTransition",
+    "NAMING_CONVENTION", "OutreachMessage", "OutreachStatus", "PairingCode", "PreviewSite", "StrEnumType",
+    "Suppression", "SuppressionKind", "SystemState", "UTCDateTime", "VerificationEvidence", "WebsiteStatus", "new_id",
+    "utcnow",
 ]

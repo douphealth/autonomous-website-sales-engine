@@ -25,6 +25,12 @@ services:
       WSE_DATA_DIR: /data
       WSE_DOTENV: ""
       API_TOKEN: ${API_TOKEN:?set API_TOKEN in .env}
+      # Requests reach the engine through Caddy, so the TCP peer is Caddy's container address. From these private
+      # networks only (Caddy on the compose network, the host's loopback), the engine takes the client address from
+      # the rightmost X-Forwarded-For entry, which Caddy sets to the real client (it replaces whatever the client
+      # sent). Rate limits, such as the pairing-code lockout, then count per real client, not one shared bucket.
+      # The engine port is published on the host's loopback only, so nothing outside the server can reach it.
+      TRUSTED_PROXIES: "127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
     volumes:
       - engine-data:/data
     ports:
