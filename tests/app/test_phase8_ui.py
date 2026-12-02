@@ -871,6 +871,34 @@ test('a link\'s engine with its own code still works, and Change without a typed
   assert.equal(connected[0].client.base, EVIL);
 });
 
+test('a production deployment address forwards to the permanent one, with the link in the fragment', async () => {
+  const preset = { api_url: ENGINE, production: true };
+  const link = `#/connect?engine=${encodeURIComponent(ENGINE)}&code=K7QM-4XPA`;
+  const moved = async (url, config) => {
+    resetPage(url);
+    let to = null;
+    loc.replace = (next) => { to = next; };
+    engine({ config });
+    const { c, connected } = makeConnect();
+    await c.boot();
+    delete loc.replace;
+    assert.deepEqual(connected, []);
+    return { to, asked: calls.map((x) => x.url) };
+  };
+  for (const hash of ['', '#/leads', link]) {
+    const r = await moved(`https://a86daaa0.dash.pages.dev/${hash}`, preset);
+    assert.equal(r.to, `https://dash.pages.dev/${hash}`);
+    assert.deepEqual(r.asked, ['./config.json']); // nothing is sent anywhere first
+  }
+  // Not from the permanent address, a branch, a branch build's deployment, a custom domain or plain http.
+  for (const [url, config] of [['https://dash.pages.dev/', preset], ['https://my-branch.dash.pages.dev/', preset],
+    ['https://a86daaa0.dash.pages.dev/', { api_url: ENGINE }], ['https://a86daaa0.dash.example/', preset],
+    ['https://a86daaa0.dash.pages.dev.evil.example/', preset], ['http://a86daaa0.dash.pages.dev/', preset]]) {
+    assert.equal((await moved(url, config)).to, null, url);
+  }
+  assert.deepEqual(H.parseRuntimeConfig({ api_url: ENGINE, production: 'yes' }), { apiUrl: ENGINE });
+});
+
 test('a dashboard with a preset engine ignores a link naming another one', async () => {
   resetPage(`https://dash.example.pages.dev/#/connect?engine=${encodeURIComponent(EVIL)}&code=K7QM-4XPA`);
   const saved = { base: ENGINE, token: DEVICE_KEY };
@@ -1009,6 +1037,106 @@ test('a saved key for another engine is never sent to the engine a link names', 
 });
 
 // ----- an engine older than pairing codes ---------------------------------------------------------
+
+test('after an outage, Connect with an empty field uses the connection this browser already has', async () => {
+  for (const preset of [{ api_url: ENGINE }, null]) {
+    resetPage();
+    localStorage.setItem('wse.controlPlane.connection', JSON.stringify({ base: ENGINE, token: DEVICE_KEY }));
+    let down = true;
+    engine({ config: preset, other: () => { if (down) throw new TypeError('Failed to fetch'); return null; } });
+    const { c, connected } = makeConnect();
+    await c.boot();
+    assert.match(byId('connect-intro').textContent, /saved connection[\s\S]*no new code/);
+    assert.equal(connected.length, 0);
+    down = false;
+    await c.attempt();
+    assert.equal(connected.length, 1);
+    assert.equal(connected[0].client.token, DEVICE_KEY);
+    assert.equal(fetched('/api/pair').length, 0);
+  }
+  // A connection the engine no longer accepts asks for a code, and a key for another engine is never sent.
+  resetPage();
+  const revokedKey = `wsed_${'X'.repeat(43)}`;
+  localStorage.setItem('wse.controlPlane.connection', JSON.stringify({ base: ENGINE, token: revokedKey }));
+  engine({ config: { api_url: ENGINE } });
+  const revoked = makeConnect();
+  await revoked.c.boot();
+  await revoked.c.attempt();
+  assert.equal(revoked.connected.length, 0);
+  assert.match(byId('connect-token-error').textContent, /Enter a pairing code/);
+  // Down at load, then back and refusing the key: the intro no longer says that no code is needed.
+  resetPage();
+  localStorage.setItem('wse.controlPlane.connection', JSON.stringify({ base: ENGINE, token: revokedKey }));
+  let offlineNow = true;
+  engine({
+    config: { api_url: ENGINE },
+    other: () => { if (offlineNow) throw new TypeError('Failed to fetch'); return null; },
+  });
+  const late = makeConnect();
+  await late.c.boot();
+  offlineNow = false;
+  await late.c.attempt();
+  assert.equal(late.connected.length, 0);
+  assert.equal(byId('connect-intro').textContent, 'Enter a pairing code to connect this browser.');
+  resetPage();
+  localStorage.setItem('wse.controlPlane.connection', JSON.stringify({ base: EVIL, token: DEVICE_KEY }));
+  engine({ config: { api_url: ENGINE } });
+  const other = makeConnect();
+  await other.c.boot();
+  await other.c.attempt();
+  assert.equal(other.connected.length, 0);
+  assert.ok(calls.every((x) => !x.auth));
+});
+
+test('the engine\'s own dashboard is offline: its saved connection is kept, and a link cannot replace it', async () => {
+  for (const hash of ['', `#/connect?engine=${encodeURIComponent(EVIL)}&code=K7QM-4XPA`]) {
+    resetPage(`${ENGINE}/${hash}`);
+    localStorage.setItem('wse.controlPlane.connection', JSON.stringify({ base: '', token: DEVICE_KEY }));
+    mockFetch((call) => {
+      if (call.url === './config.json') return notFound();
+      throw new TypeError('Failed to fetch');
+    });
+    const { c, connected } = makeConnect();
+    await c.boot();
+    assert.equal(c.fixedBase, '');
+    assert.equal(byId('connect-base-field').hidden, true);
+    if (hash) assert.match(byId('connect-result').textContent, /This link was ignored/);
+    else assert.match(byId('connect-intro').textContent, /saved connection[\s\S]*no new code/);
+    assert.equal(connected.length, 0);
+    assert.ok(calls.every((x) => !x.url.startsWith(EVIL)));
+    assert.equal(loadConnection().token, DEVICE_KEY);
+  }
+});
+
+test('a code refused on a temporary address goes to the permanent one with the engine it is for', () => {
+  const href = (pageOrigin) => {
+    resetPage();
+    const { c } = makeConnect();
+    const info = H.describeProbe({ kind: 'cors', base: ENGINE, pageOrigin });
+    c.renderResult(info, 'K7QM-4XPA', ENGINE);
+    return new URL(byId('connect-result').querySelector('.probe__open').getAttribute('href'));
+  };
+  const away = href('https://my-branch.dash.pages.dev');
+  assert.equal(away.origin, 'https://dash.pages.dev');
+  assert.equal(away.hash, `#/connect?engine=${encodeURIComponent(ENGINE)}&code=K7QM-4XPA`);
+  // The engine's own dashboard needs no engine named.
+  const own = href('https://dash.example.com');
+  assert.equal(own.origin, ENGINE);
+  assert.equal(own.hash, '#/connect?code=K7QM-4XPA');
+});
+
+test('the engine\'s own dashboard says it is restarting, and stays on this engine', async () => {
+  const badGateway = () => new Response('', { status: 502 });
+  for (const hash of ['', '#/connect?code=K7QM-4XPA']) {
+    resetPage(`${ENGINE}/${hash}`);
+    mockFetch((call) => (call.url === './config.json' ? notFound() : badGateway()));
+    const { c } = makeConnect();
+    await c.boot();
+    assert.equal(c.fixedBase, '');
+    assert.equal(byId('connect-base-field').hidden, true);
+    if (!hash) assert.match(byId('connect-result').textContent, /not running right now/);
+  }
+});
 
 test('an engine older than pairing codes says how to update it before a code is typed', async () => {
   resetPage();

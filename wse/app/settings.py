@@ -231,6 +231,28 @@ class Settings:
             secret_key=check_secret_key(r.opt("SECRET_KEY")),
         )
 
+    def allows_origin(self, origin: str | None) -> bool:
+        """Whether a browser page on ``origin`` (an ``Origin`` header) may call the API: listed in CORS_ORIGINS, or a
+        deployment or branch address (``https://<label>.<project>.pages.dev``) of a listed Cloudflare Pages project,
+        where only that project can publish. Without API_TOKEN (requests from this machine need no key) only listed
+        origins count."""
+        normalized = normalize_origin(origin) if origin is not None else None
+        if normalized is None:
+            return False
+        if normalized in self.cors_origins:
+            return True
+        match = _PAGES_DEPLOYMENT.fullmatch(normalized)
+        return bool(match and self.api_token and f"https://{match['project']}" in self.cors_origins)
+
+    @property
+    def frame_origins(self) -> tuple[str, ...]:
+        """CSP ``frame-ancestors`` sources for the pages :meth:`allows_origin` accepts."""
+        out = list(self.cors_origins)
+        if self.api_token:
+            out += [f"https://*.{origin.removeprefix('https://')}" for origin in self.cors_origins
+                    if _PAGES_PROJECT.fullmatch(origin)]
+        return tuple(out)
+
     @property
     def is_sqlite(self) -> bool:
         return self.database_url.startswith("sqlite")
@@ -266,6 +288,9 @@ def mask_url_password(url: str) -> str:
 _ORIGIN = re.compile(r"^(?P<scheme>https?)://(?P<host>\[[0-9a-fA-F:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)"
                      r"(?::(?P<port>\d{1,5}))?/?$", re.IGNORECASE)
 _DEFAULT_PORTS = {"http": "80", "https": "443"}
+#: A Cloudflare Pages project's own address, and one of its deployment or branch addresses (normalized origins).
+_PAGES_PROJECT = re.compile(r"https://[a-z0-9-]+\.pages\.dev")
+_PAGES_DEPLOYMENT = re.compile(r"https://[a-z0-9-]+\.(?P<project>[a-z0-9-]+\.pages\.dev)")
 
 
 def normalize_origin(value: str) -> str | None:

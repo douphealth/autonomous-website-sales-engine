@@ -14,6 +14,8 @@
 //                              an https:// origin (or http://localhost / 127.0.0.1 for testing),
 //                              else "". With an address preset, the dashboard only asks for the
 //                              access key. Never a secret: it is public, like every file here.
+//                              A build of main on Cloudflare adds "production": true, which sends a
+//                              one-off deployment address to the project's permanent one.
 //   _headers                   noindex, no-referrer, DENY framing, nosniff and a strict CSP;
 //                              config.json is revalidated on every load (no-cache)
 //   robots.txt                 disallow everything
@@ -237,7 +239,8 @@ const preset = presetApiUrl(process.env.WSE_API_URL);
 if (preset.reason) {
   console.warn(`build-pages: WSE_API_URL ignored (${preset.reason}); config.json leaves the engine address empty`);
 }
-const CONFIG = `${JSON.stringify({ api_url: preset.url })}\n`;
+const production = process.env.CF_PAGES === '1' && process.env.CF_PAGES_BRANCH === 'main';
+const CONFIG = `${JSON.stringify({ api_url: preset.url, ...(production ? { production } : {}) })}\n`;
 if (Object.keys(files).some((name) => !GENERATED.includes(name) && !Object.values(PUBLISH).includes(name))) {
   fail('internal: an output file is neither published nor generated');
 }

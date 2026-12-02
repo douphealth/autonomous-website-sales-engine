@@ -162,7 +162,7 @@ def test_boot_order_is_link_then_preset_then_same_origin_then_saved_then_the_con
     assert boot
     body = boot.group(1)
     steps = [body.index(marker) for marker in (
-        "parseConnectLink(globalThis.location.hash)", "history.replaceState(", "await loadRuntimeConfig()",
+        "parseConnectLink(hash)", "history.replaceState(", "await loadRuntimeConfig()",
         "if (link) return this.showLink(link);", "if (this.runtime.apiUrl)",
         "new ApiClient({ token: saved && !saved.base", "if (saved && saved.base)", "return this.show({});")]
     assert steps == sorted(steps)
@@ -527,7 +527,7 @@ import { ApiClient, ApiError, loadRuntimeConfig } from './js/api.js';
 
 const ID = '0123456789abcdef0123456789abcdef';
 const LEAD = 'fedcba9876543210fedcba9876543210';
-const PAGE = 'https://dash.example.pages.dev/#/overview';
+const PAGE = 'https://dash-example.pages.dev/#/overview';
 const HEALTH = { ok: true, db: 'sqlite', queue: 'inprocess', dry_run: true, version: '0.7.0' };
 
 function mockFetch(handler) {
@@ -597,7 +597,7 @@ test('probe: ok when health and config answer', async () => {
     : json({ dry_run: true, professions: [] })));
   const r = await client().probe({ pageHref: PAGE });
   assert.equal(r.kind, 'ok');
-  assert.equal(r.pageOrigin, 'https://dash.example.pages.dev');
+  assert.equal(r.pageOrigin, 'https://dash-example.pages.dev');
   assert.deepEqual(calls.map((c) => c.url), ['http://localhost:8000/api/health', 'http://localhost:8000/api/config']);
   assert.equal(calls[1].init.headers.Authorization, `Bearer ${'k'.repeat(32)}`);
   assert.equal(H.describeProbe(r).ok, true);
@@ -625,16 +625,16 @@ test('probe: cors when only the no-cors request gets an answer, with a fix that 
   // An engine on this PC: its own dashboard needs no code (the button), or one short command run
   // from a Command Prompt allows this https dashboard. No PowerShell wall, no .env rewriting.
   assert.equal(info.open, 'http://localhost:8000/');
-  assert.equal(info.fix, '"Start Sales Engine.cmd" -AllowDashboard https://dash.example.pages.dev');
+  assert.equal(info.fix, '"Start Sales Engine.cmd" -AllowDashboard https://dash-example.pages.dev');
   assert.match(info.message, /Command Prompt in the engine folder/);
   for (const text of [info.fix, info.message, info.hint]) {
     assert.doesNotMatch(text, /\[IO\.File\]|PowerShell|Add-Content|>>/);
   }
   // Started another way: the plain .env edit, adding to (never replacing) the addresses already allowed.
-  assert.match(info.hint, /add https:\/\/dash\.example\.pages\.dev to the end of the CORS_ORIGINS line/);
+  assert.match(info.hint, /add https:\/\/dash-example\.pages\.dev to the end of the CORS_ORIGINS line/);
   assert.match(info.hint, /comma/);
   assert.match(info.hint, /restart the engine/);
-  assert.match(info.hint, /CORS_ORIGINS=https:\/\/dash\.example\.pages\.dev$/);
+  assert.match(info.hint, /CORS_ORIGINS=https:\/\/dash-example\.pages\.dev$/);
   // The start script only takes an https dashboard: a plain-http one gets the .env hint alone.
   const plain = H.describeProbe({ kind: 'cors', base: 'http://localhost:8000', pageOrigin: 'http://127.0.0.1:8766' });
   assert.equal(plain.fix, '');
@@ -643,7 +643,7 @@ test('probe: cors when only the no-cors request gets an answer, with a fix that 
   assert.match(plain.hint, /CORS_ORIGINS=http:\/\/127\.0\.0\.1:8766$/);
   // An engine on another computer of the local network: no start-script command, no own-dashboard button.
   const lan = H.describeProbe({ kind: 'cors', base: 'http://192.168.1.20:8000',
-    pageOrigin: 'https://dash.example.pages.dev' });
+    pageOrigin: 'https://dash-example.pages.dev' });
   assert.equal(lan.fix, '');
   assert.equal(lan.open, '');
   assert.match(lan.hint, /CORS_ORIGINS/);
@@ -653,13 +653,69 @@ test('probe: cors when only the no-cors request gets an answer, with a fix that 
   assert.match(bare.message, /CORS_ORIGINS/);
 });
 
+test('probe: a proxy answering for an engine that is down is not called a CORS refusal', async () => {
+  const opaque = (url, init) => (init.mode === 'no-cors' ? new Response(null, { status: 200 }) : offline());
+  const tried = [];
+  for (const [serves, kind] of [[true, 'cors'], [false, 'unreachable']]) {
+    globalThis.Image = class {
+      set src(url) { tried.push(url); queueMicrotask(() => (serves ? this.onload() : this.onerror())); }
+    };
+    mockFetch(opaque);
+    const r = await client({ base: 'https://engine.example.test' }).probe({ pageHref: PAGE });
+    assert.equal(r.kind, kind);
+    assert.equal(r.gateway, serves ? undefined : true);
+    // An engine on this PC has no proxy in front of it: its icon is not asked for.
+    mockFetch(opaque);
+    assert.equal((await client().probe({ pageHref: PAGE })).kind, 'cors');
+  }
+  delete globalThis.Image;
+  assert.equal(tried.length, 2);
+  assert.match(tried[0], /^https:\/\/engine\.example\.test\/static\/favicon\.svg\?\d+$/);
+  // The same when the proxy's error page can be read (the engine's own dashboard), but not for any other page.
+  for (const status of [502, 503, 504, 530]) {
+    mockFetch(() => html(status));
+    const r = await new ApiClient({}).probe({ pageHref: 'https://engine.example.test/' });
+    assert.deepEqual([r.kind, r.gateway, r.status], ['unreachable', true, status]);
+  }
+  const info = H.describeProbe({ kind: 'unreachable', gateway: true, base: 'https://engine.example.test' });
+  assert.match(info.title, /not running right now/);
+  assert.match(info.message, /wait a minute[\s\S]*Connect again/);
+  assert.match(info.message, /Start Sales Engine\.cmd[\s\S]*sales-engine restart/);
+  assert.doesNotMatch(`${info.message} ${info.hint}`, /CORS_ORIGINS|\.env/);
+});
+
+test('a temporary address of the dashboard points to its permanent one, never to the settings file', () => {
+  for (const base of ['https://203-0-113-7.sslip.io', 'http://localhost:8000', 'http://192.168.1.20:8000']) {
+    for (const label of ['a86daaa0', 'my-branch']) {
+      const info = H.describeProbe({ kind: 'cors', base, pageOrigin: `https://${label}.dash.pages.dev` });
+      assert.equal(info.open, 'https://dash.pages.dev/');
+      assert.match(info.message, /permanent address is https:\/\/dash\.pages\.dev\./);
+      const said = `${info.title} ${info.message} ${info.fix} ${info.hint}`;
+      assert.doesNotMatch(said, /CORS_ORIGINS|AllowDashboard|\.env/);
+      // An up-to-date engine refuses too when the project is not listed: never blame its age outright.
+      if (base.startsWith('https:')) assert.match(info.hint, /^If the permanent address connects/);
+    }
+  }
+  // The permanent address itself and a custom domain still get the settings advice.
+  for (const pageOrigin of ['https://dash.pages.dev', 'https://dash.example.com']) {
+    const info = H.describeProbe({ kind: 'cors', base: 'https://203-0-113-7.sslip.io', pageOrigin });
+    assert.match(info.hint, /CORS_ORIGINS/);
+  }
+});
+
+test('a code for an engine on this PC comes from its own command', () => {
+  const ask = (base) => H.describeProbe({ kind: 'needs_key', base, health: { ok: true, pairing: true } }).hint;
+  assert.match(ask('http://localhost:8000'), /\.venv\\Scripts\\python\.exe -m wse\.app\.cli pair/);
+  assert.doesNotMatch(ask('https://203-0-113-7.sslip.io'), /python\.exe/);
+});
+
 test('envSetupCommands and corsFixCommand merge into .env instead of appending', () => {
-  const cmds = H.envSetupCommands({ pageOrigin: 'https://dash.example.pages.dev/#/x', key: 'Abc_-123' });
+  const cmds = H.envSetupCommands({ pageOrigin: 'https://dash-example.pages.dev/#/x', key: 'Abc_-123' });
   assert.equal(cmds.length, 3);
   assert.match(cmds[0], /New-Item -ItemType File \.env/);
   assert.match(cmds[0], /\[IO\.File\]::ReadAllLines/);
   assert.match(cmds[1], /CORS_ORIGINS/);
-  assert.match(cmds[1], /'https:\/\/dash\.example\.pages\.dev'/);
+  assert.match(cmds[1], /'https:\/\/dash-example\.pages\.dev'/);
   assert.match(cmds[1], /Select-Object -Last 1/);
   assert.match(cmds[1], /Select-Object -Unique/);
   assert.match(cmds[2], /\[IO\.File\]::WriteAllLines/);
@@ -676,8 +732,8 @@ test('envSetupCommands and corsFixCommand merge into .env instead of appending',
   assert.deepEqual(H.envSetupCommands({ pageOrigin: 'nonsense', key: 'bad key!' }), []);
   // A key that could break out of the PowerShell string is never put in a command.
   assert.doesNotMatch(H.envSetupCommands({ pageOrigin: PAGE, key: "x'; Remove-Item *" }).join(' '), /Remove-Item/);
-  assert.equal(H.corsFixCommand('https://dash.example.pages.dev'),
-    H.envSetupCommands({ pageOrigin: 'https://dash.example.pages.dev' }).join('; '));
+  assert.equal(H.corsFixCommand('https://dash-example.pages.dev'),
+    H.envSetupCommands({ pageOrigin: 'https://dash-example.pages.dev' }).join('; '));
   assert.equal(H.corsFixCommand('javascript:alert(1)'), '');
   // The connect screen no longer hands out install commands or generated keys.
   assert.equal(H.installCommands, undefined);
@@ -729,13 +785,13 @@ test('describeProbe has a title and a next step for every outcome', () => {
     'wrong_key', 'loopback_only', 'server_error', 'something_else'];
   for (const kind of kinds) {
     const info = H.describeProbe({ kind, base: 'https://engine.example.test',
-      pageOrigin: 'https://dash.example.pages.dev' });
+      pageOrigin: 'https://dash-example.pages.dev' });
     assert.equal(info.ok, kind === 'ok', kind);
     assert.ok(info.title && info.message, kind);
     assert.doesNotMatch(info.message, /undefined|null/, kind);
   }
   assert.equal(H.describeProbe(null).kind, 'unknown');
-  assert.equal(H.corsOriginsLine('https://dash.example.pages.dev/#/setup'), 'CORS_ORIGINS=https://dash.example.pages.dev');
+  assert.equal(H.corsOriginsLine('https://dash-example.pages.dev/#/setup'), 'CORS_ORIGINS=https://dash-example.pages.dev');
   assert.equal(H.corsOriginsLine('nonsense'), 'CORS_ORIGINS=');
 });
 
@@ -1092,7 +1148,7 @@ def test_phase7_helpers_chart_math_and_connection_probe_under_node(tmp_path: Pat
 # ---------------------------------------------------------------------------------------------
 
 POWERSHELLS = [p for p in (shutil.which("powershell"), shutil.which("pwsh")) if p]
-FIXTURE_ORIGIN = "https://dash.example.pages.dev"
+FIXTURE_ORIGIN = "https://dash-example.pages.dev"
 FIXTURE_KEY = "NewFixtureKey_0123456789"
 ENV_BEFORE = (
     "# engine settings (fixture)\n"
@@ -1193,11 +1249,11 @@ def test_ui_modules_link_without_missing_exports(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------------------------
 
 
-def run_build(tmp_path: Path, api_url: str | None) -> tuple[subprocess.CompletedProcess[str], Path]:
+def run_build(tmp_path: Path, api_url: str | None, **extra: str) -> tuple[subprocess.CompletedProcess[str], Path]:
     root = tmp_path / "site"
     shutil.copytree(REPO / "scripts", root / "scripts")
     shutil.copytree(STATIC, root / "api" / "static")
-    env = {k: v for k, v in os.environ.items() if k != "WSE_API_URL"}
+    env = {k: v for k, v in os.environ.items() if k != "WSE_API_URL" and not k.startswith("CF_PAGES")} | extra
     if api_url is not None:
         env["WSE_API_URL"] = api_url
     assert NODE is not None
@@ -1232,6 +1288,15 @@ def test_pages_build_writes_config_json(tmp_path: Path, api_url: str | None, exp
     assert re.search(r"(?m)^/config\.json\n  Cache-Control: no-cache$", headers)
     published = re.search(r"const PUBLISH = \{(.*?)\};", BUILD_SCRIPT.read_text(encoding="utf-8"), re.S)
     assert published and "'config.json'" not in published.group(1)  # generated, never copied from api/static
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@pytest.mark.parametrize(("branch", "expected"), [
+    ("main", {"api_url": "", "production": True}), ("campaign-app", {"api_url": ""})])
+def test_pages_build_marks_production(tmp_path: Path, branch: str, expected: dict[str, object]) -> None:
+    result, dist = run_build(tmp_path, None, CF_PAGES="1", CF_PAGES_BRANCH=branch)
+    assert result.returncode == 0, result.stderr
+    assert json.loads((dist / "config.json").read_text(encoding="utf-8")) == expected
 
 
 REPO_URL = "https://github.com/douphealth/autonomous-website-sales-engine"

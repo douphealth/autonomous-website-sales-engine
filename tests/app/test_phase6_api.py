@@ -317,6 +317,46 @@ async def test_cors_and_private_network_preflight(settings: Settings, session_fa
         assert write.status_code == 201
 
 
+def test_pages_deployment_addresses_follow_their_project() -> None:
+    ui = "fixture-ui.pages.dev"
+    s = Settings.from_env(env={"CORS_ORIGINS": f"https://{ui},https://b.other.pages.dev,https://plain.example.com",
+                               "API_TOKEN": TOKEN}, dotenv_path=None)
+    for origin in (f"https://{ui}", f"https://a86daaa0.{ui}", f"https://my-branch.{ui}", f"HTTPS://A86DAAA0.{ui}:443",
+                   "https://b.other.pages.dev"):
+        assert s.allows_origin(origin), origin
+    for refused in (None, "", "null", "https://pages.dev", "https://evil.pages.dev", f"http://a86daaa0.{ui}",
+                   f"https://a86daaa0.{ui}:8443", f"https://x.y.{ui}", f"https://evil-{ui}", f"https://evil{ui}",
+                   f"https://.{ui}", f"https://a86daaa0.{ui}.evil.example", f"https://evil.example/a86daaa0.{ui}",
+                   f"https://a86daaa0.{ui}@evil.example", f"https://evil.example\n.{ui}", f"https://a86daaa0.{ui}.",
+                   "https://other.pages.dev", "https://c.other.pages.dev", "https://x.b.other.pages.dev",
+                   "https://x.plain.example.com"):
+        assert not s.allows_origin(refused), refused
+    assert s.frame_origins == (*s.cors_origins, f"https://*.{ui}")
+    # Without a key, pages on this machine's browser need none: only the exact list counts.
+    keyless = dataclasses.replace(s, api_token=None)
+    assert keyless.allows_origin(f"https://{ui}") and not keyless.allows_origin(f"https://a86daaa0.{ui}")
+    assert keyless.frame_origins == keyless.cors_origins
+
+
+async def test_pages_deployment_address_may_call_the_api(settings: Settings, tmp_path: Path,
+                                                         session_factory: async_sessionmaker[AsyncSession]) -> None:
+    configured = dataclasses.replace(settings, cors_origins=(UI_ORIGIN,), api_token=TOKEN)
+    deployment = UI_ORIGIN.replace("https://", "https://a86daaa0.")
+    body = {"region": "-83.1,39.9,-82.9,40.1", "profession": "plumber"}
+    async with serve(configured, session_factory, tmp_path) as api:
+        preflight = await api.client.options("/api/pair", headers={
+            "Origin": deployment, "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type"})
+        assert preflight.status_code == 204 and preflight.headers["access-control-allow-origin"] == deployment
+        # Allowed by origin only: the key is still required.
+        for auth, status in (({}, 401), ({"Authorization": f"Bearer {TOKEN}"}, 201)):
+            res = await api.client.post("/api/campaigns", headers={"Origin": deployment, **auth}, json=body)
+            assert res.status_code == status and res.headers["access-control-allow-origin"] == deployment
+        stranger = await api.client.post("/api/campaigns", json=body, headers={
+            "Origin": "https://evil.pages.dev", "Authorization": f"Bearer {TOKEN}"})
+        assert stranger.status_code == 403 and "access-control-allow-origin" not in stranger.headers
+
+
 async def test_without_cors_origins_nothing_is_allowed(api: Api) -> None:
     preflight = await api.client.options("/api/campaigns", headers={
         "Origin": UI_ORIGIN, "Access-Control-Request-Method": "GET"})
@@ -620,7 +660,8 @@ async def test_events_stream_snapshots_and_closes(settings: Settings, session_fa
 
 
 async def test_event_streams_end_for_a_shutdown_and_after_their_lifetime(
-        settings: Settings, session_factory: async_sessionmaker[AsyncSession], tmp_path: Path) -> None:
+        settings: Settings, session_factory: async_sessionmaker[AsyncSession], tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression: a UI watching a RUNNING campaign kept uvicorn's graceful shutdown waiting forever."""
     async with serve(settings, session_factory, tmp_path, sse_poll_s=0.02, sse_max_s=0.3) as api:
         running = await add_campaign(api.sf, status=CampaignStatus.RUNNING)
@@ -628,10 +669,18 @@ async def test_event_streams_end_for_a_shutdown_and_after_their_lifetime(
         bounded = await asyncio.wait_for(api.client.get(f"/api/campaigns/{running.id}/events"), 10)
         assert bounded.text.count("event: snapshot") == 1 and asyncio.get_running_loop().time() - started < 5
     async with serve(settings, session_factory, tmp_path, sse_poll_s=0.02, sse_max_s=600) as api:
+        shutdown, waiting = api.app.state.wse.shutdown, asyncio.Event()
+        wait = shutdown.wait
+
+        async def between_polls() -> bool:
+            waiting.set()  # the stream has sent its first snapshot
+            return bool(await wait())
+
+        monkeypatch.setattr(shutdown, "wait", between_polls)
         stream = asyncio.create_task(api.client.get(f"/api/campaigns/{running.id}/events"))
-        await asyncio.sleep(0.2)
+        await asyncio.wait_for(waiting.wait(), 10)
         assert not stream.done()
-        api.app.state.wse.shutdown.set()  # what SIGINT/SIGTERM under uvicorn does (see chain_shutdown_signals)
+        shutdown.set()  # what SIGINT/SIGTERM under uvicorn does (see chain_shutdown_signals)
         ended = await asyncio.wait_for(stream, 5)
         assert ended.status_code == 200 and ended.text.count("event: snapshot") == 1
 

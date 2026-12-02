@@ -11,7 +11,7 @@
 Anything else is refused: 401 (``WWW-Authenticate: Bearer``) when API_TOKEN is set or a bearer value was sent,
 else 403 telling the operator to set API_TOKEN. The kind is left in ``request.state.auth`` (and the device id in
 ``request.state.device_id``). Either way, a state-changing request (POST/PATCH/PUT/DELETE) that carries an
-``Origin`` header must come from the API's own origin or one listed in ``CORS_ORIGINS`` (cross-site request forgery
+``Origin`` header must come from the API's own origin or one ``CORS_ORIGINS`` allows (cross-site request forgery
 guard for the loopback mode).
 
 :func:`client_ip` names the client for rate limits: the TCP peer, or the rightmost valid ``X-Forwarded-For`` address
@@ -93,7 +93,7 @@ def origin_allowed(request: Request, settings: Settings) -> bool:
     normalized = normalize_origin(origin)
     if normalized is None:
         return False
-    if normalized in settings.cors_origins:
+    if settings.allows_origin(normalized):
         return True
     host = request.headers.get("host", "").strip().lower()
     own = {f"http://{host}", f"https://{host}"}
