@@ -192,6 +192,12 @@ def make_stubs(tmp_path: Path) -> Path:
     return bin_dir
 
 
+def stubbed(bash: str, script: Path, *args: str) -> list[str]:
+    """The command that runs ``script`` with the stubs first on PATH. They are added inside bash: Git for Windows'
+    bin/bash.exe is a launcher that puts its own /usr/bin (the real id and sudo) ahead of the PATH it is given."""
+    return [bash, "-c", 'PATH="$(cd "$STUB_BIN" && pwd):$PATH"; exec bash "$@"', "bash", script.as_posix(), *args]
+
+
 def run_helper(tmp_path: Path, *args: str, uid: str = "0", **extra: str) -> subprocess.CompletedProcess[str]:
     bash = _stub_bash()
     app = tmp_path / "app"
@@ -200,9 +206,9 @@ def run_helper(tmp_path: Path, *args: str, uid: str = "0", **extra: str) -> subp
         (app / "deploy" / "vps").mkdir(parents=True)
         # A stand-in settings file: the helper may read SITE_ADDRESS from it and nothing else.
         (app / ".env").write_bytes(b"API_TOKEN=stub-token-never-shown\nSITE_ADDRESS=engine.example.test\n")
-    env = {**_clean_environ(), "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+    env = {**_clean_environ(), "STUB_BIN": bin_dir.as_posix(),
            "APP_DIR": app.as_posix(), "STUB_LOG": (tmp_path / "docker.log").as_posix(), "STUB_UID": uid, **extra}
-    return subprocess.run([bash, HELPER.as_posix(), *args], capture_output=True, text=True, env=env, timeout=60)
+    return subprocess.run(stubbed(bash, HELPER, *args), capture_output=True, text=True, env=env, timeout=60)
 
 
 def _clean_environ() -> dict[str, str]:
@@ -338,7 +344,7 @@ class Server:
         gitconfig.write_bytes(b"")
         bin_dir = make_stubs(tmp_path)
         # No system or user git configuration (core.autocrlf would turn the scripts' LF into CRLF on Windows).
-        self.env = {**_clean_environ(), "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        self.env = {**_clean_environ(), "STUB_BIN": bin_dir.as_posix(),
                     "STUB_LOG": (tmp_path / "docker.log").as_posix(), "STUB_UID": "0", "STUB_HEALTHY": "1",
                     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": gitconfig.as_posix(),
                     "GIT_AUTHOR_NAME": "test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
@@ -385,7 +391,7 @@ class Server:
         return self.git("rev-parse", "--abbrev-ref", "HEAD", cwd=self.app), self.git("rev-parse", "HEAD", cwd=self.app)
 
     def _run(self, script: Path, *args: str, **extra: str) -> subprocess.CompletedProcess[str]:
-        result = subprocess.run([self.bash, script.as_posix(), *args], capture_output=True, text=True,
+        result = subprocess.run(stubbed(self.bash, script, *args), capture_output=True, text=True,
                                 env={**self.env, **extra}, timeout=300)
         assert FAKE_KEY not in result.stdout + result.stderr, "the access key must never be printed"
         return result
