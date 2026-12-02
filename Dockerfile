@@ -44,6 +44,9 @@ COPY wse/ ./wse/
 COPY api/ ./api/
 COPY cf-worker/ ./cf-worker/
 COPY scripts/deploy_preview_cf.py ./scripts/deploy_preview_cf.py
+# COPY keeps the checkout's file modes; a checkout made with a private umask (077) has owner-only files, which the
+# runtime user could not read, so the engine would not start. Read access only: the files stay owned by root.
+RUN chmod -R a+rX /app
 
 USER wse:wse
 
