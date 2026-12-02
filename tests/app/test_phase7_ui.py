@@ -162,7 +162,7 @@ def test_boot_order_is_link_then_preset_then_same_origin_then_saved_then_the_con
     assert boot
     body = boot.group(1)
     steps = [body.index(marker) for marker in (
-        "parseConnectLink(globalThis.location.hash)", "history.replaceState(", "await loadRuntimeConfig()",
+        "parseConnectLink(hash)", "history.replaceState(", "await loadRuntimeConfig()",
         "if (link) return this.showLink(link);", "if (this.runtime.apiUrl)",
         "new ApiClient({ token: saved && !saved.base", "if (saved && saved.base)", "return this.show({});")]
     assert steps == sorted(steps)
@@ -1193,11 +1193,11 @@ def test_ui_modules_link_without_missing_exports(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------------------------
 
 
-def run_build(tmp_path: Path, api_url: str | None) -> tuple[subprocess.CompletedProcess[str], Path]:
+def run_build(tmp_path: Path, api_url: str | None, **extra: str) -> tuple[subprocess.CompletedProcess[str], Path]:
     root = tmp_path / "site"
     shutil.copytree(REPO / "scripts", root / "scripts")
     shutil.copytree(STATIC, root / "api" / "static")
-    env = {k: v for k, v in os.environ.items() if k != "WSE_API_URL"}
+    env = {k: v for k, v in os.environ.items() if k != "WSE_API_URL" and not k.startswith("CF_PAGES")} | extra
     if api_url is not None:
         env["WSE_API_URL"] = api_url
     assert NODE is not None
@@ -1232,6 +1232,15 @@ def test_pages_build_writes_config_json(tmp_path: Path, api_url: str | None, exp
     assert re.search(r"(?m)^/config\.json\n  Cache-Control: no-cache$", headers)
     published = re.search(r"const PUBLISH = \{(.*?)\};", BUILD_SCRIPT.read_text(encoding="utf-8"), re.S)
     assert published and "'config.json'" not in published.group(1)  # generated, never copied from api/static
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@pytest.mark.parametrize(("branch", "expected"), [
+    ("main", {"api_url": "", "production": True}), ("campaign-app", {"api_url": ""})])
+def test_pages_build_marks_production(tmp_path: Path, branch: str, expected: dict[str, object]) -> None:
+    result, dist = run_build(tmp_path, None, CF_PAGES="1", CF_PAGES_BRANCH=branch)
+    assert result.returncode == 0, result.stderr
+    assert json.loads((dist / "config.json").read_text(encoding="utf-8")) == expected
 
 
 REPO_URL = "https://github.com/douphealth/autonomous-website-sales-engine"

@@ -871,6 +871,34 @@ test('a link\'s engine with its own code still works, and Change without a typed
   assert.equal(connected[0].client.base, EVIL);
 });
 
+test('a production deployment address forwards to the permanent one, with the link in the fragment', async () => {
+  const preset = { api_url: ENGINE, production: true };
+  const link = `#/connect?engine=${encodeURIComponent(ENGINE)}&code=K7QM-4XPA`;
+  const moved = async (url, config) => {
+    resetPage(url);
+    let to = null;
+    loc.replace = (next) => { to = next; };
+    engine({ config });
+    const { c, connected } = makeConnect();
+    await c.boot();
+    delete loc.replace;
+    assert.deepEqual(connected, []);
+    return { to, asked: calls.map((x) => x.url) };
+  };
+  for (const hash of ['', '#/leads', link]) {
+    const r = await moved(`https://a86daaa0.dash.pages.dev/${hash}`, preset);
+    assert.equal(r.to, `https://dash.pages.dev/${hash}`);
+    assert.deepEqual(r.asked, ['./config.json']); // nothing is sent anywhere first
+  }
+  // Not from the permanent address, a branch, a branch build's deployment, a custom domain or plain http.
+  for (const [url, config] of [['https://dash.pages.dev/', preset], ['https://my-branch.dash.pages.dev/', preset],
+    ['https://a86daaa0.dash.pages.dev/', { api_url: ENGINE }], ['https://a86daaa0.dash.example/', preset],
+    ['https://a86daaa0.dash.pages.dev.evil.example/', preset], ['http://a86daaa0.dash.pages.dev/', preset]]) {
+    assert.equal((await moved(url, config)).to, null, url);
+  }
+  assert.deepEqual(H.parseRuntimeConfig({ api_url: ENGINE, production: 'yes' }), { apiUrl: ENGINE });
+});
+
 test('a dashboard with a preset engine ignores a link naming another one', async () => {
   resetPage(`https://dash.example.pages.dev/#/connect?engine=${encodeURIComponent(EVIL)}&code=K7QM-4XPA`);
   const saved = { base: ENGINE, token: DEVICE_KEY };

@@ -113,7 +113,8 @@ You can also use the dashboard published on Cloudflare Pages (for example
 
 1. Allow its address on the engine: in `/opt/sales-engine/.env` (`sudo nano /opt/sales-engine/.env`), set
    `CORS_ORIGINS=https://<your-project>.pages.dev` (several addresses are separated by commas), save, then run
-   `sudo sales-engine restart`. You can skip this if you gave `CORS_ORIGINS` to the installer.
+   `sudo sales-engine restart`. You can skip this if you gave `CORS_ORIGINS` to the installer. The project's
+   deployment and branch addresses (`https://<label>.<your-project>.pages.dev`) are then allowed too.
 2. Let the dashboard find the engine by itself: in the Cloudflare Pages project, open **Settings > Variables and
    Secrets**, add `WSE_API_URL` = `https://203-0-113-7.sslip.io` (your engine address, no path) for Production and
    Preview, and redeploy. Without it the connect screen asks for the engine address too.

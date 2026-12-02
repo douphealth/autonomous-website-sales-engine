@@ -20,7 +20,7 @@ import {
 import { announce, append, byId, clear, copyButton, h, icon, toast, withBusy } from './dom.js';
 import {
   classifyCredential, describeProbe, deviceNameFromUserAgent, isOldEngine, mixedContentProblem, normalizeBaseUrl,
-  pairingError, parseConnectLink, sslipSuggestion,
+  pairingError, parseConnectLink, permanentAddress, sslipSuggestion,
 } from './helpers.js';
 
 const NEEDS_CREDENTIAL = ['needs_key', 'wrong_key', 'loopback_only'];
@@ -125,9 +125,13 @@ export class Connect {
   async boot() {
     showOnly('boot');
     // A connect link is read first and the code leaves the address bar (and history) at once.
-    const link = parseConnectLink(globalThis.location.hash);
+    const hash = globalThis.location.hash;
+    const link = parseConnectLink(hash);
     if (link) history.replaceState(null, '', `${location.pathname}${location.search}${link.clean}`);
     this.runtime = await loadRuntimeConfig();
+    // The fragment (with a connect link's code) goes along; browsers never send it to a server.
+    const home = permanentAddress(globalThis.location.origin, this.runtime.production);
+    if (home) return globalThis.location.replace(`${home}/${hash}`);
     if (link) return this.showLink(link);
     const saved = loadConnection();
 

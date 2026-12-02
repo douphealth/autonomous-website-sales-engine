@@ -1,6 +1,7 @@
 """ASGI middleware: CORS with Private Network Access, baseline security headers, and access-log redaction.
 
-CORS: only origins listed in ``CORS_ORIGINS`` (exact match) get ``Access-Control-Allow-Origin``. Preflights allow
+CORS: only origins ``Settings.allows_origin`` accepts (``CORS_ORIGINS``, plus the deployment addresses of a listed
+Cloudflare Pages project) get ``Access-Control-Allow-Origin``. Preflights allow
 the methods GET, POST, PATCH, DELETE (revoking a device), OPTIONS and the headers Authorization and Content-Type,
 and answer a Private Network
 Access request (``Access-Control-Request-Private-Network: true``) with ``Access-Control-Allow-Private-Network:
@@ -17,7 +18,7 @@ from typing import Any
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from wse.app.settings import normalize_origin
+from wse.app.settings import Settings
 
 ALLOWED_METHODS = ("GET", "POST", "PATCH", "DELETE", "OPTIONS")
 ALLOWED_HEADERS = ("Authorization", "Content-Type")
@@ -27,12 +28,11 @@ EXPOSED_HEADERS = "Content-Disposition"
 PREFLIGHT_MAX_AGE = "600"
 
 
-def _cors_origins(scope: Scope) -> tuple[str, ...]:
+def _allowed(scope: Scope, origin: str | None) -> bool:
     app = scope.get("app")
     state = getattr(getattr(app, "state", None), "wse", None)
     settings = getattr(state, "settings", None)
-    origins = getattr(settings, "cors_origins", ())
-    return tuple(origins) if isinstance(origins, tuple) else ()
+    return isinstance(settings, Settings) and settings.allows_origin(origin)
 
 
 class CorsMiddleware:
@@ -45,7 +45,7 @@ class CorsMiddleware:
             return
         headers = Headers(scope=scope)
         origin = headers.get("origin")
-        allowed = origin is not None and normalize_origin(origin) in _cors_origins(scope)
+        allowed = _allowed(scope, origin)
         if origin is not None and scope["method"] == "OPTIONS" and "access-control-request-method" in headers:
             await self._preflight(scope, receive, send, headers, origin if allowed else None)
             return

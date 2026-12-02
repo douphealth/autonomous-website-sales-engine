@@ -557,10 +557,20 @@ export function presetApiUrl(value) {
   return '';
 }
 
-/** {apiUrl} from the parsed body of config.json (any shape; unknown keys are ignored). */
+/** {apiUrl, production?} from the parsed body of config.json (any shape; unknown keys are ignored). */
 export function parseRuntimeConfig(body) {
-  const value = body && typeof body === 'object' && !Array.isArray(body) ? body.api_url : '';
-  return { apiUrl: presetApiUrl(value) };
+  const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  return { apiUrl: presetApiUrl(b.api_url), ...(b.production === true ? { production: true } : {}) };
+}
+
+/**
+ * The permanent address of a Cloudflare Pages project when pageOrigin is the one-off address of one
+ * of its production deployments (https://a1b2c3d4.<project>.pages.dev), else ''. Browsers keep a
+ * saved connection per address, so on a one-off address it would be lost with the next deployment.
+ */
+export function permanentAddress(pageOrigin, production) {
+  const m = production === true ? /^https:\/\/[0-9a-f]{8}\.([a-z0-9-]+\.pages\.dev)$/.exec(String(pageOrigin ?? '')) : null;
+  return m ? `https://${m[1]}` : '';
 }
 
 /** The http(s) origin of a page address, or '' (used in the engine's CORS_ORIGINS setting). */

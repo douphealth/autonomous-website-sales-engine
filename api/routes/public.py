@@ -44,7 +44,7 @@ REDIRECT_HEADERS = {"Referrer-Policy": "no-referrer", "Cache-Control": "no-store
 def preview_headers(settings: Settings) -> dict[str, str]:
     """Previews may not run scripts or load anything external; inline styles and self/data images are fine. Only
     this app's own pages (and the UI origins in CORS_ORIGINS) may frame them."""
-    ancestors = " ".join(["'self'", *settings.cors_origins])
+    ancestors = " ".join(["'self'", *settings.frame_origins])
     csp = ("default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; "
            f"base-uri 'none'; form-action 'none'; frame-ancestors {ancestors}")
     return {"Content-Security-Policy": csp, "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer",
