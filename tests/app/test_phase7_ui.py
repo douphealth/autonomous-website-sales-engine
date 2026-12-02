@@ -679,7 +679,8 @@ test('probe: a proxy answering for an engine that is down is not called a CORS r
   }
   const info = H.describeProbe({ kind: 'unreachable', gateway: true, base: 'https://engine.example.test' });
   assert.match(info.title, /not running right now/);
-  assert.match(info.message, /wait a minute[\s\S]*Connect again[\s\S]*sales-engine restart/);
+  assert.match(info.message, /wait a minute[\s\S]*Connect again/);
+  assert.match(info.message, /Start Sales Engine\.cmd[\s\S]*sales-engine restart/);
   assert.doesNotMatch(`${info.message} ${info.hint}`, /CORS_ORIGINS|\.env/);
 });
 
@@ -691,6 +692,8 @@ test('a temporary address of the dashboard points to its permanent one, never to
       assert.match(info.message, /permanent address is https:\/\/dash\.pages\.dev\./);
       const said = `${info.title} ${info.message} ${info.fix} ${info.hint}`;
       assert.doesNotMatch(said, /CORS_ORIGINS|AllowDashboard|\.env/);
+      // An up-to-date engine refuses too when the project is not listed: never blame its age outright.
+      if (base.startsWith('https:')) assert.match(info.hint, /^If the permanent address connects/);
     }
   }
   // The permanent address itself and a custom domain still get the settings advice.

@@ -574,7 +574,7 @@ export function permanentAddress(pageOrigin, production) {
 }
 
 /** The permanent address of the Cloudflare Pages project a deployment or branch address belongs to, or ''. */
-function pagesProject(origin) {
+export function pagesProject(origin) {
   const m = /^https:\/\/[a-z0-9-]+\.([a-z0-9-]+\.pages\.dev)$/.exec(origin);
   return m ? `https://${m[1]}` : '';
 }
@@ -709,7 +709,8 @@ export function describeProbe(probe) {
         return out('unreachable', 'Your engine is not running right now',
           `Something answered at ${where}, but not your engine. It may be starting or updating: wait a minute, then `
           + 'press Connect again. If it stays like this, check the address and '
-          + (local ? 'start the engine again.' : `run sales-engine restart on the server.${MISSING_COMMAND}`));
+          + (local ? 'start the engine again.' : 'start the engine again: on a Windows PC, open Start Sales '
+            + `Engine.cmd; on a server, run sales-engine restart.${MISSING_COMMAND}`));
       }
       return local
         ? out('unreachable', 'Your engine did not answer',
@@ -728,7 +729,8 @@ export function describeProbe(probe) {
         return out('cors', 'Use your dashboard’s permanent address',
           `This page (${origin}) is a temporary address of your dashboard, and your engine at ${where} does not accept `
           + `it. Your dashboard’s permanent address is ${home}.`, '',
-          local ? '' : `Your engine accepts temporary addresses too once it is up to date. ${updateAdvice(false)}`,
+          local ? '' : 'If the permanent address connects and this one still does not, your engine is out of date. '
+            + updateAdvice(false),
           `${home}/`);
       }
       if (!local) {

@@ -20,13 +20,15 @@ import {
 import { announce, append, byId, clear, copyButton, h, icon, toast, withBusy } from './dom.js';
 import {
   classifyCredential, describeProbe, deviceNameFromUserAgent, isOldEngine, mixedContentProblem, normalizeBaseUrl,
-  pairingError, parseConnectLink, permanentAddress, sslipSuggestion,
+  pagesProject, pairingError, parseConnectLink, permanentAddress, presetApiUrl, sslipSuggestion,
 } from './helpers.js';
 
 const NEEDS_CREDENTIAL = ['needs_key', 'wrong_key', 'loopback_only'];
 const CODE_WARNING = 'Only continue if you created this code yourself.';
 const TOKEN_HELP = '8 letters and numbers. A code works once and expires soon: 15 minutes unless it was made for longer.';
 const OLD_TOKEN_HELP = 'This engine is older than pairing codes: paste its access key here, or update the engine first.';
+const INTRO_CODE = 'Enter a pairing code to connect this browser.';
+const INTRO_OLD = 'Your engine needs an update before it takes pairing codes. Until then, use its access key.';
 const INTRO_ADDRESS = 'Enter your engine’s address and a pairing code. This browser then stays connected.';
 
 function showOnly(id) {
@@ -153,9 +155,10 @@ export class Connect {
       this.sameOrigin = true;
       return this.connected(local, here, saved ? saved.remember : true);
     }
-    if (NEEDS_CREDENTIAL.includes(here.kind) || here.gateway) {
+    const down = here.gateway || (here.kind === 'unreachable' && saved && !saved.base);
+    if (NEEDS_CREDENTIAL.includes(here.kind) || down) {
       this.sameOrigin = true;
-      const tell = here.gateway || local.token || here.kind === 'loopback_only' || isOldEngine(here);
+      const tell = down || local.token || here.kind === 'loopback_only' || isOldEngine(here);
       return this.show({ base: '', fixed: true, probe: tell ? here : null });
     }
 
@@ -178,7 +181,9 @@ export class Connect {
     let known = this.runtime.apiUrl || null;
     if (known === null) {
       const here = await new ApiClient({}).probe();
-      if (here.gateway || (here.kind !== 'not_engine' && here.kind !== 'unreachable')) known = '';
+      const own = loadConnection();
+      const down = here.gateway || (here.kind === 'unreachable' && own && !own.base);
+      if (down || (here.kind !== 'not_engine' && here.kind !== 'unreachable')) known = '';
     }
     this.sameOrigin = known === '';
     const knownOrigin = known === null ? '' : originLabel(known);
@@ -283,16 +288,19 @@ export class Connect {
     const host = fixed ? hostLabel(base) : '';
     const old = isOldEngine(probe);
     const saved = loadConnection();
-    // The engine was down when this browser tried the connection it remembers: Connect tries it again.
-    const retry = Boolean(saved && (saved.base || '') === base && probe && !NEEDS_CREDENTIAL.includes(probe.kind));
+    // The connection this browser remembers is still good, only the engine is down or refuses this page for now:
+    // Connect tries it again. (A temporary Pages address is sent to the permanent one instead.)
+    const retry = Boolean(saved && (saved.base || '') === base && probe
+      && (['unreachable', 'server_error'].includes(probe.kind)
+        || (probe.kind === 'cors' && !pagesProject(globalThis.location.origin))));
     byId('connect-title').textContent = already ? `This browser is already connected to ${host}`
       : invite ? `Connect this browser to ${host}?` : 'Connect to your engine';
     byId('connect-intro').textContent = already
       ? 'Open the dashboard now: the code in this link stays unused, so it still works on the device it was made for.'
       : invite ? 'Your pairing code is filled in below. Press Connect to finish.'
-        : retry ? 'This browser is still connected. Press Connect to try again; no new code is needed.'
-        : old ? 'Your engine needs an update before it takes pairing codes. Until then, use its access key.'
-          : fixed ? 'Enter a pairing code to connect this browser.' : INTRO_ADDRESS;
+        : retry ? 'This browser has a saved connection to this engine. Once the problem below is fixed, press Connect; '
+          + 'no new code is needed.'
+        : old ? INTRO_OLD : fixed ? INTRO_CODE : INTRO_ADDRESS;
     this.linkWarn = Boolean(invite || warn);
     byId('connect-invite').hidden = !this.linkWarn || Boolean(already);
     byId('connect-invite-text').textContent = warnText || CODE_WARNING;
@@ -496,6 +504,7 @@ export class Connect {
       }
       if (probe.kind === 'needs_key' || probe.kind === 'loopback_only' || (probe.kind === 'wrong_key' && own)) {
         this.renderResult(describeProbe(probe));
+        byId('connect-intro').textContent = isOldEngine(probe) ? INTRO_OLD : INTRO_CODE;
         this.fieldError('connect-token', isOldEngine(probe)
           ? 'Paste your engine’s access key here, or update the engine to use pairing codes.'
           : 'Enter a pairing code to connect this browser.');
@@ -509,7 +518,7 @@ export class Connect {
             + 'sales-engine pair printed, enter just the 8-character code.');
         return;
       }
-      this.renderResult(describeProbe(probe), credential.kind === 'code' ? credential.value : '');
+      this.renderResult(describeProbe(probe), credential.kind === 'code' ? credential.value : '', base);
       if (this.fixedBase === null && ['unreachable', 'not_engine', 'invalid_address'].includes(probe.kind)) {
         byId('connect-base').focus();
       }
@@ -528,7 +537,7 @@ export class Connect {
       const status = err && typeof err.status === 'number' ? err.status : -1;
       const reason = err && err.body && typeof err.body === 'object' ? err.body.reason : '';
       if (status === 0) this.renderResult(describeProbe({ kind: 'unreachable', base, pageOrigin: globalThis.location.origin }));
-      else if (status === 403 && !reason) this.renderResult(describeProbe({ kind: 'cors', base, pageOrigin: globalThis.location.origin }), code);
+      else if (status === 403 && !reason) this.renderResult(describeProbe({ kind: 'cors', base, pageOrigin: globalThis.location.origin }), code, base);
       else this.fail('connect-token', pairingError(err).message);
       return;
     }
@@ -569,9 +578,10 @@ export class Connect {
 
   /**
    * The result of a connection attempt. code (a pairing code not used yet) rides along on the
-   * "open your engine's own dashboard" button, so the owner does not have to type it again.
+   * button that opens another dashboard, so the owner does not have to type it again. base is the engine
+   * the code is for: named in the link unless the button opens that engine's own dashboard.
    */
-  renderResult(info, code = '') {
+  renderResult(info, code = '', base = '') {
     const box = clear(byId('connect-result'));
     if (!info) {
       box.className = 'probe';
@@ -584,8 +594,13 @@ export class Connect {
       ? h('div', { class: 'cmd' }, h('pre', { class: 'cmd__text', text: info.fix }),
         h('div', { class: 'cmd__bar' }, copyButton(info.fix, 'Copy command')))
       : h('div', { class: 'probe__fix' }, h('code', { text: info.fix }), copyButton(info.fix, 'Copy'));
+    const engine = presetApiUrl(base);
+    const forEngine = engine && `${engine}/` !== info.open ? `engine=${encodeURIComponent(engine)}&` : '';
     const open = info.open
-      ? h('a', { class: 'btn btn--primary btn--sm probe__open', href: code ? `${info.open}#/connect?code=${code}` : info.open },
+      ? h('a', {
+        class: 'btn btn--primary btn--sm probe__open',
+        href: code ? `${info.open}#/connect?${forEngine}code=${code}` : info.open,
+      },
         h('span', { text: 'Open your dashboard' }), icon('arrow-right'))
       : null;
     append(box,
