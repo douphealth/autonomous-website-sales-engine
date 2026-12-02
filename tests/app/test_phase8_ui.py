@@ -1056,7 +1056,8 @@ test('after an outage, Connect with an empty field uses the connection this brow
   }
   // A connection the engine no longer accepts asks for a code, and a key for another engine is never sent.
   resetPage();
-  localStorage.setItem('wse.controlPlane.connection', JSON.stringify({ base: ENGINE, token: `wsed_${'X'.repeat(43)}` }));
+  const revokedKey = `wsed_${'X'.repeat(43)}`;
+  localStorage.setItem('wse.controlPlane.connection', JSON.stringify({ base: ENGINE, token: revokedKey }));
   engine({ config: { api_url: ENGINE } });
   const revoked = makeConnect();
   await revoked.c.boot();

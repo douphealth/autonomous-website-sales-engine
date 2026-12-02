@@ -657,7 +657,9 @@ test('probe: a proxy answering for an engine that is down is not called a CORS r
   const opaque = (url, init) => (init.mode === 'no-cors' ? new Response(null, { status: 200 }) : offline());
   const tried = [];
   for (const [serves, kind] of [[true, 'cors'], [false, 'unreachable']]) {
-    globalThis.Image = class { set src(url) { tried.push(url); queueMicrotask(() => (serves ? this.onload() : this.onerror())); } };
+    globalThis.Image = class {
+      set src(url) { tried.push(url); queueMicrotask(() => (serves ? this.onload() : this.onerror())); }
+    };
     mockFetch(opaque);
     const r = await client({ base: 'https://engine.example.test' }).probe({ pageHref: PAGE });
     assert.equal(r.kind, kind);
@@ -687,12 +689,14 @@ test('a temporary address of the dashboard points to its permanent one, never to
       const info = H.describeProbe({ kind: 'cors', base, pageOrigin: `https://${label}.dash.pages.dev` });
       assert.equal(info.open, 'https://dash.pages.dev/');
       assert.match(info.message, /permanent address is https:\/\/dash\.pages\.dev\./);
-      assert.doesNotMatch(`${info.title} ${info.message} ${info.fix} ${info.hint}`, /CORS_ORIGINS|AllowDashboard|\.env/);
+      const said = `${info.title} ${info.message} ${info.fix} ${info.hint}`;
+      assert.doesNotMatch(said, /CORS_ORIGINS|AllowDashboard|\.env/);
     }
   }
   // The permanent address itself and a custom domain still get the settings advice.
   for (const pageOrigin of ['https://dash.pages.dev', 'https://dash.example.com']) {
-    assert.match(H.describeProbe({ kind: 'cors', base: 'https://203-0-113-7.sslip.io', pageOrigin }).hint, /CORS_ORIGINS/);
+    const info = H.describeProbe({ kind: 'cors', base: 'https://203-0-113-7.sslip.io', pageOrigin });
+    assert.match(info.hint, /CORS_ORIGINS/);
   }
 });
 
