@@ -24,6 +24,10 @@ main() {
   local COMPOSE=(docker compose --project-directory "$APP_DIR/deploy/vps" -f "$APP_DIR/deploy/vps/docker-compose.yml"
                  --env-file "$ENV_FILE")
 
+  # Git writes the code with this shell's umask, and the engine reads it as its own unprivileged user: a private
+  # umask (077 on a hardened server) must not make the code unreadable to it. .env is owner-only all the same.
+  umask 022
+
   [ "$(id -u)" -eq 0 ] || die "run as root (sudo)"
   command -v docker >/dev/null || die "Docker is not installed"
   docker compose version >/dev/null 2>&1 || die "the Docker Compose plugin is not installed"
@@ -86,6 +90,7 @@ main() {
       git -C "$APP_DIR" reset --quiet --hard "origin/$BRANCH"
     else
       git clone --quiet --branch "$BRANCH" "$REPO_URL" "$APP_DIR"
+      chmod 700 "$APP_DIR/.git"  # keeps the clone address, which may hold a token
     fi
     git -C "$APP_DIR" log -1 --format='    at %h %s'
     # Continue with the version of this script that was just checked out.
