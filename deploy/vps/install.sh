@@ -90,6 +90,7 @@ main() {
       git -C "$APP_DIR" reset --quiet --hard "origin/$BRANCH"
     else
       git clone --quiet --branch "$BRANCH" "$REPO_URL" "$APP_DIR"
+      chmod 700 "$APP_DIR/.git"  # keeps the clone address, which may hold a token
     fi
     git -C "$APP_DIR" log -1 --format='    at %h %s'
     # Continue with the version of this script that was just checked out.

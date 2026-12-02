@@ -452,6 +452,8 @@ def test_a_private_umask_leaves_the_code_readable_for_the_engine_and_the_setting
     assert result.returncode == 0, _out(result)
     assert_readable()
 
+    assert (server.app / ".git").stat().st_mode & 0o777 == 0o700  # the clone address may hold a token
+
     server.commit("main", "wse/app/settings.py", "CHANGED = True\n")
     result = server.rerun(STUB_UMASK="077")
     assert result.returncode == 0, _out(result)
