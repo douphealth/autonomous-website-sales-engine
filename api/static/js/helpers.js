@@ -573,6 +573,12 @@ export function permanentAddress(pageOrigin, production) {
   return m ? `https://${m[1]}` : '';
 }
 
+/** The permanent address of the Cloudflare Pages project a deployment or branch address belongs to, or ''. */
+function pagesProject(origin) {
+  const m = /^https:\/\/[a-z0-9-]+\.([a-z0-9-]+\.pages\.dev)$/.exec(origin);
+  return m ? `https://${m[1]}` : '';
+}
+
 /** The http(s) origin of a page address, or '' (used in the engine's CORS_ORIGINS setting). */
 export function pageOriginOf(pageOrigin) {
   try {
@@ -686,7 +692,8 @@ export function describeProbe(probe) {
   const local = isLocalEngine(p);
   const old = isOldEngine(p);
   const out = (kind, title, message, fix = '', hint = '', open = '') => ({ ok: kind === 'ok', kind, title, message, fix, hint, open });
-  const getCode = 'To get a code, run sales-engine pair on the server, or open System and choose Connect another '
+  const getCode = `To get a code, ${local ? 'run .venv\\Scripts\\python.exe -m wse.app.cli pair in the engine folder on a '
+    + 'Windows PC (on a server: sales-engine pair)' : 'run sales-engine pair on the server'}, or open System and choose Connect another `
     + `device on a device that is already connected.${local ? '' : MISSING_COMMAND}`;
   switch (p.kind) {
     case 'ok':
@@ -698,6 +705,12 @@ export function describeProbe(probe) {
     case 'invalid_address':
       return out('invalid_address', 'Check the address', p.detail || 'That is not a valid address.');
     case 'unreachable':
+      if (p.gateway) {
+        return out('unreachable', 'Your engine is not running right now',
+          `Something answered at ${where}, but not your engine. It may be starting or updating: wait a minute, then `
+          + 'press Connect again. If it stays like this, check the address and '
+          + (local ? 'start the engine again.' : `run sales-engine restart on the server.${MISSING_COMMAND}`));
+      }
       return local
         ? out('unreachable', 'Your engine did not answer',
           `Nothing answered at ${where}. Make sure the engine is running (keep its window open), that the address `
@@ -710,6 +723,14 @@ export function describeProbe(probe) {
       // Adding to CORS_ORIGINS, never replacing it: other dashboards the owner already allowed keep working.
       const origin = pageOriginOf(p.pageOrigin);
       const title = 'Your engine is running but does not allow this dashboard yet';
+      const home = pagesProject(origin);
+      if (home) {
+        return out('cors', 'Use your dashboard’s permanent address',
+          `This page (${origin}) is a temporary address of your dashboard, and your engine at ${where} does not accept `
+          + `it. Your dashboard’s permanent address is ${home}.`, '',
+          local ? '' : `Your engine accepts temporary addresses too once it is up to date. ${updateAdvice(false)}`,
+          `${home}/`);
+      }
       if (!local) {
         const engine = safeHttpUrl(p.base) ? `${new URL(p.base).origin}/` : '';
         return out('cors', title,
@@ -724,7 +745,7 @@ export function describeProbe(probe) {
           `The engine at ${where} answered, but it does not list this dashboard's address in CORS_ORIGINS `
           + '(the engine settings file, .env). Add the address of this page there and restart the engine.');
       }
-      // An engine on this PC: its own dashboard needs no code or key. The Windows start script can
+      // An engine on this PC: its own dashboard needs no code unless API_TOKEN is set. The Windows start script can
       // allow an https dashboard by itself (it refuses plain-http origins).
       const engineUrl = safeHttpUrl(p.base) ? new URL(p.base) : null;
       const onThisPc = Boolean(engineUrl && isLoopbackHost(engineUrl.hostname));
@@ -737,15 +758,13 @@ export function describeProbe(probe) {
           `The engine at ${where} answered, but it does not allow this dashboard (${origin}) yet. To allow it: `
           + 'close the engine’s window, open a Command Prompt in the engine folder (in File Explorer, type cmd in '
           + 'the address bar and press Enter), run this command, then press Connect here again. No code is needed '
-          + 'on this PC.',
+          + 'on this PC unless you set an access key (API_TOKEN).',
           `"Start Sales Engine.cmd" -AllowDashboard ${origin}`,
-          'Quicker: open your engine’s own dashboard with the button above; it needs no code or key on this PC. '
-          + `Started the engine another way? Then ${envHint}`, open);
+          `Quicker: open your engine’s own dashboard with the button above. Started the engine another way? Then ${envHint}`, open);
       }
       return out('cors', title,
         `The engine at ${where} answered, but this dashboard's address (${origin}) is not in its CORS_ORIGINS `
-        + `setting yet.${onThisPc ? ' The quickest way in: open your engine’s own dashboard on this PC; it needs '
-          + 'no code or key.' : ''}`,
+        + `setting yet.${onThisPc ? ' The quickest way in: open your engine’s own dashboard on this PC.' : ''}`,
         '', `To use this dashboard instead, ${envHint}`, open);
     }
     case 'not_engine':

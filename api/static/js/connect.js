@@ -153,9 +153,9 @@ export class Connect {
       this.sameOrigin = true;
       return this.connected(local, here, saved ? saved.remember : true);
     }
-    if (NEEDS_CREDENTIAL.includes(here.kind)) {
+    if (NEEDS_CREDENTIAL.includes(here.kind) || here.gateway) {
       this.sameOrigin = true;
-      const tell = local.token || here.kind === 'loopback_only' || isOldEngine(here);
+      const tell = here.gateway || local.token || here.kind === 'loopback_only' || isOldEngine(here);
       return this.show({ base: '', fixed: true, probe: tell ? here : null });
     }
 
@@ -178,7 +178,7 @@ export class Connect {
     let known = this.runtime.apiUrl || null;
     if (known === null) {
       const here = await new ApiClient({}).probe();
-      if (here.kind !== 'not_engine' && here.kind !== 'unreachable') known = '';
+      if (here.gateway || (here.kind !== 'not_engine' && here.kind !== 'unreachable')) known = '';
     }
     this.sameOrigin = known === '';
     const knownOrigin = known === null ? '' : originLabel(known);
@@ -282,11 +282,15 @@ export class Connect {
     this.already = already;
     const host = fixed ? hostLabel(base) : '';
     const old = isOldEngine(probe);
+    const saved = loadConnection();
+    // The engine was down when this browser tried the connection it remembers: Connect tries it again.
+    const retry = Boolean(saved && (saved.base || '') === base && probe && !NEEDS_CREDENTIAL.includes(probe.kind));
     byId('connect-title').textContent = already ? `This browser is already connected to ${host}`
       : invite ? `Connect this browser to ${host}?` : 'Connect to your engine';
     byId('connect-intro').textContent = already
       ? 'Open the dashboard now: the code in this link stays unused, so it still works on the device it was made for.'
       : invite ? 'Your pairing code is filled in below. Press Connect to finish.'
+        : retry ? 'This browser is still connected. Press Connect to try again; no new code is needed.'
         : old ? 'Your engine needs an update before it takes pairing codes. Until then, use its access key.'
           : fixed ? 'Enter a pairing code to connect this browser.' : INTRO_ADDRESS;
     this.linkWarn = Boolean(invite || warn);
@@ -298,7 +302,6 @@ export class Connect {
     byId('connect-engine').hidden = !fixed;
     byId('connect-engine-host').textContent = host;
     byId('connect-base-field').hidden = fixed;
-    const saved = loadConnection();
     byId('connect-base').value = fixed ? '' : base || loadLastEngine() || (saved && saved.base) || '';
     byId('connect-remember').checked = saved ? saved.remember : true;
     byId('connect-token').value = code || '';
@@ -477,7 +480,9 @@ export class Connect {
     const previous = loadConnection();
     await withBusy(byId('connect-submit'), async () => {
       this.renderResult({ ok: false, kind: 'pending', title: 'Connecting…', message: 'Contacting your engine.' });
-      const key = credential.kind === 'key' ? credential.value : '';
+      // Nothing typed: the connection this browser already has to this engine, if any.
+      const own = credential.kind === 'empty' && previous && (previous.base || '') === base ? previous.token : '';
+      const key = credential.kind === 'key' ? credential.value : own;
       const probe = await new ApiClient({ base, token: key }).probe();
       if (probe.kind === 'ok') {
         // An engine that needs no key from this browser (its own computer, no access key set): the code is not used.
@@ -489,7 +494,7 @@ export class Connect {
         await this.pairWith(base, credential.value, probe, remember, previous);
         return;
       }
-      if (probe.kind === 'needs_key' || probe.kind === 'loopback_only') {
+      if (probe.kind === 'needs_key' || probe.kind === 'loopback_only' || (probe.kind === 'wrong_key' && own)) {
         this.renderResult(describeProbe(probe));
         this.fieldError('connect-token', isOldEngine(probe)
           ? 'Paste your engine’s access key here, or update the engine to use pairing codes.'
@@ -581,7 +586,7 @@ export class Connect {
       : h('div', { class: 'probe__fix' }, h('code', { text: info.fix }), copyButton(info.fix, 'Copy'));
     const open = info.open
       ? h('a', { class: 'btn btn--primary btn--sm probe__open', href: code ? `${info.open}#/connect?code=${code}` : info.open },
-        h('span', { text: 'Open your engine’s dashboard' }), icon('arrow-right'))
+        h('span', { text: 'Open your dashboard' }), icon('arrow-right'))
       : null;
     append(box,
       h('p', { class: 'probe__title' }, pending ? icon('refresh') : icon(info.ok ? 'check-circle' : 'alert'), info.title),

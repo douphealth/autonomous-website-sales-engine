@@ -842,7 +842,7 @@ test('client turns HTTP and network errors into ApiError and reports auth failur
     (err) => err.status === 409 && err.body.blockers[0] === 'DRY_RUN is true');
   mockFetch(() => { throw new TypeError('Failed to fetch'); });
   await assert.rejects(api.health(),
-    (err) => err instanceof ApiError && err.status === 0 && /CORS_ORIGINS/.test(err.message));
+    (err) => err instanceof ApiError && err.status === 0 && /Check that it is running\.$/.test(err.message));
 });
 
 test('client streams snapshot events from a chunked text/event-stream body', async () => {

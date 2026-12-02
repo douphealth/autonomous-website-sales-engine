@@ -188,6 +188,21 @@ async function readBody(res) {
   }
 }
 
+/**
+ * Whether the engine itself answers at base, not only a proxy or tunnel in front of it: its icon
+ * loads without CORS. Only https engines sit behind a proxy; any other answer is the engine's own.
+ */
+function engineServes(base) {
+  if (!base.startsWith('https:') || typeof globalThis.Image !== 'function') return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const img = new globalThis.Image();
+    img.onload = () => resolve(true);
+    img.onerror = () => resolve(false);
+    setTimeout(() => resolve(false), 8000);
+    img.src = `${base}/static/favicon.svg?${Date.now()}`;
+  });
+}
+
 export class ApiClient {
   /**
    * @param {{base?: string, token?: string}} conn  base '' means same origin.
@@ -261,8 +276,7 @@ export class ApiClient {
     } catch (err) {
       if (err && err.name === 'AbortError') throw err;
       this.reachable(false);
-      const cors = this.base ? ' and that CORS_ORIGINS in its settings lists this dashboard' : '';
-      throw new ApiError(0, `Can't reach your engine at ${this.label}. Check that it is running${cors}.`);
+      throw new ApiError(0, `Can't reach your engine at ${this.label}. Check that it is running.`);
     }
     if (res.ok && raw) {
       this.reachable(true);
@@ -385,7 +399,8 @@ export class ApiClient {
 
   /**
    * Find out whether this connection works, for the Connect screen. Never throws. Returns
-   * {kind, status?, health?, config?, hadKey, base, pageOrigin} where kind is one of ok,
+   * {kind, status?, health?, config?, gateway?, hadKey, base, pageOrigin} where gateway means a
+   * proxy or tunnel answered for an engine that is not running, and kind is one of ok,
    * mixed_content, unreachable, cors, not_engine, needs_key, wrong_key, loopback_only,
    * server_error (helpers.describeProbe turns it into words).
    */
@@ -410,12 +425,14 @@ export class ApiClient {
       try {
         await fetch(url, { method: 'GET', mode: 'no-cors', cache: 'no-store', credentials: 'omit',
           referrerPolicy: 'no-referrer' });
-        return { ...result, kind: 'cors' };
+        return await engineServes(this.base) ? { ...result, kind: 'cors' }
+          : { ...result, kind: 'unreachable', gateway: true };
       } catch {
         return { ...result, kind: 'unreachable' };
       }
     }
     const health = await readBody(res);
+    if (gatewayDown(res.status, health)) return { ...result, kind: 'unreachable', gateway: true, status: res.status };
     if (!health || typeof health !== 'object' || !('ok' in health) || !('version' in health)) {
       return { ...result, kind: 'not_engine', status: res.status };
     }

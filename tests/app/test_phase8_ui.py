@@ -1038,6 +1038,54 @@ test('a saved key for another engine is never sent to the engine a link names', 
 
 // ----- an engine older than pairing codes ---------------------------------------------------------
 
+test('after an outage, Connect with an empty field uses the connection this browser already has', async () => {
+  for (const preset of [{ api_url: ENGINE }, null]) {
+    resetPage();
+    localStorage.setItem('wse.controlPlane.connection', JSON.stringify({ base: ENGINE, token: DEVICE_KEY }));
+    let down = true;
+    engine({ config: preset, other: () => { if (down) throw new TypeError('Failed to fetch'); return null; } });
+    const { c, connected } = makeConnect();
+    await c.boot();
+    assert.match(byId('connect-intro').textContent, /still connected[\s\S]*no new code/);
+    assert.equal(connected.length, 0);
+    down = false;
+    await c.attempt();
+    assert.equal(connected.length, 1);
+    assert.equal(connected[0].client.token, DEVICE_KEY);
+    assert.equal(fetched('/api/pair').length, 0);
+  }
+  // A connection the engine no longer accepts asks for a code, and a key for another engine is never sent.
+  resetPage();
+  localStorage.setItem('wse.controlPlane.connection', JSON.stringify({ base: ENGINE, token: `wsed_${'X'.repeat(43)}` }));
+  engine({ config: { api_url: ENGINE } });
+  const revoked = makeConnect();
+  await revoked.c.boot();
+  await revoked.c.attempt();
+  assert.equal(revoked.connected.length, 0);
+  assert.match(byId('connect-token-error').textContent, /Enter a pairing code/);
+  resetPage();
+  localStorage.setItem('wse.controlPlane.connection', JSON.stringify({ base: EVIL, token: DEVICE_KEY }));
+  engine({ config: { api_url: ENGINE } });
+  const other = makeConnect();
+  await other.c.boot();
+  await other.c.attempt();
+  assert.equal(other.connected.length, 0);
+  assert.ok(calls.every((x) => !x.auth));
+});
+
+test('the engine\'s own dashboard says it is restarting, and stays on this engine', async () => {
+  const badGateway = () => new Response('', { status: 502 });
+  for (const hash of ['', '#/connect?code=K7QM-4XPA']) {
+    resetPage(`${ENGINE}/${hash}`);
+    mockFetch((call) => (call.url === './config.json' ? notFound() : badGateway()));
+    const { c } = makeConnect();
+    await c.boot();
+    assert.equal(c.fixedBase, '');
+    assert.equal(byId('connect-base-field').hidden, true);
+    if (!hash) assert.match(byId('connect-result').textContent, /not running right now/);
+  }
+});
+
 test('an engine older than pairing codes says how to update it before a code is typed', async () => {
   resetPage();
   engine({ pairing: false, config: { api_url: ENGINE } });
