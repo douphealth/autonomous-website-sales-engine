@@ -660,7 +660,8 @@ async def test_events_stream_snapshots_and_closes(settings: Settings, session_fa
 
 
 async def test_event_streams_end_for_a_shutdown_and_after_their_lifetime(
-        settings: Settings, session_factory: async_sessionmaker[AsyncSession], tmp_path: Path) -> None:
+        settings: Settings, session_factory: async_sessionmaker[AsyncSession], tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression: a UI watching a RUNNING campaign kept uvicorn's graceful shutdown waiting forever."""
     async with serve(settings, session_factory, tmp_path, sse_poll_s=0.02, sse_max_s=0.3) as api:
         running = await add_campaign(api.sf, status=CampaignStatus.RUNNING)
@@ -668,10 +669,18 @@ async def test_event_streams_end_for_a_shutdown_and_after_their_lifetime(
         bounded = await asyncio.wait_for(api.client.get(f"/api/campaigns/{running.id}/events"), 10)
         assert bounded.text.count("event: snapshot") == 1 and asyncio.get_running_loop().time() - started < 5
     async with serve(settings, session_factory, tmp_path, sse_poll_s=0.02, sse_max_s=600) as api:
+        shutdown, waiting = api.app.state.wse.shutdown, asyncio.Event()
+        wait = shutdown.wait
+
+        async def between_polls() -> bool:
+            waiting.set()  # the stream has sent its first snapshot
+            return bool(await wait())
+
+        monkeypatch.setattr(shutdown, "wait", between_polls)
         stream = asyncio.create_task(api.client.get(f"/api/campaigns/{running.id}/events"))
-        await asyncio.sleep(0.2)
+        await asyncio.wait_for(waiting.wait(), 10)
         assert not stream.done()
-        api.app.state.wse.shutdown.set()  # what SIGINT/SIGTERM under uvicorn does (see chain_shutdown_signals)
+        shutdown.set()  # what SIGINT/SIGTERM under uvicorn does (see chain_shutdown_signals)
         ended = await asyncio.wait_for(stream, 5)
         assert ended.status_code == 200 and ended.text.count("event: snapshot") == 1
 
