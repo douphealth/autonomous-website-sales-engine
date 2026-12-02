@@ -195,7 +195,8 @@ def make_stubs(tmp_path: Path) -> Path:
 def stubbed(bash: str, script: Path, *args: str) -> list[str]:
     """The command that runs ``script`` with the stubs first on PATH. They are added inside bash: Git for Windows'
     bin/bash.exe is a launcher that puts its own /usr/bin (the real id and sudo) ahead of the PATH it is given."""
-    return [bash, "-c", 'PATH="$(cd "$STUB_BIN" && pwd):$PATH"; exec bash "$@"', "bash", script.as_posix(), *args]
+    setup = 'PATH="$(cd "$STUB_BIN" && pwd):$PATH"; umask "${STUB_UMASK:-$(umask)}"; exec bash "$@"'
+    return [bash, "-c", setup, "bash", script.as_posix(), *args]
 
 
 def run_helper(tmp_path: Path, *args: str, uid: str = "0", **extra: str) -> subprocess.CompletedProcess[str]:
@@ -434,6 +435,35 @@ def test_update_stays_on_the_branch_the_server_was_installed_from(tmp_path: Path
     result = server.rerun()
     assert result.returncode == 0, _out(result)
     assert server.checkout() == ("next", newest)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="NTFS has no POSIX permission bits")
+def test_a_private_umask_leaves_the_code_readable_for_the_engine_and_the_settings_private(tmp_path: Path) -> None:
+    server = Server(tmp_path)
+
+    def assert_readable() -> None:
+        for name in server.git("ls-files", cwd=server.app).splitlines():
+            path = server.app / name
+            assert path.stat().st_mode & 0o044 == 0o044, f"{name} is not readable for the engine"
+            assert path.parent.stat().st_mode & 0o055 == 0o055, f"the folder of {name} is closed to the engine"
+        assert (server.app / ".env").stat().st_mode & 0o777 == 0o600
+
+    result = server.install(SITE_ADDRESS="engine.example.test", STUB_UMASK="077")
+    assert result.returncode == 0, _out(result)
+    assert_readable()
+
+    server.commit("main", "wse/app/settings.py", "CHANGED = True\n")
+    result = server.rerun(STUB_UMASK="077")
+    assert result.returncode == 0, _out(result)
+    assert (server.app / "wse" / "app" / "settings.py").is_file()
+    assert_readable()
+
+
+def test_the_image_makes_the_code_readable_whatever_the_checkouts_file_modes() -> None:
+    lines = (REPO / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    readable = lines.index("RUN chmod -R a+rX /app")  # read access only, never write
+    copies = [i for i, line in enumerate(lines) if line.startswith(("COPY ", "ADD "))]
+    assert max(copies) < readable < lines.index("USER wse:wse")
 
 
 def test_update_refuses_code_that_lacks_the_servers_database_changes(tmp_path: Path) -> None:
