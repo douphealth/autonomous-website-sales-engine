@@ -31,6 +31,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..models import BusinessLead, Campaign, Channel, OutreachMessage, OutreachStatus, PreviewSite, WebsiteStatus
+from ..selftest import is_self_test
 from ..settings import Settings
 from ..states import LeadState
 from . import guards
@@ -228,6 +229,8 @@ async def pitch_campaign(
         campaign = await session.get(Campaign, campaign_id)
         if campaign is None:
             raise LookupError(campaign_id)
+        if live and is_self_test(campaign):
+            raise LiveNotReady(["this is the self-test: it only ever runs in practice mode"])
         if live:
             blockers = await current_live_blockers(session, settings)
             if blockers:

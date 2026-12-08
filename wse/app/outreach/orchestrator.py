@@ -42,6 +42,7 @@ from ..models import (
     new_id,
     utcnow,
 )
+from ..selftest import real_leads, test_lead_ids
 from ..settings import Settings
 from ..states import InvalidTransition, LeadState, ReasonCode, can_transition, transition
 from . import guards
@@ -453,7 +454,7 @@ async def schedule_followups(session: AsyncSession, settings: Settings, *, now: 
         select(OutreachMessage, BusinessLead).join(BusinessLead, BusinessLead.id == OutreachMessage.lead_id).where(
             BusinessLead.state == LeadState.PITCHED, OutreachMessage.status == sent_status,
             OutreachMessage.channel == Channel.EMAIL, OutreachMessage.sent_at <= cutoff,
-            OutreachMessage.touch < max_touches))
+            OutreachMessage.touch < max_touches, real_leads()))
     latest: dict[str, tuple[OutreachMessage, BusinessLead]] = {}
     for message, lead in rows:
         if lead.id not in latest or message.touch > latest[lead.id][0].touch:
@@ -717,6 +718,8 @@ async def send_due(session: AsyncSession, settings: Settings, *,
         or_(OutreachMessage.scheduled_at.is_(None), OutreachMessage.scheduled_at <= now))
     if not live:
         stmt = stmt.where(OutreachMessage.dry_run.is_(True))
+    else:  # the owner's self-test business is never sent anything for real (wse.app.selftest)
+        stmt = stmt.where(OutreachMessage.lead_id.not_in(test_lead_ids()))
     if campaign_id is not None:
         stmt = stmt.where(OutreachMessage.campaign_id == campaign_id)
     if lead_ids is not None:

@@ -1134,6 +1134,14 @@ legend { padding: 0; margin-bottom: 6px; }
 .ring__stop-2 { stop-color: #14b8a6; }
 
 .setup-list { list-style: none; display: grid; gap: 10px; }
+/* Self-test page */
+.st-next { display: grid; gap: 10px; margin-bottom: 16px; }
+.st-stages { margin: 4px 0 12px; }
+.st-stage--done .timeline__title { color: var(--text); }
+.st-made { display: grid; gap: 10px; margin-bottom: 14px; }
+.st-note { font-size: var(--fs-sm); }
+.st-mail { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 12px; }
+.st-mail__subject { margin-top: 8px; overflow-wrap: anywhere; }
 .setup-item { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-sm); overflow: hidden; transition: border-color 0.15s; }
 .setup-item--done { background: color-mix(in srgb, var(--ok-soft) 35%, var(--surface)); }
 .setup-item--warning { border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); }

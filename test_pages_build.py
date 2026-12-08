@@ -30,7 +30,7 @@ UI_FILES = {
     "index.html", "app.css", "app.js", "favicon.svg",
     "js/api.js", "js/autopilot.js", "js/campaign.js", "js/campaigns.js", "js/charts.js", "js/connect.js",
     "js/dom.js", "js/helpers.js", "js/inbox.js", "js/lead.js", "js/leads.js", "js/outreach.js", "js/overview.js",
-    "js/revenue.js", "js/scale.js", "js/setup.js", "js/system.js", "js/welcome.js", "js/widgets.js",
+    "js/revenue.js", "js/scale.js", "js/selftest.js", "js/setup.js", "js/system.js", "js/welcome.js", "js/widgets.js",
 }
 PUBLISHED = {("index.html" if f == "index.html" else f"static/{f}") for f in UI_FILES} | {
     "_headers", "robots.txt", "404.html", "config.json"}

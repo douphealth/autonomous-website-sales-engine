@@ -75,6 +75,8 @@ class ReasonCode(StrEnum):
     PAID = "PAID"
     # operator actions
     MANUAL = "MANUAL"
+    #: The owner's own test business (wse.app.selftest): its website check is skipped, not performed.
+    SELF_TEST = "SELF_TEST"
 
 
 _S = LeadState

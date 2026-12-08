@@ -184,6 +184,20 @@ class CampaignCreate(_In):
     limits: dict[str, Any] | None = None
 
 
+class SelfTestIn(_In):
+    """Start a self-test (wse.app.selftest): the owner's own details for the pretend business."""
+    business_name: str = Field(min_length=2, max_length=120)
+    profession: str = Field(max_length=100)
+    city: str = Field(min_length=1, max_length=120)
+    region: str = Field(min_length=1, max_length=60)
+    email: str = Field(min_length=3, max_length=320)
+    phone: str | None = Field(default=None, max_length=40)
+
+
+class SelfTestReplyIn(_In):
+    kind: Literal["interested", "question"]
+
+
 class PitchIn(_In):
     mode: PitchMode
     approve: bool = False

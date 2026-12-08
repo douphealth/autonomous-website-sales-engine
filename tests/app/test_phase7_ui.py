@@ -27,14 +27,15 @@ STATIC = REPO / "api" / "static"
 BUILD_SCRIPT = REPO / "scripts" / "build-pages.mjs"
 NODE = shutil.which("node")
 
-PAGES = ("overview", "inbox", "autopilot", "campaigns", "leads", "outreach", "revenue", "setup", "system")
+PAGES = ("overview", "inbox", "autopilot", "campaigns", "leads", "outreach", "revenue", "setup", "self-test",
+         "system")
 #: page -> (view module, exported class)
 VIEWS = {
     "overview": ("js/overview.js", "OverviewView"), "inbox": ("js/inbox.js", "InboxView"),
     "autopilot": ("js/autopilot.js", "AutopilotView"), "campaigns": ("js/campaigns.js", "CampaignsView"),
     "leads": ("js/leads.js", "LeadsView"), "outreach": ("js/outreach.js", "OutreachPage"),
     "revenue": ("js/revenue.js", "RevenueView"), "setup": ("js/setup.js", "SetupView"),
-    "system": ("js/system.js", "SystemView"),
+    "self-test": ("js/selftest.js", "SelfTestView"), "system": ("js/system.js", "SystemView"),
 }
 ATTENTION_ACTIONS = ("open_lead", "open_campaign", "approve", "open_calls", "resolve_message", "open_setup",
                      "mark_delivered")
@@ -82,7 +83,8 @@ def test_chrome_shows_badges_mode_autopilot_and_health() -> None:
     app = read("app.js")
     for page in PAGES:
         cls = VIEWS[page][1]
-        assert f"{page}: new {cls}(app)" in app, page
+        key = f"'{page}'" if "-" in page else page  # a hyphenated key is quoted in JS
+        assert f"{key}: new {cls}(app)" in app, page
         assert re.search(rf"export class {cls}\b", read(VIEWS[page][0])), cls
     assert "campaign: {" in app and "app.campaignView.open(route.id)" in app
     # Live updates: attention and the open page every 15 s, paused while the tab is hidden.
