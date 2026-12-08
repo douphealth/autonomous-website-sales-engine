@@ -229,8 +229,13 @@ def run_info(campaign: Campaign) -> dict[str, Any]:
 
 
 def public_limits(limits: Mapping[str, Any] | None) -> dict[str, Any]:
-    """The operator's limits without the pipeline's reserved keys."""
-    return {k: v for k, v in (limits or {}).items() if not str(k).startswith("_")}
+    """The operator's limits without the pipeline's reserved keys (``self_test: true`` marks the self-test)."""
+    from .selftest import is_self_test_limits
+
+    out = {k: v for k, v in (limits or {}).items() if not str(k).startswith("_")}
+    if is_self_test_limits(limits):
+        out["self_test"] = True
+    return out
 
 
 def _with_run(campaign: Campaign, info: Mapping[str, Any]) -> None:
@@ -900,6 +905,10 @@ async def _discover(run: _Run, campaign_settings: Settings) -> bool:
         info = run_info(campaign)
         if (info.get("discovery") or {}).get("ok"):
             return True
+        from .selftest import is_self_test
+
+        if is_self_test(campaign):  # the owner's test business is the campaign's only lead: nothing to discover
+            return True
         attempts = int(info.get("discovery_attempts") or 0) + 1
         _with_run(campaign, {**info, "discovery_attempts": attempts})
         await session.commit()
@@ -953,7 +962,12 @@ class RunReport:
 
 
 def campaign_settings(campaign: Campaign, settings: Settings) -> Settings:
-    """The settings a campaign's own work runs with: DRY_RUN forced on for a dry-run campaign."""
+    """The settings a campaign's own work runs with: DRY_RUN forced on for a dry-run campaign, and practice mode
+    with approval required for the self-test (wse.app.selftest), whatever the owner's settings."""
+    from .selftest import is_self_test, self_test_settings
+
+    if is_self_test(campaign):
+        return self_test_settings(settings)
     return settings if settings.dry_run or not campaign.dry_run else dataclasses.replace(settings, dry_run=True)
 
 

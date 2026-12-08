@@ -60,6 +60,7 @@ const PUBLISH = {
   'js/overview.js': 'static/js/overview.js',
   'js/revenue.js': 'static/js/revenue.js',
   'js/scale.js': 'static/js/scale.js',
+  'js/selftest.js': 'static/js/selftest.js',
   'js/setup.js': 'static/js/setup.js',
   'js/system.js': 'static/js/system.js',
   'js/welcome.js': 'static/js/welcome.js',

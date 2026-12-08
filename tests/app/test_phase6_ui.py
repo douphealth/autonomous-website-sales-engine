@@ -35,7 +35,7 @@ UI_FILES = {
     "index.html", "app.css", "app.js", "favicon.svg",
     "js/api.js", "js/autopilot.js", "js/campaign.js", "js/campaigns.js", "js/charts.js", "js/connect.js",
     "js/dom.js", "js/helpers.js", "js/inbox.js", "js/lead.js", "js/leads.js", "js/outreach.js", "js/overview.js",
-    "js/revenue.js", "js/scale.js", "js/setup.js", "js/system.js", "js/welcome.js", "js/widgets.js",
+    "js/revenue.js", "js/scale.js", "js/selftest.js", "js/setup.js", "js/system.js", "js/welcome.js", "js/widgets.js",
 }
 JS_FILES = sorted(p for p in UI_FILES if p.endswith(".js"))
 CONTENT_TYPES = {".js": "javascript", ".css": "text/css", ".svg": "image/svg+xml"}
@@ -68,7 +68,13 @@ CONTRACT_PHASE8 = {
     ("POST", "/api/pair"), ("GET", "/api/devices"), ("POST", "/api/devices/pairing-code"),
     ("DELETE", "/api/devices/{id}"),
 }
-CONTRACT = CONTRACT_PHASE6 | CONTRACT_PHASE7 | CONTRACT_PHASE8
+#: The self-test (wse/app/selftest.py, api/routes/selftest.py).
+CONTRACT_SELF_TEST = {
+    ("GET", "/api/self-test"), ("POST", "/api/self-test"), ("DELETE", "/api/self-test"),
+    ("POST", "/api/self-test/send-pitch"), ("POST", "/api/self-test/reply"), ("POST", "/api/self-test/pay"),
+    ("POST", "/api/self-test/send-welcome"), ("POST", "/api/self-test/deliver"),
+}
+CONTRACT = CONTRACT_PHASE6 | CONTRACT_PHASE7 | CONTRACT_PHASE8 | CONTRACT_SELF_TEST
 
 SVG_NAMESPACE = "http://www.w3.org/2000/svg"
 LOOPBACK_HOST = re.compile(r"^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?$", re.I)

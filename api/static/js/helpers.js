@@ -1043,7 +1043,7 @@ export function keyKind(token, auth = '') {
 // ---------------------------------------------------------------------------------------------
 
 export const PAGES = ['overview', 'inbox', 'autopilot', 'campaigns', 'leads', 'outreach', 'revenue', 'setup',
-  'system'];
+  'self-test', 'system'];
 
 /**
  * Parse a location hash. Returns {page, id, tab, lead, canonical} where id is a campaign id (only

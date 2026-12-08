@@ -180,6 +180,7 @@
         <li><a class="nav__link" href="#/outreach" data-page="outreach"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-message"></use></svg><span>Outreach</span></a></li>
         <li><a class="nav__link" href="#/revenue" data-page="revenue"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-dollar"></use></svg><span>Revenue</span></a></li>
         <li><a class="nav__link" href="#/setup" data-page="setup"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-checklist"></use></svg><span>Setup</span><span class="badge badge--warn" id="badge-setup" hidden></span></a></li>
+        <li><a class="nav__link" href="#/self-test" data-page="self-test"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-rocket"></use></svg><span>Self-test</span></a></li>
         <li><a class="nav__link" href="#/system" data-page="system"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-server"></use></svg><span>System</span></a></li>
       </ul>
     </nav>
@@ -946,6 +947,76 @@
         </section>
       </section>
 
+      <!-- ============================== Self-test ============================== -->
+      <section id="view-self-test" class="view" data-view="self-test" aria-labelledby="st-title" hidden>
+        <header class="page-head">
+          <div class="page-head__text">
+            <h1 id="st-title" tabindex="-1">Self-test</h1>
+            <p class="lead">Walk one pretend business, which is you, through every stage of a sale: its demo website, the pitch email, their reply, their payment and delivery. It runs in practice mode: nothing is sent to anyone and no money moves.</p>
+          </div>
+        </header>
+        <div id="st-error"></div>
+        <section id="st-start" class="card card--raised" aria-labelledby="st-start-title" hidden>
+          <h2 id="st-start-title" class="card__title">Your test business</h2>
+          <form id="st-form" class="form" novalidate aria-labelledby="st-start-title">
+            <div class="field-grid">
+              <div class="field">
+                <label for="st-name">Business name</label>
+                <input id="st-name" name="business_name" required maxlength="120" autocomplete="off" value="Sunrise Plumbing" aria-describedby="st-name-error">
+                <p id="st-name-error" class="field-error" hidden></p>
+              </div>
+              <div class="field">
+                <label for="st-profession">Kind of business</label>
+                <select id="st-profession" name="profession" required aria-describedby="st-profession-error">
+                  <option value="">Loading&hellip;</option>
+                </select>
+                <p id="st-profession-error" class="field-error" hidden></p>
+              </div>
+              <div class="field">
+                <label for="st-city">City</label>
+                <input id="st-city" name="city" required maxlength="120" autocomplete="address-level2" value="Austin" aria-describedby="st-city-error">
+                <p id="st-city-error" class="field-error" hidden></p>
+              </div>
+              <div class="field">
+                <label for="st-region">State</label>
+                <input id="st-region" name="region" required maxlength="60" autocomplete="address-level1" value="TX" aria-describedby="st-region-error">
+                <p id="st-region-error" class="field-error" hidden></p>
+              </div>
+              <div class="field">
+                <label for="st-email">Your email</label>
+                <input id="st-email" name="email" type="email" required maxlength="320" autocomplete="email" spellcheck="false" aria-describedby="st-email-help st-email-error">
+                <p id="st-email-help" class="help">Shown on the demo website and in the practice emails. Nothing is sent to it.</p>
+                <p id="st-email-error" class="field-error" hidden></p>
+              </div>
+              <div class="field">
+                <label for="st-phone">Your phone <span class="optional">optional</span></label>
+                <input id="st-phone" name="phone" type="tel" maxlength="40" autocomplete="tel" placeholder="(512) 555-0142" aria-describedby="st-phone-error">
+                <p id="st-phone-error" class="field-error" hidden></p>
+              </div>
+            </div>
+            <div id="st-form-error" class="alert alert--danger" role="alert" hidden></div>
+            <div class="form-actions">
+              <button class="btn btn--primary" id="st-submit" type="submit"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-play"></use></svg><span>Start self-test</span></button>
+              <button class="btn btn--ghost" id="st-cancel" type="button" hidden>Keep the current self-test</button>
+            </div>
+          </form>
+        </section>
+        <section id="st-run" class="card card--raised" aria-labelledby="st-run-title" hidden>
+          <div class="section-head">
+            <h2 id="st-run-title" class="card__title"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-rocket"></use></svg><span id="st-run-name">Self-test</span></h2>
+            <p id="st-run-sub" class="muted"></p>
+          </div>
+          <div id="st-next" class="st-next" aria-live="polite"></div>
+          <ol id="st-stages" class="timeline st-stages" aria-label="Stages of the sale"></ol>
+          <div id="st-made" class="st-made"></div>
+          <div class="form-actions">
+            <a id="st-open-campaign" class="btn btn--ghost btn--sm" href="#/campaigns"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-target"></use></svg><span>Open in Campaigns</span></a>
+            <button id="st-restart" class="btn btn--ghost btn--sm" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg><span>Start over</span></button>
+            <button id="st-delete" class="btn btn--ghost btn--sm" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-x"></use></svg><span>Delete self-test</span></button>
+          </div>
+        </section>
+      </section>
+
       <!-- ============================== System ============================== -->
       <section id="view-system" class="view" data-view="system" aria-labelledby="sys-title" hidden>
         <header class="page-head">
@@ -1024,6 +1095,7 @@
     <li><a class="sheet__link" href="#/outreach" data-page="outreach"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-message"></use></svg><span>Outreach</span></a></li>
     <li><a class="sheet__link" href="#/revenue" data-page="revenue"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-dollar"></use></svg><span>Revenue</span></a></li>
     <li><a class="sheet__link" href="#/setup" data-page="setup"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-checklist"></use></svg><span>Setup</span><span class="badge badge--warn" id="sheet-badge-setup" hidden></span></a></li>
+    <li><a class="sheet__link" href="#/self-test" data-page="self-test"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-rocket"></use></svg><span>Self-test</span></a></li>
     <li><a class="sheet__link" href="#/system" data-page="system"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-server"></use></svg><span>System</span></a></li>
   </ul>
   <button id="theme-toggle-sheet" class="btn btn--ghost btn--block" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-monitor"></use></svg><span id="theme-label-sheet">Theme: system</span></button>
