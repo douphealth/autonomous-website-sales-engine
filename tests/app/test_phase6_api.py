@@ -726,7 +726,7 @@ async def test_lead_detail_and_rebuild(api: Api) -> None:
     detail = (await api.client.get(f"/api/leads/{lead.id}")).json()
     assert set(detail) == {"lead", "transitions", "evidence", "previews", "messages", "conversions"}
     assert set(detail["lead"]) == LEAD_KEYS | {"street", "country", "lat", "lon", "socials", "operating_status",
-                                               "sources"}
+                                               "sources", "website_audit"}
     assert detail["lead"]["socials"] == ["https://www.facebook.com/exampleplumbing1"]
     assert detail["lead"]["sources"] == ["fixture"]
     assert detail["lead"]["preview_url"] == f"http://localhost:8000/preview/{lead.slug}/"

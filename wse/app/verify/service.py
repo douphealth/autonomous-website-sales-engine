@@ -41,6 +41,7 @@ from .scoring import (
     decide,
     min_confidence_from,
     phone_checked,
+    poor_sites_from,
     review_signals,
     source_count,
 )
@@ -293,10 +294,12 @@ async def verify_lead(
     sources = source_count(lead_source, provenance)
     decision = decide(listed, scan, search_result, facts=facts,
                       has_profiles=bool(profile_urls(socials) or profile_urls(listed.urls)), sources=sources,
-                      min_confidence=min_confidence_from(limits))
+                      min_confidence=min_confidence_from(limits), poor_sites=poor_sites_from(limits))
     rating, reviews = review_signals(provenance)
+    site_emails = bool(decision.site and decision.site.get("emails"))
     commercial = commercial_score(value_tier=facts.value_tier, phone_known=bool(facts.phone_key),
-                                  email_known=email_known, rating=rating, review_count=reviews, sources=sources)
+                                  email_known=email_known or site_emails, rating=rating, review_count=reviews,
+                                  sources=sources)
 
     # ---- write burst: claim the lead, then move it, then record the evidence -----------------------
     run_id = uuid.uuid4().hex
@@ -308,6 +311,8 @@ async def verify_lead(
     attempt = lead.retry_count + 1
     values: dict[str, Any] = {"website_status": decision.status, "confidence_score": decision.confidence.value,
                               "commercial_score": commercial.value, "next_attempt_at": None}
+    if decision.site is not None:  # the outdated site's audit and emails (contact enrichment reads the emails)
+        values["provenance"] = {**provenance, "website_audit": {**decision.site, "checked_at": now.isoformat()}}
     detail = {"run_id": run_id, "attempt": attempt, "confidence": decision.confidence.value,
               "website_status": decision.status.value}
     status = decision.status

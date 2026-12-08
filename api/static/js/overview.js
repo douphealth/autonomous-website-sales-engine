@@ -203,9 +203,9 @@ export class OverviewView {
     const cards = [
       // Cumulative funnel numbers ("ever reached"), so they agree with the weekly counts and the chart.
       { label: 'Businesses found', iconName: 'search', value: formatCount(f.discovered ?? t.leads), delta: deltaFor('discovered', formatCount), spark: spark('discovered') },
-      { label: 'Without a website', iconName: 'globe', value: formatCount(f.active_no_site ?? t.active_no_site),
+      { label: 'Worth pitching', iconName: 'globe', value: formatCount(f.active_no_site ?? t.active_no_site),
         delta: { direction: 'flat', text: rates.no_site_rate === null || rates.no_site_rate === undefined ? 'Nothing checked yet' : `${formatRate(rates.no_site_rate)} of found`,
-          title: 'Share of checked businesses confirmed to have no working website' } },
+          title: 'Share of checked businesses with no working website or an outdated one' } },
       { label: 'Previews built', iconName: 'browser', value: formatCount(f.preview_built ?? t.previews), delta: deltaFor('previews', formatCount), spark: spark('previews') },
       { label: 'Pitched', iconName: 'send', value: formatCount(f.pitched ?? t.pitched), delta: deltaFor('pitched', formatCount), spark: spark('pitched') },
       { label: 'Replies', iconName: 'reply', value: formatCount(f.replied ?? t.replied), delta: deltaFor('replied', formatCount), spark: spark('replied') },
@@ -237,8 +237,8 @@ export class OverviewView {
     }
     host.append(funnelViz([
       { label: 'Found', value: f.discovered },
-      { label: 'No website', value: f.active_no_site, from: 'found' },
-      { label: 'Preview built', value: f.preview_built, from: 'without a website' },
+      { label: 'Worth pitching', value: f.active_no_site, from: 'found' },
+      { label: 'Preview built', value: f.preview_built, from: 'worth pitching' },
       { label: 'Pitched', value: f.pitched, from: 'previews' },
       { label: 'Replied', value: f.replied, from: 'pitched' },
       { label: 'Won', value: f.closed, from: 'replied' },

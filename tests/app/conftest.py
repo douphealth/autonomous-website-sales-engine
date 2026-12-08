@@ -36,6 +36,23 @@ def app_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
 
 
 @pytest.fixture(autouse=True)
+def _good_test_sites(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The test web server refuses https and its fixture pages are bare (no mobile viewport), so every first-party
+    test site would audit as outdated. Tests written about a business that has a website mean a good one: the
+    outdated-website path is off unless a test opts in with ``@pytest.mark.poor_sites``."""
+    if request.node.get_closest_marker("poor_sites") is not None:
+        return
+    from wse.app import pipeline
+    from wse.app.verify import service
+
+    def off(limits: object) -> bool:
+        return False
+
+    monkeypatch.setattr(service, "poor_sites_from", off)
+    monkeypatch.setattr(pipeline, "poor_sites_from", off)
+
+
+@pytest.fixture(autouse=True)
 async def _dispose_shared_engines() -> AsyncIterator[None]:
     yield
     await db.dispose_engines()

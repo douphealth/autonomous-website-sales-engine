@@ -52,6 +52,8 @@ class LeadDetailLead(LeadOut):
     socials: list[str]
     operating_status: str | None
     sources: list[str]
+    #: An outdated site's audit (POOR_SITE leads): ``url``, ``score``, ``issues`` and ``checked_at``.
+    website_audit: dict[str, Any] | None = None
 
 
 class TransitionOut(BaseModel):

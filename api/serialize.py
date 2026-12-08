@@ -67,10 +67,23 @@ def lead_sources(lead: BusinessLead) -> list[str]:
     return sorted(str(n) for n in names)
 
 
+def website_audit_out(lead: BusinessLead) -> dict[str, Any] | None:
+    """An outdated site's audit (``provenance["website_audit"]``): its address, score and the problems found."""
+    audit = (lead.provenance or {}).get("website_audit")
+    if not isinstance(audit, Mapping):
+        return None
+    issues = [{"code": str(i.get("code") or ""), "severity": str(i.get("severity") or ""),
+               "description": str(i.get("description") or ""), "evidence": str(i.get("evidence") or "")}
+              for i in audit.get("issues") or [] if isinstance(i, Mapping)]
+    score = audit.get("score")
+    return {"url": str(audit.get("url") or ""), "score": score if isinstance(score, int) else None,
+            "issues": issues, "checked_at": audit.get("checked_at")}
+
+
 def lead_detail_out(lead: BusinessLead, url: str | None) -> dict[str, Any]:
     return {**lead_out(lead, url), "street": lead.street, "country": lead.country, "lat": lead.lat, "lon": lead.lon,
             "socials": list(lead.socials or []), "operating_status": lead.operating_status,
-            "sources": lead_sources(lead)}
+            "sources": lead_sources(lead), "website_audit": website_audit_out(lead)}
 
 
 def message_out(message: OutreachMessage, lead_name: str | None) -> dict[str, Any]:

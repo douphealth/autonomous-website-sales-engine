@@ -50,6 +50,8 @@ class ReasonCode(StrEnum):
     WEBSITE_PARKED = "WEBSITE_PARKED"
     SOCIAL_ONLY = "SOCIAL_ONLY"
     NO_WEBSITE_EVIDENCE = "NO_WEBSITE_EVIDENCE"
+    #: The business's own site is outdated (wse.app.verify.quality): a redesign candidate, not a "no website" claim.
+    WEBSITE_OUTDATED = "WEBSITE_OUTDATED"
     UNRESOLVED = "UNRESOLVED"
     LOW_CONFIDENCE = "LOW_CONFIDENCE"
     CHAIN_OR_FRANCHISE = "CHAIN_OR_FRANCHISE"

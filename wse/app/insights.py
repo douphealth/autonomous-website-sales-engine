@@ -77,7 +77,7 @@ from .outreach.pitch import current_live_blockers, open_call_tasks
 from .pipeline import RUN_KEY
 from .selftest import is_self_test_limits, real_leads, test_lead_ids
 from .settings import Settings
-from .states import LeadState
+from .states import LeadState, ReasonCode
 
 log = logging.getLogger("wse.app.insights")
 
@@ -745,18 +745,22 @@ async def _campaign_activity(session: AsyncSession, window: Window, limit: int |
 
 async def _transition_activity(session: AsyncSession, window: Window, limit: int | None) -> list[ActivityItem]:
     stmt = (select(LeadTransition.id, LeadTransition.at, LeadTransition.from_state, LeadTransition.to_state,
-                   LeadTransition.lead_id, BusinessLead.name, BusinessLead.campaign_id)
+                   LeadTransition.reason_code, LeadTransition.lead_id, BusinessLead.name, BusinessLead.campaign_id)
             .join(BusinessLead, BusinessLead.id == LeadTransition.lead_id)
             .where(LeadTransition.to_state.in_([_S.ACTIVE_NO_SITE, _S.PREVIEW_BUILT]), window(LeadTransition.at))
             .order_by(LeadTransition.at.desc(), LeadTransition.id.desc()))
     if limit is not None:
         stmt = stmt.limit(limit)
     items: list[ActivityItem] = []
-    for tid, at, from_state, to_state, lead_id, name, campaign_id in await session.execute(stmt):
+    for tid, at, from_state, to_state, reason, lead_id, name, campaign_id in await session.execute(stmt):
         business = _name(name)
         if LeadState(to_state) == _S.ACTIVE_NO_SITE:
-            kind, title = "lead_qualified", f"Found a business with no website: {business}"
-            detail: str | None = "A preview website will be built for them next."
+            outdated = reason == ReasonCode.WEBSITE_OUTDATED
+            kind = "lead_qualified"
+            title = (f"Found a business with an outdated website: {business}" if outdated
+                     else f"Found a business with no website: {business}")
+            detail: str | None = ("A redesign preview will be built for them next." if outdated
+                                  else "A preview website will be built for them next.")
         else:
             kind = "preview_built"
             rebuilt = from_state is not None and LeadState(from_state) == _S.PREVIEW_BUILT

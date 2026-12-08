@@ -6,6 +6,9 @@
 minversion = "8.0"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "poor_sites: run with the outdated-website (POOR_SITE) path on; app tests default it off",
+]
 # Keep collection away from private data, build output and vendored trees.
 norecursedirs = [".*", "*.egg", "build", "dist", "node_modules", "venv", "__pycache__",
                  "data", "output", "site-shell", "docs"]
