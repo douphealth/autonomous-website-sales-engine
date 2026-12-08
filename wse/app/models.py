@@ -118,6 +118,9 @@ class WebsiteStatus(StrEnum):
     PARKED = "PARKED"
     SOCIAL_ONLY = "SOCIAL_ONLY"
     UNRESOLVED = "UNRESOLVED"
+    #: The business's own site, confirmed theirs, is outdated (wse.app.verify.quality): pitched as a redesign.
+    #: Stored as a string, so adding it changed no DDL.
+    POOR_SITE = "POOR_SITE"
 
 
 class Channel(StrEnum):

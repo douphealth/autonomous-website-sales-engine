@@ -1271,6 +1271,8 @@ dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(2px); }
 
 .ld-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 16px; align-items: start; }
 .ld-main, .ld-side { display: grid; gap: 16px; min-width: 0; }
+.issue-list { list-style: none; display: grid; gap: 6px; margin-top: 10px; }
+.issue-list li { line-height: 1.45; }
 .ld-section { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 16px; display: grid; gap: 12px; min-width: 0; }
 .ld-section__title { font-size: var(--fs-sm); text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-3); }
 .ld-actions { display: flex; gap: 8px; flex-wrap: wrap; }

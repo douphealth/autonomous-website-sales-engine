@@ -394,6 +394,10 @@ class SiteProbe:
     error: str = ""
     attempts: list[dict[str, Any]] = field(default_factory=list)
     latency_ms: int = 0
+    #: The site's quality audit (:meth:`wse.app.verify.quality.SiteQuality.as_dict`), first-party sites only.
+    quality: dict[str, Any] | None = None
+    #: Email addresses the business lists on its site (:func:`wse.app.verify.quality.site_emails`).
+    emails: list[str] = field(default_factory=list)
 
     @property
     def first_party(self) -> bool:
@@ -420,6 +424,11 @@ class SiteProbe:
             out["status"] = self.status
         if self.error:
             out["error"] = self.error
+        if self.quality is not None:
+            out["quality"] = {"score": self.quality.get("score"), "poor": self.quality.get("poor"),
+                              "issues": [i.get("code") for i in self.quality.get("issues") or []]}
+        if self.emails:
+            out["emails_found"] = len(self.emails)
         return out
 
 
@@ -530,19 +539,58 @@ async def probe_site(http: SafeHttpClient, facts: BusinessFacts, domain: str, *,
     # Parsing and judging a page (up to 1.5 MB) is CPU work: it runs in the bounded worker pool, never on
     # the event loop, so other fetches and their deadlines keep running meanwhile.
     reading = await run_cpu(_read_home, record, page_result, domain, follow_contact and not offsite)
+    home_attempts = list(results)
+
+    def same_site_only(target: str) -> bool:
+        return registrable(host_of(target)) != site or external_kind(target) is not None
+
     subs: list[FetchResult] = []
     if reading.contact_urls:
-        subs = list(await asyncio.gather(*(
-            http.fetch(u, stop_redirect=lambda target: registrable(host_of(target)) != site
-                       or external_kind(target) is not None)
-            for u in reading.contact_urls)))
+        subs = list(await asyncio.gather(*(http.fetch(u, stop_redirect=same_site_only) for u in reading.contact_urls)))
         results.extend(subs)
     state, signals = await run_cpu(_settle, record, reading, subs, domain,
                                    registrable(final_host) if offsite else None)
     if deep_redirect is not None:
         signals["deep_link_redirect"] = (external_kind(deep_redirect.location) or Verdict.UNRELATED).value
-    return done(_verdict_for_state(state), identity=state, signals=dict(signals), final_url=page_result.final_url,
-                status=page_result.status)
+    verdict = _verdict_for_state(state)
+    if verdict is not Verdict.FIRST_PARTY:
+        return done(verdict, identity=state, signals=dict(signals), final_url=page_result.final_url,
+                    status=page_result.status)
+    # The business's own site: audit it, and collect the emails it lists (a poor site with none on the pages
+    # read so far gets one contact page read for them).
+    quality, emails = await run_cpu(_assess, reading, page_result, home_attempts, facts.name)
+    if quality["poor"] and not emails and follow_contact and not offsite:
+        fetched = {r.url for r in results}
+        extra = [u for u in _contact_links(reading.page, page_result.final_url) if u not in fetched][:1]
+        if extra:
+            more = list(await asyncio.gather(*(http.fetch(u, stop_redirect=same_site_only) for u in extra)))
+            results.extend(more)
+            emails = await run_cpu(_emails_from, more, page_result.final_url, facts.name)
+    return done(verdict, identity=state, signals=dict(signals), final_url=page_result.final_url,
+                status=page_result.status, quality=quality, emails=emails)
+
+
+def _contact_links(page: Page, base_url: str) -> list[str]:
+    links = [u for u, t in page.internal_links(base_url)
+             if any(h in f"{u} {t}".lower() for h in legacy_identity.CONTACT_HINTS)]
+    return list(dict.fromkeys(links))
+
+
+def _assess(reading: _Reading, page_result: FetchResult, home_attempts: list[FetchResult],
+            name: str) -> tuple[dict[str, Any], list[str]]:
+    """The home page's quality audit and the emails on the pages read (home and contact pages, as already
+    parsed). Blocking CPU work (:func:`run_cpu`)."""
+    from .quality import assess, site_emails
+
+    quality = assess(reading.page, page_result, home_attempts)
+    return quality.as_dict(), site_emails([reading.page, *reading.extra], host_of(page_result.final_url), name)
+
+
+def _emails_from(subs: list[FetchResult], site_url: str, name: str) -> list[str]:
+    from .quality import site_emails
+
+    pages = [parse(s.text()) for s in subs if s.fetch_class is FetchClass.LIVE]
+    return site_emails(pages, host_of(site_url), name)
 
 
 @dataclass(slots=True)
@@ -553,6 +601,8 @@ class _Reading:
     state: str
     signals: dict[str, Any]
     contact_urls: list[str]
+    #: The live contact pages, parsed (set by :func:`_settle`).
+    extra: list[Page] = field(default_factory=list)
 
 
 def _read_home(record: dict[str, Any], result: FetchResult, domain: str, want_contacts: bool) -> _Reading:
@@ -564,9 +614,7 @@ def _read_home(record: dict[str, Any], result: FetchResult, domain: str, want_co
     if (want_contacts and not signals.get("phone_match")
             and (signals.get("name_partial") or signals.get("domain_from_name"))
             and state not in ("parked_or_placeholder", "franchise_or_brand")):
-        links = [u for u, t in page.internal_links(result.final_url)
-                 if any(h in f"{u} {t}".lower() for h in legacy_identity.CONTACT_HINTS)]
-        urls = list(dict.fromkeys(links))[:MAX_CONTACT_PAGES]
+        urls = _contact_links(page, result.final_url)[:MAX_CONTACT_PAGES]
     return _Reading(page=page, state=state, signals=dict(signals), contact_urls=urls)
 
 
@@ -577,6 +625,7 @@ def _settle(record: dict[str, Any], reading: _Reading, subs: Sequence[FetchResul
     and for thin pages. Blocking CPU work: called through :func:`run_cpu`."""
     page, state, signals = reading.page, reading.state, dict(reading.signals)
     extra = [parse(s.text()) for s in subs if s.fetch_class is FetchClass.LIVE]
+    reading.extra = extra
     if extra:
         state, raw = judge_identity(record, page, domain, extra)
         signals = dict(raw)

@@ -702,6 +702,16 @@ async def run_discovery(
         if lead_state not in GATED_STATES and lead_state not in REVIEW_STATES:
             continue  # terminal
         move = _gate(plan, lead)
+        if (move is not None and move[1].get("rule") == "new_website_listing"
+                and lead.website_status == WebsiteStatus.POOR_SITE):
+            # Its outdated site is already known: a new listing (most likely that same site) is re-checked, not
+            # taken as a reason to drop the lead. The re-check disqualifies it if the listed site is a good one.
+            lead.website_status = WebsiteStatus.UNRESOLVED
+            lead.provenance = {**(lead.provenance or {}),
+                               "reverify": {"reason": "new_listing", "previous_website_status": "POOR_SITE",
+                                            "at": utc_iso(now)}}
+            report.reverify += 1
+            continue
         if move is None:
             if (plan.change.new_profile and lead_state in CLAIMED_STATES
                     and lead.website_status == WebsiteStatus.NO_SITE):

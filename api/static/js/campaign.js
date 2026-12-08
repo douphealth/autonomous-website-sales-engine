@@ -17,7 +17,7 @@ const PAGE_SIZE = 50;
 
 const FUNNEL = [
   { key: 'discovered', label: 'Discovered', cumulative: true },
-  { key: 'active_no_site', label: 'Active & no site', cumulative: true },
+  { key: 'active_no_site', label: 'Worth pitching', cumulative: true },
   { key: 'preview_built', label: 'Preview built', cumulative: true },
   { key: 'pitched', label: 'Pitched', cumulative: true },
   { key: 'replied', label: 'Replied', cumulative: false },

@@ -80,7 +80,15 @@ from .states import LeadState, ReasonCode, transition
 from .taxonomy import SOURCES
 from .verify.candidates import CandidateScan, DomainIndexLookup, default_domain_index, scan_candidates
 from .verify.net import Resolver, SafeHttpClient
-from .verify.scoring import Target, commercial_score, decide, min_confidence_from, review_signals, source_count
+from .verify.scoring import (
+    Target,
+    commercial_score,
+    decide,
+    min_confidence_from,
+    poor_sites_from,
+    review_signals,
+    source_count,
+)
 from .verify.search import SearchCheck, SearchProvider, search_check, search_from_settings
 from .verify.service import LEAD_RETRY_BASE_S, LEAD_RETRY_CAP_S, VERIFIER_VERSION, _evidence_rows, shared, verify_lead
 from .verify.sites import BusinessFacts, check_listed, parent_site, profile_urls
@@ -631,7 +639,8 @@ async def reverify_lead(session: AsyncSession, lead: BusinessLead, settings: Set
     sources = source_count(lead.source, provenance)
     decision = decide(listed, scan, search, facts=facts,
                       has_profiles=bool(profile_urls(list(lead.socials or [])) or profile_urls(listed.urls)),
-                      sources=sources, min_confidence=min_confidence_from(limits))
+                      sources=sources, min_confidence=min_confidence_from(limits),
+                      poor_sites=poor_sites_from(limits))
     rating, reviews = review_signals(provenance)
     commercial = commercial_score(value_tier=facts.value_tier, phone_known=bool(facts.phone_key),
                                   email_known=bool(lead.email), rating=rating, review_count=reviews, sources=sources)
@@ -645,6 +654,10 @@ async def reverify_lead(session: AsyncSession, lead: BusinessLead, settings: Set
     if decision.target is Target.ACTIVE:
         provenance.pop("reverify", None)
         provenance["reverified"] = {"at": now.isoformat(), "run_id": run_id, "status": decision.status.value}
+        if decision.site is not None:  # still outdated: keep the fresh audit (the pitch cites it)
+            provenance["website_audit"] = {**decision.site, "checked_at": now.isoformat()}
+        else:
+            provenance.pop("website_audit", None)
         lead.provenance = provenance
         lead.website_status = decision.status
         lead.confidence_score = decision.confidence.value

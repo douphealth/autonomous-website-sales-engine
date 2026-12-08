@@ -133,8 +133,11 @@ export class LeadDialog {
     const previews = Array.isArray(data.previews) ? data.previews : [];
     const main = h('div', { class: 'ld-main' },
       this.factsSection(lead),
+      this.websiteSection(lead.website_audit),
       section('Scores', h('div', { class: 'meters' },
-        scoreMeter('Confidence', lead.confidence_score, 'How sure the verifier is that the business has no working website.'),
+        scoreMeter('Confidence', lead.confidence_score, lead.website_status === 'POOR_SITE'
+          ? 'How sure the verifier is that the outdated site is this business\'s own.'
+          : 'How sure the verifier is that the business has no working website.'),
         scoreMeter('Commercial score', lead.commercial_score, 'Trade value, reviews and reachable contacts.'))),
       this.timelineSection(Array.isArray(data.transitions) ? data.transitions : []),
       this.evidenceSection(Array.isArray(data.evidence) ? data.evidence : []));
@@ -143,6 +146,22 @@ export class LeadDialog {
       this.messagesSection(Array.isArray(data.messages) ? data.messages : []),
       this.conversionsSection(Array.isArray(data.conversions) ? data.conversions : [], lead));
     clear(byId('ld-body')).append(h('div', { class: 'ld-grid' }, main, side));
+  }
+
+  /** An outdated site's address, score and the problems the pitch can cite (POOR_SITE leads only). */
+  websiteSection(audit) {
+    if (!audit || typeof audit !== 'object') return null;
+    const issues = (Array.isArray(audit.issues) ? audit.issues : []).filter((i) => i && i.description);
+    const url = safeHttpUrl(audit.url);
+    return section('Their current website', kvList([
+      ['Address', url ? extLink(url, url) : (audit.url || null)],
+      ['Quality score', Number.isFinite(Number(audit.score)) && audit.score !== null ? `${audit.score} / 100` : null],
+      ['Checked', audit.checked_at ? `${formatDateTime(audit.checked_at)} (${relativeTime(audit.checked_at)})` : null],
+    ]), issues.length
+      ? h('ul', { class: 'issue-list' }, issues.map((i) => h('li', { title: i.evidence || null },
+        h('span', { class: `pill pill--${i.severity === 'critical' ? 'danger' : 'warn'}`, text: humanize(i.severity) }), ' ',
+        i.description)))
+      : emptyState('No problems recorded.'));
   }
 
   factsSection(lead) {

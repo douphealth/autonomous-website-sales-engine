@@ -5,7 +5,10 @@ confidence_score: how sure we are of the ``website_status`` claim
 
 A first-party site found anywhere (listed URL, candidate domain, search result) settles the lead:
 ``VERIFIED_SITE`` with 95 when the identity check matched the phone and the name
-(``verified_first_party``) and 80 when it matched without the phone (``probable_first_party``).
+(``verified_first_party``) and 80 when it matched without the phone (``probable_first_party``). It disqualifies
+the lead, except when its quality audit (:mod:`wse.app.verify.quality`) found it poor and it is certainly the
+business's (phone matched, or the directory-listed site): then the claim is ``POOR_SITE`` and the lead is pitched
+a redesign (campaigns opt out with ``limits["poor_sites"] = false``).
 
 An absence claim (``NO_SITE``, ``BROKEN_SITE``, ``PARKED``, ``SOCIAL_ONLY``) adds up the checks that
 actually completed and subtracts what went wrong::
@@ -224,10 +227,16 @@ class Decision:
     confidence: Score
     website_url: str | None = None
     notes: tuple[str, ...] = field(default_factory=tuple)
+    #: For a POOR_SITE claim: the site's audit plus ``emails`` (what :func:`site_record` returns).
+    site: dict[str, Any] | None = None
 
     def detail(self) -> dict[str, Any]:
-        return {"status": self.status.value, "reason": self.reason.value, "target": self.target.value,
-                "confidence": self.confidence.detail(), "website_url": self.website_url, "notes": list(self.notes)}
+        out = {"status": self.status.value, "reason": self.reason.value, "target": self.target.value,
+               "confidence": self.confidence.detail(), "website_url": self.website_url, "notes": list(self.notes)}
+        if self.site is not None:
+            out["site_score"] = self.site.get("score")
+            out["site_issues"] = [i.get("code") for i in self.site.get("issues") or []]
+        return out
 
 
 _VIA_ORDER = {"listed": 0, "candidate": 1, "search": 2}
@@ -255,15 +264,39 @@ def independent_check(scan: CandidateScan, probes: Iterable[SiteProbe], search: 
     return bool((search is not None and search.completed) or scan.index_used or any(p.page_judged for p in probes))
 
 
+def certainly_theirs(probe: SiteProbe) -> bool:
+    """A first-party site sure enough to criticise in a pitch: the business's phone number is on it
+    (``verified_first_party``), or a directory lists it as the business's site (found via the listed URL)."""
+    return probe.first_party and (probe.identity == "verified_first_party" or probe.via == "listed")
+
+
+def site_record(probe: SiteProbe, *, checked_at: str | None = None) -> dict[str, Any]:
+    """What a POOR_SITE lead keeps in ``provenance["website_audit"]``: the audit and the site's emails (contact
+    enrichment reads every ``emails`` field of the provenance)."""
+    record: dict[str, Any] = {**(probe.quality or {}), "emails": list(probe.emails), "via": probe.via}
+    if checked_at:
+        record["checked_at"] = checked_at
+    return record
+
+
 def decide(listed: ListedCheck, scan: CandidateScan, search: SearchCheck | None, *, facts: BusinessFacts,
-           has_profiles: bool, sources: int = 1, min_confidence: int = DEFAULT_MIN_CONFIDENCE) -> Decision:
-    """Turn the three checks into one claim, its confidence and the lead's next move."""
+           has_profiles: bool, sources: int = 1, min_confidence: int = DEFAULT_MIN_CONFIDENCE,
+           poor_sites: bool = True) -> Decision:
+    """Turn the three checks into one claim, its confidence and the lead's next move.
+
+    A first-party site disqualifies the lead (HAS_WEBSITE) unless ``poor_sites`` is on, the site is certainly
+    the business's (:func:`certainly_theirs`) and its audit found it poor: then the lead is a redesign candidate
+    (POOR_SITE, WEBSITE_OUTDATED, moved on like a "no website" claim)."""
     probes = ([listed.probe] if listed.probe else []) + scan.probes + (search.probes if search else [])
     best = _best_first_party(probes)
     if best is not None:
         conf = FIRST_PARTY_CONFIDENCE.get(best.identity or "", 80)
-        return Decision(WebsiteStatus.VERIFIED_SITE, ReasonCode.HAS_WEBSITE, Target.DISQUALIFY,
-                        Score(conf, {"first_party": float(conf)}), best.final_url or f"https://{best.target}/",
+        url = best.final_url or f"https://{best.target}/"
+        score = Score(conf, {"first_party": float(conf)})
+        if poor_sites and certainly_theirs(best) and best.quality and best.quality.get("poor"):
+            return Decision(WebsiteStatus.POOR_SITE, ReasonCode.WEBSITE_OUTDATED, Target.ACTIVE, score, url,
+                            (f"outdated first-party site via {best.via}",), site=site_record(best))
+        return Decision(WebsiteStatus.VERIFIED_SITE, ReasonCode.HAS_WEBSITE, Target.DISQUALIFY, score, url,
                         (f"first-party site via {best.via}",))
 
     notes: list[str] = []
@@ -327,6 +360,11 @@ def decide(listed: ListedCheck, scan: CandidateScan, search: SearchCheck | None,
     return Decision(claim, ReasonCode.LOW_CONFIDENCE, Target.DISQUALIFY, score, notes=(why,))
 
 
+def poor_sites_from(limits: Mapping[str, Any] | None) -> bool:
+    """``limits["poor_sites"]``: pitch businesses whose own site is outdated (default on; ``false`` opts out)."""
+    return (limits or {}).get("poor_sites") is not False
+
+
 def min_confidence_from(limits: Mapping[str, Any] | None) -> int:
     """``limits["min_confidence"]`` (or ``"confidence_threshold"``) as 0-100, default 50."""
     for key in ("min_confidence", "confidence_threshold"):
@@ -338,6 +376,7 @@ def min_confidence_from(limits: Mapping[str, Any] | None) -> int:
 
 __all__ = [
     "ABSENCE_BASE", "CLAIM_CAP", "CLAIM_REASON", "DEFAULT_MIN_CONFIDENCE", "FIRST_PARTY_CONFIDENCE", "NO_SEARCH_CAP",
-    "RECORDS_ONLY_CAP", "Decision", "Score", "Target", "absence_confidence", "commercial_score", "decide",
-    "independent_check", "min_confidence_from", "phone_checked", "review_signals", "source_count",
+    "RECORDS_ONLY_CAP", "Decision", "Score", "Target", "absence_confidence", "certainly_theirs", "commercial_score",
+    "decide", "independent_check", "min_confidence_from", "phone_checked", "poor_sites_from", "review_signals",
+    "site_record", "source_count",
 ]

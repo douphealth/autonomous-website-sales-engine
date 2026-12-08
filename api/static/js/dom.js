@@ -89,7 +89,7 @@ const TONES = {
   ENRICHED: 'accent', OUTREACH_QUEUED: 'warn', PITCHED: 'ok', REPLIED: 'ok', CLOSED: 'ok-strong',
   DISQUALIFIED: 'muted',
   // website status
-  NO_SITE: 'ok', SOCIAL_ONLY: 'ok', BROKEN_SITE: 'warn', PARKED: 'warn', UNRESOLVED: 'neutral',
+  NO_SITE: 'ok', POOR_SITE: 'ok', SOCIAL_ONLY: 'ok', BROKEN_SITE: 'warn', PARKED: 'warn', UNRESOLVED: 'neutral',
   UNKNOWN: 'neutral', VERIFIED_SITE: 'muted',
   // message status
   QUEUED: 'warn', APPROVED: 'info', SENT_DRY_RUN: 'neutral', SENT: 'ok', BLOCKED: 'danger',

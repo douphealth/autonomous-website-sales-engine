@@ -413,11 +413,13 @@ export const LEAD_STATES = [
 export const TERMINAL_CAMPAIGN = ['COMPLETED', 'FAILED', 'CANCELLED'];
 
 const LABELS = {
-  ACTIVE_NO_SITE: 'Active & no site',
+  ACTIVE_NO_SITE: 'Worth pitching',
   OUTREACH_QUEUED: 'Outreach queued',
   PREVIEW_BUILT: 'Preview built',
   VERIFIED_SITE: 'Has a website',
   NO_SITE: 'No website',
+  POOR_SITE: 'Outdated website',
+  WEBSITE_OUTDATED: 'Outdated website',
   BROKEN_SITE: 'Broken website',
   PARKED: 'Parked domain',
   SOCIAL_ONLY: 'Social profile only',
@@ -449,7 +451,7 @@ const LABELS = {
   live: 'Live',
 };
 
-/** "ACTIVE_NO_SITE" -> "Active & no site"; unknown codes become sentence case. */
+/** "ACTIVE_NO_SITE" -> "Worth pitching"; unknown codes become sentence case. */
 export function humanize(code) {
   if (code === undefined || code === null || code === '') return '';
   const key = String(code);
@@ -1167,7 +1169,7 @@ const ACTIVITY_NOUNS = {
   campaign_started: ['campaign started', 'campaigns started'],
   campaign_completed: ['campaign finished', 'campaigns finished'],
   campaign_failed: ['campaign stopped with a problem', 'campaigns stopped with a problem'],
-  lead_qualified: ['business found without a website', 'businesses found without a website'],
+  lead_qualified: ['business worth pitching found', 'businesses worth pitching found'],
   preview_built: ['preview website built', 'preview websites built'],
   email_sent: ['email sent', 'emails sent'],
   email_sent_dry_run: ['practice email written (dry run)', 'practice emails written (dry run)'],

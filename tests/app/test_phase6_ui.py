@@ -772,7 +772,8 @@ test('errorMessage reads FastAPI error bodies', () => {
 test('formatting helpers', () => {
   assert.equal(H.buildQuery({ state: '', q: 'a b', limit: 50, offset: 0, x: null }), '?q=a+b&limit=50&offset=0');
   assert.equal(H.buildQuery({}), '');
-  assert.equal(H.humanize('ACTIVE_NO_SITE'), 'Active & no site');
+  assert.equal(H.humanize('ACTIVE_NO_SITE'), 'Worth pitching');
+  assert.equal(H.humanize('POOR_SITE'), 'Outdated website');
   assert.equal(H.humanize('CLOSED_PERMANENTLY'), 'Closed permanently');
   assert.equal(H.humanize(''), '');
   assert.equal(H.formatUSD(0), '$0.00');

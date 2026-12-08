@@ -473,3 +473,21 @@ def test_default_adapters_need_a_key_for_google(settings: Settings) -> None:
     assert names == {"overture": True, "osm": True, "google": False}
     keyed = dataclasses.replace(settings, google_places_api_key="test-places-key")
     assert {a.name: a.enabled(keyed) for a in default_adapters(keyed)}["google"] is True
+
+
+async def test_a_new_listing_sends_an_outdated_site_lead_for_a_recheck(session: AsyncSession,
+                                                                       settings: Settings) -> None:
+    # A POOR_SITE lead was qualified *with* its website: a source that now lists a site (most likely that same
+    # outdated one) is not a reason to drop it. It is re-checked before any outreach instead.
+    campaign = await new_campaign(session, min_lon=-83.1, min_lat=39.9, max_lon=-82.9, max_lat=40.1)
+    base = [raw("overture", "o1", "Example Plumbing 1", phone="+16145550101", lat=39.91)]
+    await run_discovery(session, campaign, settings, adapters=[ScriptedAdapter("overture", base)])
+    lead = (await leads_of(session, campaign))["Example Plumbing 1"]
+    await claimed(session, lead, LeadState.OUTREACH_QUEUED, WebsiteStatus.POOR_SITE)
+    osm = ScriptedAdapter("osm", [raw("osm", "node/1", "Example Plumbing 1", phone="+16145550101", lat=39.91,
+                                      website="https://example-1.invalid")])
+    report = await run_discovery(session, campaign, settings, adapters=[ScriptedAdapter("overture", base), osm])
+    assert dict(report.disqualified) == {} and report.reverify == 1
+    lead = (await leads_of(session, campaign))["Example Plumbing 1"]
+    assert lead.state == LeadState.OUTREACH_QUEUED and lead.website_status == WebsiteStatus.UNRESOLVED
+    assert lead.provenance["reverify"]["previous_website_status"] == "POOR_SITE"

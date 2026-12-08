@@ -188,7 +188,7 @@ def test_overview_has_kpis_chart_funnel_attention_autopilot_feed_and_top_lists()
     for call in ("api.overview(this.days)", "api.activity({ limit: 25 })", "activityChart(series", "funnelViz(",
                  "kpiCard(", "barList(", "summarizeSince(this.feed, since)", "switchControl(", "runAutopilot()"):
         assert call in overview, call
-    for label in ("Businesses found", "Without a website", "Previews built", "Pitched", "Replies", "Revenue", "Spend"):
+    for label in ("Businesses found", "Worth pitching", "Previews built", "Pitched", "Replies", "Revenue", "Spend"):
         assert f"label: '{label}'" in overview, label
 
 
@@ -951,7 +951,7 @@ test('summarizeSince counts what happened after the last visit, most important f
     null,
   ];
   assert.deepEqual(H.summarizeSince(items, '2026-11-30T00:00:00Z'),
-    ['1 reply', '2 businesses found without a website']);
+    ['1 reply', '2 businesses worth pitching found']);
   assert.deepEqual(H.summarizeSince(items, null)[0], '1 payment');
   assert.deepEqual(H.summarizeSince([], '2026-11-30T00:00:00Z'), []);
 });
