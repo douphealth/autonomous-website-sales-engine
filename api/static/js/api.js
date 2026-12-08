@@ -38,6 +38,14 @@ export const ROUTES = Object.freeze({
   autopilot: 'GET /api/autopilot',
   updateAutopilot: 'PATCH /api/autopilot',
   runAutopilot: 'POST /api/autopilot/run-now',
+  selfTest: 'GET /api/self-test',
+  startSelfTest: 'POST /api/self-test',
+  selfTestSendPitch: 'POST /api/self-test/send-pitch',
+  selfTestReply: 'POST /api/self-test/reply',
+  selfTestPay: 'POST /api/self-test/pay',
+  selfTestSendWelcome: 'POST /api/self-test/send-welcome',
+  selfTestDeliver: 'POST /api/self-test/deliver',
+  deleteSelfTest: 'DELETE /api/self-test',
   system: 'GET /api/system',
   testAlert: 'POST /api/system/test-alert',
   backup: 'POST /api/system/backup',
@@ -370,6 +378,23 @@ export class ApiClient {
   updateAutopilot(patch) { return this.request('updateAutopilot', { body: patch }); }
 
   runAutopilot() { return this.request('runAutopilot', { body: {} }); }
+
+  /** The self-test: where it stands ({active: false} when there is none). */
+  selfTest(signal) { return this.request('selfTest', { signal }); }
+
+  startSelfTest(body) { return this.request('startSelfTest', { body }); }
+
+  selfTestSendPitch() { return this.request('selfTestSendPitch', { body: {} }); }
+
+  selfTestReply(kind) { return this.request('selfTestReply', { body: { kind } }); }
+
+  selfTestPay() { return this.request('selfTestPay', { body: {} }); }
+
+  selfTestSendWelcome() { return this.request('selfTestSendWelcome', { body: {} }); }
+
+  selfTestDeliver() { return this.request('selfTestDeliver', { body: {} }); }
+
+  deleteSelfTest() { return this.request('deleteSelfTest'); }
 
   system(signal) { return this.request('system', { signal }); }
 

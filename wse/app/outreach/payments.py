@@ -190,7 +190,15 @@ async def handle_stripe_event(session: AsyncSession, raw_body: bytes | str, sign
         raise ValueError("Stripe webhook body is not JSON") from None
     if not isinstance(event, dict) or not isinstance(event.get("id"), str):
         raise ValueError("Stripe webhook body is not an event")
-    event_id, event_type = event["id"], str(event.get("type") or "")
+    return await apply_payment_event(session, event, settings)
+
+
+async def apply_payment_event(session: AsyncSession, event: dict[str, Any], settings: Settings, *,
+                              source: str = "stripe") -> PaymentResult:
+    """Apply an authenticated Stripe event (``id``, ``type``, ``livemode``, ``data.object``): record the payment,
+    close the lead, queue the welcome email and alert the owner. ``source`` names where the event came from (the
+    self-test passes ``"self_test"`` with a test-mode event). Does not commit."""
+    event_id, event_type = str(event["id"]), str(event.get("type") or "")
     if event_type not in PAID_EVENTS:
         return PaymentResult(status="ignored", event_id=event_id)
     obj = (event.get("data") or {}).get("object") or {}
@@ -198,7 +206,7 @@ async def handle_stripe_event(session: AsyncSession, raw_body: bytes | str, sign
         raise ValueError("Stripe event has no data.object")
     if event_type == "checkout.session.completed" and obj.get("payment_status") not in ("paid", "no_payment_required"):
         return PaymentResult(status="awaiting_payment", event_id=event_id)  # async methods settle later
-    external_id = f"stripe:{event_id}"
+    external_id = f"{source}:{event_id}"
     if await session.scalar(select(ConversionEvent.id).where(ConversionEvent.external_id == external_id)) is not None:
         return PaymentResult(status="duplicate", event_id=event_id)
     reference = obj.get("client_reference_id")
@@ -209,7 +217,7 @@ async def handle_stripe_event(session: AsyncSession, raw_body: bytes | str, sign
                "currency": obj.get("currency"), "livemode": bool(event.get("livemode")),
                "payment_status": obj.get("payment_status")}
     record = ConversionEvent(lead_id=lead.id if lead else None, campaign_id=lead.campaign_id if lead else None,
-                             kind=ConversionKind.PAYMENT, source="stripe", external_id=external_id, payload=payload)
+                             kind=ConversionKind.PAYMENT, source=source, external_id=external_id, payload=payload)
     try:
         async with session.begin_nested():
             session.add(record)
@@ -251,5 +259,5 @@ def _amount_text(amount: Any, currency: Any) -> str:
     return f" {amount / 100:,.2f} {code}".rstrip() if code else f" {amount / 100:,.2f}"
 
 
-__all__ = ["CheckoutResult", "PaymentResult", "client_reference", "create_checkout", "handle_stripe_event",
-           "payment_link_url"]
+__all__ = ["CheckoutResult", "PaymentResult", "apply_payment_event", "client_reference", "create_checkout",
+           "handle_stripe_event", "payment_link_url"]

@@ -75,6 +75,7 @@ from .models import (
 from .outreach.orchestrator import DELIVERY_UNKNOWN
 from .outreach.pitch import current_live_blockers, open_call_tasks
 from .pipeline import RUN_KEY
+from .selftest import is_self_test_limits, real_leads, test_lead_ids
 from .settings import Settings
 from .states import LeadState
 
@@ -362,14 +363,14 @@ async def revenue(session: AsyncSession) -> dict[str, Any]:
 # ------------------------------------------------------------------------------------------------ overview
 def series_discovered_stmt(start: datetime) -> Any:
     day = utc_day(BusinessLead.created_at)
-    return select(day, func.count()).where(BusinessLead.created_at >= start).group_by(day)
+    return select(day, func.count()).where(BusinessLead.created_at >= start, real_leads()).group_by(day)
 
 
 def series_stages_stmt(start: datetime) -> Any:
     """Leads that reached a series stage for the first time, per UTC day and stage."""
     first = (select(LeadTransition.lead_id, LeadTransition.to_state,
                     func.min(LeadTransition.at).label("first_at"))
-             .where(LeadTransition.to_state.in_(list(SERIES_STAGES)))
+             .where(LeadTransition.to_state.in_(list(SERIES_STAGES)), LeadTransition.lead_id.not_in(test_lead_ids()))
              .group_by(LeadTransition.lead_id, LeadTransition.to_state).subquery())
     day = utc_day(first.c.first_at)
     return (select(day, first.c.to_state, func.count()).where(first.c.first_at >= start)
@@ -384,7 +385,9 @@ def series_cost_stmt(start: datetime) -> Any:
 
 def funnel_stmt() -> Any:
     return (select(LeadTransition.to_state, func.count(func.distinct(LeadTransition.lead_id)))
-            .where(LeadTransition.to_state.in_(list(FUNNEL_STAGES.values()))).group_by(LeadTransition.to_state))
+            .where(LeadTransition.to_state.in_(list(FUNNEL_STAGES.values())),
+                   LeadTransition.lead_id.not_in(test_lead_ids()))
+            .group_by(LeadTransition.to_state))
 
 
 def _region_expr() -> ColumnElement[Any]:
@@ -393,7 +396,7 @@ def _region_expr() -> ColumnElement[Any]:
 
 def grouped_leads_stmt(key: Any) -> Any:
     return (select(key, func.count(BusinessLead.id)).join(BusinessLead, BusinessLead.campaign_id == Campaign.id)
-            .group_by(key))
+            .where(real_leads()).group_by(key))
 
 
 def grouped_stages_stmt(key: Any, stages: Iterable[LeadState]) -> Any:
@@ -401,7 +404,7 @@ def grouped_stages_stmt(key: Any, stages: Iterable[LeadState]) -> Any:
             .select_from(LeadTransition)
             .join(BusinessLead, BusinessLead.id == LeadTransition.lead_id)
             .join(Campaign, Campaign.id == BusinessLead.campaign_id)
-            .where(LeadTransition.to_state.in_(list(stages)))
+            .where(LeadTransition.to_state.in_(list(stages)), real_leads())
             .group_by(key, LeadTransition.to_state))
 
 
@@ -470,6 +473,8 @@ async def overview(session: AsyncSession, *, days: int = 30, now: datetime | Non
     cost_total = 0.0
     for status, created_at, started_at, limits in await session.execute(
             select(Campaign.status, Campaign.created_at, Campaign.started_at, Campaign.limits)):
+        if is_self_test_limits(limits):  # the owner's self-test is not part of the business's numbers
+            continue
         campaigns += 1
         if CampaignStatus(status) in (CampaignStatus.CREATED, CampaignStatus.RUNNING):
             running += 1
@@ -480,16 +485,17 @@ async def overview(session: AsyncSession, *, days: int = 30, now: datetime | Non
 
     states: Counter[LeadState] = Counter()
     for state, count in await session.execute(
-            select(BusinessLead.state, func.count()).group_by(BusinessLead.state)):
+            select(BusinessLead.state, func.count()).where(real_leads()).group_by(BusinessLead.state)):
         states[LeadState(state)] += int(count)
     leads = sum(states.values())
 
     previews = int(await session.scalar(select(func.count(func.distinct(PreviewSite.lead_id))).where(
-        PreviewSite.qa_passed.is_(True))) or 0)
+        PreviewSite.qa_passed.is_(True), PreviewSite.lead_id.not_in(test_lead_ids()))) or 0)
 
     emails: Counter[OutreachStatus] = Counter()
     for status, count in await session.execute(
-            select(OutreachMessage.status, func.count()).where(OutreachMessage.channel == Channel.EMAIL)
+            select(OutreachMessage.status, func.count()).where(OutreachMessage.channel == Channel.EMAIL,
+                                                               OutreachMessage.lead_id.not_in(test_lead_ids()))
             .group_by(OutreachMessage.status)):
         emails[OutreachStatus(status)] += int(count)
     call_tasks = int(await session.scalar(open_call_tasks()) or 0)
@@ -846,6 +852,19 @@ def _newest_first(items: Iterable[ActivityItem]) -> list[ActivityItem]:
     return sorted(items, key=lambda i: (i["at"], i["id"]), reverse=True)
 
 
+async def _label_self_test(session: AsyncSession, items: list[ActivityItem]) -> list[ActivityItem]:
+    """Say which lines are the owner's self-test, so they are never read as real businesses. Campaign lines already
+    carry it through the self-test campaign's name."""
+    lead_ids = {item["lead_id"] for item in items if item["lead_id"]}
+    if not lead_ids:
+        return items
+    test_ids = set(await session.scalars(test_lead_ids())) & lead_ids
+    for item in items:
+        if item["lead_id"] in test_ids:
+            item["title"] = f"Self-test: {item['title']}"
+    return items
+
+
 async def activity(session: AsyncSession, *, limit: int = 50, before: datetime | None = None) -> dict[str, Any]:
     """Recent events, newest first. Pass ``next_before`` back as ``before`` for the next page.
 
@@ -866,7 +885,7 @@ async def activity(session: AsyncSession, *, limit: int = 50, before: datetime |
     if not candidates:
         return {"items": [], "next_before": None}
     if len(candidates) <= limit and not truncated:
-        return {"items": candidates, "next_before": None}
+        return {"items": await _label_self_test(session, candidates), "next_before": None}
     page = candidates[:limit]
     boundary: datetime = page[-1]["at"]
 
@@ -881,7 +900,7 @@ async def activity(session: AsyncSession, *, limit: int = 50, before: datetime |
         if item["id"] not in seen:
             seen.add(item["id"])
             page.append(item)
-    return {"items": _newest_first(page), "next_before": boundary}
+    return {"items": await _label_self_test(session, _newest_first(page)), "next_before": boundary}
 
 
 # ------------------------------------------------------------------------------------------------ attention

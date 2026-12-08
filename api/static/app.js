@@ -19,6 +19,7 @@ import { LeadsView } from './js/leads.js';
 import { OutreachPage } from './js/outreach.js';
 import { OverviewView } from './js/overview.js';
 import { RevenueView } from './js/revenue.js';
+import { SelfTestView } from './js/selftest.js';
 import { SetupView } from './js/setup.js';
 import { SystemView } from './js/system.js';
 
@@ -28,7 +29,7 @@ const SLOW_MS = 60000;
 
 const TITLES = {
   overview: 'Overview', inbox: 'Inbox', autopilot: 'Autopilot', campaigns: 'Campaigns', campaign: 'Campaign',
-  leads: 'Leads', outreach: 'Outreach', revenue: 'Revenue', setup: 'Setup', system: 'System',
+  leads: 'Leads', outreach: 'Outreach', revenue: 'Revenue', setup: 'Setup', 'self-test': 'Self-test', system: 'System',
 };
 
 const app = {
@@ -132,6 +133,7 @@ function createViews() {
     outreach: new OutreachPage(app),
     revenue: new RevenueView(app),
     setup: new SetupView(app),
+    'self-test': new SelfTestView(app),
     system: new SystemView(app),
   };
 }
