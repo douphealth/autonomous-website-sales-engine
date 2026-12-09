@@ -21,6 +21,12 @@ an explicit 429/5xx, an SMTP 4xx reply, a failure before the message was handed 
 the request may have been accepted (read timeout, protocol error or disconnect after the request was written,
 SMTP disconnect or timeout during the transaction). Twilio's Messages API has no idempotency key, and Resend's
 Idempotency-Key only lasts 24 hours, so an unknown delivery is never retried automatically.
+
+Cold outreach: each channel says whether its provider allows first-contact pitches (``cold_outreach``). Resend's
+Acceptable Use Policy (https://resend.com/legal/acceptable-use, checked 2026-12-09) prohibits "unsolicited messages
+of any kind, including cold outreach, purchased lists, or scraped contact data", with no exceptions, so
+:class:`ResendChannel` carries only the after-sale welcome email; pitches and follow-ups need SMTP (the operator's
+own mailbox). The send step enforces it (:func:`wse.app.outreach.orchestrator.send_due`).
 """
 from __future__ import annotations
 
@@ -76,6 +82,8 @@ class OutreachChannel(Protocol):
 
     provider: str
     channels: frozenset[Channel]
+    #: The provider allows cold outreach (a first-contact pitch and its follow-ups) through this channel.
+    cold_outreach: bool
 
     async def send(self, message: OutboundMessage) -> SendResult: ...
 
@@ -112,6 +120,7 @@ class DryRunChannel:
 
     provider = "dry_run"
     channels: frozenset[Channel] = frozenset(Channel)
+    cold_outreach = True  # sends nothing
 
     def __init__(self) -> None:
         self.sent: list[OutboundMessage] = []
@@ -157,6 +166,7 @@ class SmtpChannel:
 
     provider = "smtp"
     channels: frozenset[Channel] = frozenset({Channel.EMAIL})
+    cold_outreach = True  # the operator's own mailbox: their provider's terms and the law (CAN-SPAM) apply
 
     def __init__(self, host: str, port: int = 587, user: str | None = None, password: str | None = None, *,
                  timeout: float = 30.0, smtp_factory: SmtpFactory | None = None) -> None:
@@ -205,10 +215,12 @@ class SmtpChannel:
 
 
 class ResendChannel:
-    """Resend ``POST /emails`` with the message's idempotency key."""
+    """Resend ``POST /emails`` with the message's idempotency key. Never used for pitches: Resend's policy
+    prohibits cold outreach (see the module docstring)."""
 
     provider = "resend"
     channels: frozenset[Channel] = frozenset({Channel.EMAIL})
+    cold_outreach = False
 
     def __init__(self, api_key: str, *, http: httpx.AsyncClient | None = None, base_url: str = RESEND_API,
                  timeout: float = 15.0) -> None:
@@ -249,6 +261,7 @@ class TwilioSmsChannel:
 
     provider = "twilio"
     channels: frozenset[Channel] = frozenset({Channel.SMS})
+    cold_outreach = True  # SMS goes only to contacts with recorded consent (guards.sms_consent), never cold
 
     def __init__(self, account_sid: str, auth_token: str, from_number: str, *, http: httpx.AsyncClient | None = None,
                  base_url: str = TWILIO_API, timeout: float = 15.0) -> None:
@@ -302,18 +315,19 @@ async def _post(http: httpx.AsyncClient | None, limit_s: float, url: str, provid
 
 def build_channels(settings: Settings, *, http: httpx.AsyncClient | None = None,
                    smtp_factory: SmtpFactory | None = None) -> dict[Channel, OutreachChannel]:
-    """Channels for the current settings. DRY_RUN: one :class:`DryRunChannel` for everything. Live: Resend when
-    RESEND_API_KEY is set, else SMTP when SMTP_HOST is set; Twilio when its SID, token and number are all set."""
+    """Channels for the current settings. DRY_RUN: one :class:`DryRunChannel` for everything. Live email: SMTP
+    when SMTP_HOST is set (it may carry pitches), else Resend when RESEND_API_KEY is set (the welcome email only:
+    the send step holds pitches back from it); Twilio when its SID, token and number are all set."""
     if settings.dry_run:
         dry = DryRunChannel()
         return {Channel.EMAIL: dry, Channel.SMS: dry}
     out: dict[Channel, OutreachChannel] = {}
     timeout = max(settings.http_timeout_s, 5.0)
-    if settings.resend_api_key:
-        out[Channel.EMAIL] = ResendChannel(settings.resend_api_key, http=http, timeout=timeout)
-    elif settings.smtp_host:
+    if settings.smtp_host:
         out[Channel.EMAIL] = SmtpChannel(settings.smtp_host, settings.smtp_port, settings.smtp_user,
                                          settings.smtp_password, timeout=max(timeout, 30.0), smtp_factory=smtp_factory)
+    elif settings.resend_api_key:
+        out[Channel.EMAIL] = ResendChannel(settings.resend_api_key, http=http, timeout=timeout)
     if settings.twilio_account_sid and settings.twilio_auth_token and settings.twilio_from_number:
         out[Channel.SMS] = TwilioSmsChannel(settings.twilio_account_sid, settings.twilio_auth_token,
                                             settings.twilio_from_number, http=http, timeout=timeout)

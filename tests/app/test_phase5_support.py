@@ -15,6 +15,7 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from wse.app.models import BusinessLead, Campaign, PreviewSite, VerificationEvidence, WebsiteStatus
+from wse.app.outreach.channels import ResendChannel
 from wse.app.settings import Settings
 from wse.app.states import LeadState, ReasonCode
 
@@ -38,6 +39,8 @@ def live_settings(settings: Settings, **over: Any) -> Settings:
         "operator_sender_name": "Alex Fixture", "reply_webhook_secret": REPLY_SECRET,
         "public_base_url": "https://app.example.com", "preview_base_url": "https://app.example.com/preview/",
         "resend_api_key": "re_fixture_key",
+        # Pitches need a mailbox: Resend's policy forbids cold outreach (wse.app.outreach.channels).
+        "smtp_host": "smtp.example.com",
     }
     values.update(over)
     return dataclasses.replace(settings, **values)
@@ -89,6 +92,14 @@ class Recorder:
 
     def client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=httpx.MockTransport(self))
+
+
+class HttpEmailStandIn(ResendChannel):
+    """Resend's HTTP API shape, marked as allowed to carry pitches, so send-loop tests (gates, caps, provider errors)
+    can drive an HTTP email provider. The real :class:`ResendChannel` never carries a pitch: Resend's policy forbids
+    cold outreach (see ``test_resend_never_carries_a_pitch``)."""
+
+    cold_outreach = True
 
 
 def refuse(request: httpx.Request) -> httpx.Response:

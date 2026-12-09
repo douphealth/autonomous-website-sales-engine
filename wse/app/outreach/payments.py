@@ -42,6 +42,8 @@ from .templates import preview_url_for
 log = logging.getLogger("wse.app.outreach")
 
 STRIPE_API = "https://api.stripe.com"
+#: The offer the claim page quotes and its checkout sells (``wse.config`` ``pricing.offers``).
+DEFAULT_OFFER = "starter"
 PAID_EVENTS = frozenset({"checkout.session.completed", "checkout.session.async_payment_succeeded"})
 _CLIENT_REFERENCE = re.compile(r"^[A-Za-z0-9_-]{1,200}$")
 
@@ -56,12 +58,14 @@ class CheckoutResult:
 
 @dataclass(frozen=True, slots=True)
 class PaymentResult:
-    """``status`` is paid | duplicate | ignored | awaiting_payment | unmatched."""
+    """``status`` is paid | duplicate | ignored | awaiting_payment | unmatched | test_payment. ``review`` lists what
+    did not match the order (a paid result with problems: the owner is alerted to check it before building)."""
 
     status: str
     event_id: str | None = None
     lead_id: str | None = None
     lead_moved: bool = False
+    review: tuple[str, ...] = ()
 
 
 def client_reference(lead: BusinessLead) -> str:
@@ -89,13 +93,41 @@ def payment_link_url(link: str, reference: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
 
-def _line_items(offer: str) -> tuple[str, list[tuple[str, str]]]:
+def _offer(offer: str) -> tuple[dict[str, Any], str]:
     pricing = engine_config.settings()["pricing"]
     offers = pricing["offers"]
     if offer not in offers:
         raise ConfigError(f"unknown offer {offer!r}")
-    spec = offers[offer]
-    currency = str(pricing["currency"])
+    return offers[offer], str(pricing["currency"]).lower()
+
+
+def _money(cents: int, currency: str) -> str:
+    return f"${cents / 100:,.2f}" if currency == "usd" else f"{cents / 100:,.2f} {currency.upper()}"
+
+
+def offer_terms(offer: str = DEFAULT_OFFER) -> tuple[str, str]:
+    """The offer's name and price in words, as the claim page shows them before checkout: ("Launch site",
+    "$499.00, paid once") or ("Site + hosting & updates", "$999.00 to set up, then $49.00 a month")."""
+    spec, currency = _offer(offer)
+    setup, monthly = int(spec["setup_cents"]), int(spec["monthly_cents"])
+    if monthly and setup:
+        price = f"{_money(setup, currency)} to set up, then {_money(monthly, currency)} a month"
+    elif monthly:
+        price = f"{_money(monthly, currency)} a month"
+    else:
+        price = f"{_money(setup, currency)}, paid once"
+    return str(spec["label"]), price
+
+
+def expected_charge(offer: str) -> tuple[int, str]:
+    """What a completed checkout for ``offer`` charges at once, in minor units, and its currency: the setup fee plus
+    the first month (Stripe's ``amount_total`` for a subscription checkout includes the first period)."""
+    spec, currency = _offer(offer)
+    return int(spec["setup_cents"]) + int(spec["monthly_cents"]), currency
+
+
+def _line_items(offer: str) -> tuple[str, list[tuple[str, str]]]:
+    spec, currency = _offer(offer)
     monthly, setup, label = int(spec["monthly_cents"]), int(spec["setup_cents"]), str(spec["label"])
     items: list[tuple[int, str, bool]] = []
     if monthly:
@@ -114,8 +146,9 @@ def _line_items(offer: str) -> tuple[str, list[tuple[str, str]]]:
     return ("subscription" if monthly else "payment"), params
 
 
-async def create_checkout(session: AsyncSession, lead: BusinessLead, settings: Settings, *, offer: str = "starter",
-                          http: httpx.AsyncClient | None = None, success_url: str | None = None,
+async def create_checkout(session: AsyncSession, lead: BusinessLead, settings: Settings, *,
+                          offer: str = DEFAULT_OFFER, http: httpx.AsyncClient | None = None,
+                          success_url: str | None = None,
                           cancel_url: str | None = None) -> CheckoutResult:
     """A checkout URL for ``lead``: a Stripe Checkout Session when STRIPE_SECRET_KEY is set, else the payment
     link. A created session is recorded as a CHECKOUT_STARTED event (idempotent). Does not commit."""
@@ -174,6 +207,48 @@ async def create_checkout(session: AsyncSession, lead: BusinessLead, settings: S
     return CheckoutResult(url=checkout_url, provider="stripe", session_id=session_id, mode=mode)
 
 
+#: Leads made by the self-test (wse.app.selftest.SOURCE): the only ones a Stripe test-mode payment may close.
+SELF_TEST_SOURCE = "self_test"
+
+
+def _metadata(obj: dict[str, Any]) -> dict[str, Any]:
+    meta = obj.get("metadata")
+    return meta if isinstance(meta, dict) else {}
+
+
+async def _review(session: AsyncSession, obj: dict[str, Any], lead: BusinessLead) -> list[str]:
+    """What about this completed checkout does not match the order the engine offered (empty: all matches). The
+    amount, currency and payment type are checked against the offer the session was created for (``metadata.offer``);
+    a payment link carries no offer, so its charge must equal one of the offers."""
+    problems: list[str] = []
+    amount, currency = obj.get("amount_total"), str(obj.get("currency") or "").lower()
+    offer = _metadata(obj).get("offer")
+    if isinstance(offer, str):
+        try:
+            expected = [(offer, *expected_charge(offer))]
+        except ConfigError:
+            return [f"the order names an offer this engine does not sell ({offer[:40]!r})"]
+        session_id = obj.get("id")
+        started = isinstance(session_id, str) and await session.scalar(select(ConversionEvent.id).where(
+            ConversionEvent.lead_id == lead.id, ConversionEvent.kind == ConversionKind.CHECKOUT_STARTED,
+            ConversionEvent.external_id == f"stripe:{session_id}"))
+        if not started:
+            problems.append("this engine did not start that checkout for this business")
+    else:
+        offers = engine_config.settings()["pricing"]["offers"]
+        expected = [(name, *expected_charge(name)) for name in offers]
+    if not isinstance(amount, int) or isinstance(amount, bool) or not any(
+            amount == cents and currency == code for _, cents, code in expected):
+        prices = " or ".join(f"{name} {_money(cents, code)}" for name, cents, code in expected)
+        problems.append(f"the amount charged{_amount_text(amount, currency)} does not match the offer ({prices})")
+    mode = obj.get("mode")
+    if isinstance(offer, str) and isinstance(mode, str):
+        want = "subscription" if int(_offer(offer)[0]["monthly_cents"]) else "payment"
+        if mode != want:
+            problems.append(f"the checkout was a {mode}, but the {offer} offer is a {want}")
+    return problems
+
+
 async def handle_stripe_event(session: AsyncSession, raw_body: bytes | str, signature_header: str | None,
                               settings: Settings, *, now: float | None = None) -> PaymentResult:
     """Verify and apply a Stripe webhook. Raises :class:`WebhookAuthError` (no secret / bad or stale
@@ -213,10 +288,24 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
     lead: BusinessLead | None = None
     if isinstance(reference, str) and _CLIENT_REFERENCE.fullmatch(reference):
         lead = await session.scalar(select(BusinessLead).where(BusinessLead.slug == reference))
-    payload = {"type": event_type, "session_id": obj.get("id"), "amount_total": obj.get("amount_total"),
-               "currency": obj.get("currency"), "livemode": bool(event.get("livemode")),
-               "payment_status": obj.get("payment_status")}
-    record = ConversionEvent(lead_id=lead.id if lead else None, campaign_id=lead.campaign_id if lead else None,
+    named = _metadata(obj).get("lead_id")
+    mismatch = lead is not None and isinstance(named, str) and named != lead.id
+    if mismatch:
+        lead = None  # the order names another business than the reference: held for the owner, never applied
+    livemode = bool(event.get("livemode"))
+    test_payment = not livemode and lead is not None and lead.source != SELF_TEST_SOURCE
+    review = [] if lead is None or test_payment else await _review(session, obj, lead)
+    payload: dict[str, Any] = {"type": event_type, "session_id": obj.get("id"), "amount_total": obj.get("amount_total"),
+                               "currency": obj.get("currency"), "livemode": livemode,
+                               "payment_status": obj.get("payment_status"), "offer": _metadata(obj).get("offer")}
+    if review:
+        payload["review"] = review
+    # A test payment is kept off the business: any PAYMENT event on a lead stops its pitches and counts it as a
+    # customer (orchestrator.STOP_EVENT_KINDS, the welcome email's check, Mark delivered).
+    owner = None if lead is None or test_payment else lead
+    if test_payment and lead is not None:
+        payload["test_for_lead"] = lead.id
+    record = ConversionEvent(lead_id=owner.id if owner else None, campaign_id=owner.campaign_id if owner else None,
                              kind=ConversionKind.PAYMENT, source=source, external_id=external_id, payload=payload)
     try:
         async with session.begin_nested():
@@ -226,9 +315,20 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
     amount = _amount_text(obj.get("amount_total"), obj.get("currency"))
     if lead is None:
         log.warning("stripe payment without a matching lead (recorded for review)")
+        why = ("names two different businesses" if mismatch else "matches no lead")
         notify_after_commit(session, settings, Alert(
-            "payment", "Payment received", f"A payment{amount} arrived that matches no lead. Check it in Stripe."))
+            "payment", "Payment received", f"A payment{amount} arrived that {why}. Check it in Stripe."))
         return PaymentResult(status="unmatched", event_id=event_id)
+    if test_payment:
+        # Regression: a Stripe test-mode payment closed a real business and queued its welcome email. Test money is
+        # recorded (insights report it apart from revenue) and changes nothing else; the self-test is the place to
+        # practise a sale.
+        log.warning("stripe test-mode payment for a real lead: recorded, lead unchanged")
+        notify_after_commit(session, settings, Alert(
+            "payment", "Test payment recorded",
+            f"A Stripe test-mode payment{amount} arrived for {lead.name}. Test payments never close a real business "
+            "or email it: use the Self-test page to practise a sale."))
+        return PaymentResult(status="test_payment", event_id=event_id, lead_id=lead.id)
     moved = False
     try:
         moved = await transition(session, lead, LeadState.CLOSED, ReasonCode.PAID, detail={"event": external_id})
@@ -245,10 +345,17 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
                  and welcome.status == OutreachStatus.QUEUED else
                  "A welcome email is queued." if welcome is not None else
                  "There is no email address for them: contact them by phone.")
-    notify_after_commit(session, settings, Alert(
-        "payment", "Payment received",
-        f"{lead.name} paid{amount}. {next_step} Build their website, then mark it delivered in the dashboard."))
-    return PaymentResult(status="paid", event_id=event_id, lead_id=lead.id, lead_moved=moved)
+    if review:
+        # Real money arrived, so the sale stands; delivery is manual, so the owner checks it before building.
+        notify_after_commit(session, settings, Alert(
+            "payment", "Payment needs a check",
+            f"{lead.name} paid{amount}, but {'; '.join(review)}. Check it in Stripe before you build their website. "
+            f"{next_step}"))
+    else:
+        notify_after_commit(session, settings, Alert(
+            "payment", "Payment received",
+            f"{lead.name} paid{amount}. {next_step} Build their website, then mark it delivered in the dashboard."))
+    return PaymentResult(status="paid", event_id=event_id, lead_id=lead.id, lead_moved=moved, review=tuple(review))
 
 
 def _amount_text(amount: Any, currency: Any) -> str:
@@ -259,5 +366,5 @@ def _amount_text(amount: Any, currency: Any) -> str:
     return f" {amount / 100:,.2f} {code}".rstrip() if code else f" {amount / 100:,.2f}"
 
 
-__all__ = ["CheckoutResult", "PaymentResult", "apply_payment_event", "client_reference", "create_checkout",
-           "handle_stripe_event", "payment_link_url"]
+__all__ = ["DEFAULT_OFFER", "CheckoutResult", "PaymentResult", "apply_payment_event", "client_reference",
+           "create_checkout", "expected_charge", "handle_stripe_event", "offer_terms", "payment_link_url"]

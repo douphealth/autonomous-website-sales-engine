@@ -306,7 +306,7 @@ async def test_going_live_needs_every_blocker_cleared(settings: Settings,
         assert (await api.client.get("/api/config")).json()["dry_run"] is True
         # Everything live sending needs, applied in the same request: allowed.
         ready = await api.client.patch("/api/settings", json={"values": {
-            **BUSINESS, "RESEND_API_KEY": "re_fixture_key", "REPLY_WEBHOOK_SECRET": "fixture-reply-secret-0042",
+            **BUSINESS, "SMTP_HOST": "smtp.example.com", "REPLY_WEBHOOK_SECRET": "fixture-reply-secret-0042",
             "PUBLIC_BASE_URL": "https://engine.example.com", "DRY_RUN": False}})
         assert ready.status_code == 200, ready.text
         assert field_map(ready.json())["DRY_RUN"]["value"] is False
@@ -393,6 +393,22 @@ async def test_unreadable_secrets_count_as_missing(settings: Settings,
 
 
 # ------------------------------------------------------------------------------------------------ setup checklist
+async def test_resend_alone_cannot_send_pitches(settings: Settings, session_factory: async_sessionmaker[AsyncSession],
+                                               tmp_path: Path) -> None:
+    """Regression: the checklist called Resend the easiest way to send pitches and a Resend key cleared the go-live
+    check, but Resend's policy forbids cold outreach (https://resend.com/legal/acceptable-use)."""
+    async with serve(settings, session_factory, tmp_path) as api:
+        await api.client.patch("/api/settings", json={"values": {
+            **BUSINESS, "RESEND_API_KEY": "re_fixture_key",
+            "REPLY_WEBHOOK_SECRET": "whsec_Zml4dHVyZS1yZXNlbmQtc2lnbmluZy1zZWNyZXQ=",
+            "PUBLIC_BASE_URL": "https://engine.example.com"}})
+        doc = (await api.client.get("/api/setup")).json()
+        email = {i["key"]: i for i in doc["items"]}["email"]
+        assert email["status"] == "todo" and "forbid cold email" in email["why"]
+        assert "SMTP" in email["how"] and "Easiest: create a free Resend" not in email["how"]
+        assert doc["live_ready"] is False and any("SMTP_HOST" in b for b in doc["live_blockers"])
+
+
 async def test_setup_checklist(settings: Settings, session_factory: async_sessionmaker[AsyncSession],
                                tmp_path: Path) -> None:
     async with serve(settings, session_factory, tmp_path) as api:
@@ -419,6 +435,8 @@ async def test_setup_checklist(settings: Settings, session_factory: async_sessio
 
         await api.client.patch("/api/settings", json={"values": {
             **BUSINESS, "RESEND_API_KEY": "re_fixture_key", "REPLY_WEBHOOK_SECRET": "fixture-reply-secret-0042",
+            "SMTP_HOST": "smtp.example.com", "SMTP_USER": "owner@studio.example.com",
+            "SMTP_PASSWORD": "fixture-smtp-password",
             "PUBLIC_BASE_URL": "https://engine.example.com", "STRIPE_PAYMENT_LINK": "https://buy.stripe.com/test_x",
             "ALERT_WEBHOOK_URL": ALERT_URL}})
         await api.client.patch("/api/autopilot", json={"enabled": True, "regions": ["Austin, TX"],

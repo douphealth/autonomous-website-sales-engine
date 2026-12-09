@@ -103,8 +103,10 @@ def live_blockers(settings: Settings, *, published_previews: int = 0) -> list[st
     for attr, label in names.items():
         if not getattr(settings, attr):
             blockers.append(f"set {label}")
-    if not (settings.resend_api_key or settings.smtp_host):
-        blockers.append("no email sending channel: set RESEND_API_KEY or SMTP_HOST")
+    if not settings.smtp_host:
+        # Resend's policy prohibits cold outreach, so a Resend key alone sends only the welcome email.
+        blockers.append("no mailbox for pitches: set SMTP_HOST (your own business mailbox; Resend's rules forbid "
+                        "cold email, so it only sends the welcome email to paying customers)")
     if not has_signing_secret(settings):
         blockers.append("set REPLY_WEBHOOK_SECRET (signs unsubscribe links and verifies the reply webhook)")
     if not guards.is_public_https(settings.public_base_url):

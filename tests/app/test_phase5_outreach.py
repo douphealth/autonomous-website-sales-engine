@@ -55,17 +55,20 @@ from wse.app.outreach import (
     verify_unsubscribe_token,
 )
 from wse.app.outreach.orchestrator import warmup_cap
+from wse.app.outreach.payments import apply_payment_event
 from wse.app.outreach.tokens import LINK_TOKEN, body_link_valid
 from wse.app.settings import Settings
 from wse.app.states import LeadState, ReasonCode
 from wse.sales import compliance as engine_compliance
 
+from .factories import make_campaign
 from .test_phase5_support import (
     INDEPENDENT_SEARCH,
     LIVE_NOW,
     OPERATOR_ADDRESS,
     REPLY_SECRET,
     WEEKEND,
+    HttpEmailStandIn,
     Recorder,
     dry_settings,
     json_body,
@@ -340,14 +343,15 @@ async def test_suppression_after_queueing_cancels_the_send(session: AsyncSession
 
 # --- live sends ----------------------------------------------------------------------------------------------
 
-async def test_live_send_via_resend(session: AsyncSession, settings: Settings, deliverable: None) -> None:
+async def test_live_send_over_an_http_email_provider(session: AsyncSession, settings: Settings,
+                                                      deliverable: None) -> None:
     s = live_settings(settings)
     lead = await seed_lead(session)
     message = await queue_outreach(session, lead, s)
     assert message.status == OutreachStatus.APPROVED and not message.dry_run
     await session.commit()
     recorder = Recorder(lambda request: httpx.Response(200, json={"id": "re-fixture-1"}))
-    report = await send_due(session, s, channel=ResendChannel("re_fixture_key", http=recorder.client()),
+    report = await send_due(session, s, channel=HttpEmailStandIn("re_fixture_key", http=recorder.client()),
                             now=LIVE_NOW)
     assert report.sent == 1 and report.problems == []
     (request,) = recorder.requests
@@ -368,11 +372,53 @@ async def test_live_send_via_resend(session: AsyncSession, settings: Settings, d
     assert fresh.state == LeadState.PITCHED and fresh.reason_code == ReasonCode.SENT
 
 
+async def test_resend_never_carries_a_pitch(session: AsyncSession, settings: Settings, deliverable: None) -> None:
+    """Regression: with RESEND_API_KEY set, live pitches went out through Resend, whose Acceptable Use Policy prohibits
+    cold outreach (https://resend.com/legal/acceptable-use). The pitch now waits, approved, for an SMTP mailbox."""
+    s = live_settings(settings)
+    lead = await seed_lead(session)
+    message = await queue_outreach(session, lead, s)
+    await session.commit()
+    recorder = Recorder(lambda request: httpx.Response(200, json={"id": "re-fixture-1"}))
+    report = await send_due(session, s, channel=ResendChannel("re_fixture_key", http=recorder.client()), now=LIVE_NOW)
+    assert recorder.requests == [] and report.sent == 0 and report.deferred == 1
+    assert any("does not allow cold outreach" in problem for problem in report.problems)
+    held = await _fresh(session, message)
+    assert held.status == OutreachStatus.APPROVED and held.sent_at is None and held.error is None
+
+
+async def test_resend_still_sends_the_welcome_email(session: AsyncSession, settings: Settings,
+                                                    deliverable: None) -> None:
+    """A paying customer's welcome email is transactional, so Resend may carry it."""
+    s = live_settings(settings, require_approval=False)
+    campaign = make_campaign(dry_run=False)
+    session.add(campaign)
+    lead = await seed_lead(session, campaign=campaign)
+    await queue_outreach(session, lead, s)
+    paid = await apply_payment_event(session, {
+        "id": "evt_fixture_paid", "type": "checkout.session.completed", "livemode": True,
+        "data": {"object": {"id": "cs_live_fixture", "client_reference_id": lead.slug, "payment_status": "paid",
+                            "amount_total": 49900, "currency": "usd", "metadata": {"offer": "starter"}}}}, s)
+    assert paid.status == "paid"
+    await session.commit()
+    recorder = Recorder(lambda request: httpx.Response(200, json={"id": "re-welcome-1"}))
+    report = await send_due(session, s, channel=ResendChannel("re_fixture_key", http=recorder.client()), now=LIVE_NOW)
+    assert report.sent == 1 and len(recorder.requests) == 1
+    assert json_body(recorder.requests[0])["subject"] == "Your new website: next steps"
+
+
+def test_only_smtp_may_carry_pitches(settings: Settings) -> None:
+    both = build_channels(live_settings(settings, resend_api_key="re_fixture", smtp_host="smtp.example.com"))
+    assert both[Channel.EMAIL].provider == "smtp" and both[Channel.EMAIL].cold_outreach
+    resend_only = build_channels(live_settings(settings, resend_api_key="re_fixture", smtp_host=None))
+    assert resend_only[Channel.EMAIL].provider == "resend" and not resend_only[Channel.EMAIL].cold_outreach
+
+
 async def test_live_run_level_gates(session: AsyncSession, settings: Settings, deliverable: None) -> None:
     s = live_settings(settings)
     message = await queue_outreach(session, await seed_lead(session), s)
     await session.commit()
-    refusing = ResendChannel("re_fixture_key", http=Recorder(refuse).client())
+    refusing = HttpEmailStandIn("re_fixture_key", http=Recorder(refuse).client())
 
     missing = await send_due(session, live_settings(settings, operator_postal_address=None), channel=refusing,
                              now=LIVE_NOW)
@@ -384,7 +430,7 @@ async def test_live_run_level_gates(session: AsyncSession, settings: Settings, d
 
 async def test_live_message_gates_block(session: AsyncSession, settings: Settings) -> None:
     s = live_settings(settings)
-    refusing = ResendChannel("re_fixture_key", http=Recorder(refuse).client())
+    refusing = HttpEmailStandIn("re_fixture_key", http=Recorder(refuse).client())
     reserved = await queue_outreach(session, await seed_lead(session, i=1), s)  # a .invalid address
     await session.commit()
     report = await send_due(session, s, channel=refusing, now=LIVE_NOW)
@@ -400,7 +446,7 @@ async def test_live_blocks_unsigned_links_and_local_urls(session: AsyncSession, 
     message = await queue_outreach(session, await seed_lead(session, i=1), unsigned)
     assert "/u/unsigned." in message.body
     await session.commit()
-    refusing = ResendChannel("re_fixture_key", http=Recorder(refuse).client())
+    refusing = HttpEmailStandIn("re_fixture_key", http=Recorder(refuse).client())
     await send_due(session, live_settings(settings, public_base_url="http://localhost:8000"), channel=refusing,
                    now=LIVE_NOW)
     blocked = await _fresh(session, message)
@@ -414,7 +460,7 @@ async def test_live_blocks_unsigned_links_and_local_urls(session: AsyncSession, 
     assert body_link_valid(fixed.body, fixed.id, s) and not fixed.dry_run
     await session.commit()
     recorder = Recorder(lambda request: httpx.Response(200, json={"id": "re-fixture-2"}))
-    report = await send_due(session, s, channel=ResendChannel("k", http=recorder.client()), now=LIVE_NOW)
+    report = await send_due(session, s, channel=HttpEmailStandIn("k", http=recorder.client()), now=LIVE_NOW)
     assert report.sent == 1
     with pytest.raises(OutreachNotEligible) as err:
         await rerender(session, message.id, s)
@@ -428,7 +474,7 @@ async def test_dry_run_approval_is_renewed_before_live(session: AsyncSession, se
     await session.commit()
     live = live_settings(settings, require_approval=True)
     recorder = Recorder(lambda request: httpx.Response(200, json={"id": "re-fixture-3"}))
-    channel = ResendChannel("k", http=recorder.client())
+    channel = HttpEmailStandIn("k", http=recorder.client())
     report = await send_due(session, live, channel=channel, now=LIVE_NOW)
     assert (report.needs_approval, report.sent, recorder.requests) == (1, 0, [])
     held = await _fresh(session, message)
@@ -447,14 +493,14 @@ async def test_provider_errors(session: AsyncSession, settings: Settings, delive
     second = await queue_outreach(session, await seed_lead(session, i=2), s)
     await session.commit()
     down = Recorder(lambda request: httpx.Response(503, json={"name": "internal_server_error"}))
-    report = await send_due(session, s, channel=ResendChannel("k", http=down.client()), now=LIVE_NOW)
+    report = await send_due(session, s, channel=HttpEmailStandIn("k", http=down.client()), now=LIVE_NOW)
     assert (report.sent, report.deferred, len(down.requests)) == (0, 2, 1)  # stops after a transient error
     held = await _fresh(session, first)
     assert held.status == OutreachStatus.APPROVED and held.sent_at is None
     assert held.error == "resend HTTP 503 (internal_server_error)"
 
     rejected = Recorder(lambda request: httpx.Response(422, json={"name": "validation_error", "message": "x"}))
-    report = await send_due(session, s, channel=ResendChannel("k", http=rejected.client()), now=LIVE_NOW)
+    report = await send_due(session, s, channel=HttpEmailStandIn("k", http=rejected.client()), now=LIVE_NOW)
     assert report.failed == 2
     failed = await _fresh(session, second)
     assert failed.status == OutreachStatus.FAILED and failed.error == "resend HTTP 422 (validation_error)"
