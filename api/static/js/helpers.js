@@ -1289,7 +1289,7 @@ const BLOCKER_RULES = [
   { test: /OPERATOR_BUSINESS_NAME/, text: 'Add your business name.', step: 'business' },
   { test: /OPERATOR_POSTAL_ADDRESS/, text: 'Add a real postal address. The law requires it in every marketing email.', step: 'business' },
   { test: /OPERATOR_REPLY_EMAIL/, text: 'Add the email address where replies should go.', step: 'business' },
-  { test: /RESEND_API_KEY|SMTP_HOST|sending channel/i, text: 'Connect a way to send email (Resend or your own mailbox).', step: 'email' },
+  { test: /RESEND_API_KEY|SMTP_HOST|sending channel|mailbox for pitches/i, text: 'Connect your own mailbox (SMTP) to send pitches. Resend only sends the welcome email, because its rules forbid cold email.', step: 'email' },
   { test: /REPLY_WEBHOOK_SECRET/, text: 'Add a reply secret (Advanced settings) so replies, bounces and unsubscribes reach the engine. With Resend, paste the signing secret of your Resend webhook (it starts with whsec_); press Generate only if you do not use Resend.', step: 'group:advanced' },
   { test: /PUBLIC_BASE_URL/, text: 'Put the engine online at a public https address, so links in your emails work for everyone.', step: 'engine_online' },
   { test: /PREVIEW_BASE_URL|previews are not publicly reachable/i, text: 'Publish the preview websites at a public https address, so business owners can open them.', step: 'engine_online' },

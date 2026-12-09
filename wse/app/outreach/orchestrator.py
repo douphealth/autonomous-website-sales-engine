@@ -813,6 +813,13 @@ async def _send_one(session: AsyncSession, settings: Settings, message_id: str,
         report.note(f"no {channel.value} channel configured")
         report.deferred += 1
         return "skip"
+    if not welcome and not getattr(sender, "cold_outreach", False):
+        # A pitch or follow-up through a provider whose policy forbids cold outreach (Resend): it waits, approved,
+        # until a provider that allows it (SMTP) is connected.
+        report.note(f"{sender.provider} does not allow cold outreach: connect your own mailbox (SMTP) to send "
+                    "pitches")
+        report.deferred += 1
+        return "skip"
 
     # Everything the send needs is read before the claim commits (the caller's session may expire on commit).
     outbound = _outbound(message, settings)

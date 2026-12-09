@@ -838,27 +838,34 @@ def build_setup(settings: Settings, blockers: list[str], *, autopilot_enabled: b
     hook = (s.public_base_url.rstrip("/") if guards.is_public_https(s.public_base_url) else "<your public address>"
             ) + "/api/webhooks/reply"
     email_extra = ""
-    if s.resend_api_key and not resend_signing_secret(s.reply_webhook_secret):
+    resend_unsigned = bool(s.resend_api_key and not resend_signing_secret(s.reply_webhook_secret))
+    if not s.smtp_host:
+        # Resend's Acceptable Use Policy prohibits cold outreach (https://resend.com/legal/acceptable-use), so a
+        # Resend key alone cannot send pitches: the send step holds them back (wse.app.outreach.channels).
+        email_status = "todo"
+        if s.resend_api_key:
+            email_extra = (" Resend is connected, but its rules forbid cold email, so it only sends the welcome "
+                           "email to customers who paid. Pitches need your own mailbox.")
+    elif not smtp_full:
+        email_status = "warning"
+        email_extra = " Your SMTP server has no username or password yet."
+    elif resend_unsigned:
         # Resend reports bounces and spam complaints (and replies it receives) only through its webhook, signed
         # with the webhook's own whsec_ secret: without it the engine would keep emailing those addresses.
         email_status = "warning"
         email_extra = (" Resend cannot tell the engine about bounces, spam complaints and unsubscribe replies yet: "
                        "connect Resend's webhook and paste its signing secret (whsec_...) below.")
-    elif s.resend_api_key or smtp_full:
-        email_status = "done"
-    elif s.smtp_host:
-        email_status = "warning"
-        email_extra = " Your SMTP server has no username or password yet."
     else:
-        email_status = "todo"
+        email_status = "done"
     add("email", "Connect an email sender", email_status,
         "Lets the engine send your pitches and follow-ups once you go live, and stop at once for anyone who "
         "bounces, complains or unsubscribes." + email_extra,
-        "Easiest: create a free Resend account, verify your sending domain there, create an API key and paste it "
-        f"below. Then, in Resend, open Webhooks, add {hook} for the events email.bounced, email.complained and "
-        "email.received, and paste that webhook's signing secret (it starts with whsec_) into Reply webhook "
-        "secret below. Or enter your mailbox's SMTP server, username and password instead; then read replies in "
-        "your inbox and record an unsubscribe request on the business's page in the dashboard.",
+        "Connect your own business mailbox (for example Google Workspace, Microsoft 365 or Zoho): enter its SMTP "
+        "server, username and password below. Read replies in that inbox, and record an unsubscribe request on the "
+        "business's page in the dashboard. Resend is optional and only sends the welcome email to paying "
+        "customers, because its rules forbid cold email. If you use it, open Webhooks in Resend, add "
+        f"{hook} for the events email.bounced, email.complained and email.received, and paste that webhook's "
+        "signing secret (it starts with whsec_) into Reply webhook secret below.",
         ("RESEND_API_KEY", "REPLY_WEBHOOK_SECRET", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD"))
 
     search = bool(s.brave_api_key or s.serper_api_key)

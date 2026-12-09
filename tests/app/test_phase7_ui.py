@@ -1021,6 +1021,11 @@ test('friendlyBlocker turns operator blockers into plain steps with where to fix
   assert.equal(email.step, 'email');
   assert.doesNotMatch(email.text, /RESEND_API_KEY|SMTP_HOST/);
   assert.equal(email.original, 'no email sending channel: set RESEND_API_KEY or SMTP_HOST');
+  const mailbox = H.friendlyBlocker("no mailbox for pitches: set SMTP_HOST (your own business mailbox; " +
+    "Resend's rules forbid cold email, so it only sends the welcome email to paying customers)");
+  assert.equal(mailbox.step, 'email');
+  assert.match(mailbox.text, /own mailbox \(SMTP\)/);
+  assert.doesNotMatch(mailbox.text, /SMTP_HOST/);
   assert.equal(H.friendlyBlocker('set OPERATOR_POSTAL_ADDRESS (a valid postal address, required by CAN-SPAM)').step,
     'business');
   assert.equal(H.friendlyBlocker('set REPLY_WEBHOOK_SECRET (signs unsubscribe links)').step, 'group:advanced');

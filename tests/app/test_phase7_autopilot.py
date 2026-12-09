@@ -119,6 +119,7 @@ class FakeEmail:
 
     provider: str = "fake-live"
     channels: frozenset[Channel] = frozenset({Channel.EMAIL})
+    cold_outreach: bool = True
     sent: list[str] = field(default_factory=list)
 
     async def send(self, message: OutboundMessage) -> SendResult:
@@ -613,8 +614,8 @@ async def test_autopilot_api_validation_and_run_now(settings: Settings,
 
 # ------------------------------------------------------------------------------------------------ after a sale
 def checkout_event(slug: str, event_id: str = "evt_fixture_paid") -> dict[str, Any]:
-    return {"id": event_id, "type": "checkout.session.completed", "livemode": False,
-            "data": {"object": {"id": "cs_test_fixture", "payment_status": "paid", "client_reference_id": slug,
+    return {"id": event_id, "type": "checkout.session.completed", "livemode": True,
+            "data": {"object": {"id": "cs_live_fixture", "payment_status": "paid", "client_reference_id": slug,
                                 "amount_total": 49900, "currency": "usd",
                                 "customer_details": {"email": "billing@example-customer.invalid"}}}}
 

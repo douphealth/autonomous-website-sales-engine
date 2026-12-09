@@ -15,7 +15,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from wse import config as engine_config
-from wse.app.models import BusinessLead, ConversionEvent, ConversionKind
+from wse.app.models import BusinessLead, ConversionEvent, ConversionKind, OutreachMessage
 from wse.app.outreach import (
     ChannelError,
     ConfigError,
@@ -23,6 +23,9 @@ from wse.app.outreach import (
     create_checkout,
     handle_stripe_event,
 )
+from wse.app.outreach.aftersale import WELCOME_VARIANT
+from wse.app.outreach.orchestrator import has_stop_event
+from wse.app.outreach.payments import expected_charge, offer_terms
 from wse.app.settings import Settings
 from wse.app.states import LeadState, ReasonCode
 
@@ -39,8 +42,8 @@ def _engine_pricing() -> Iterator[None]:
     engine_config.settings.cache_clear()
 
 
-def _event(event_id: str, event_type: str, obj: dict[str, Any]) -> bytes:
-    return json.dumps({"id": event_id, "object": "event", "type": event_type, "livemode": False,
+def _event(event_id: str, event_type: str, obj: dict[str, Any], *, livemode: bool = True) -> bytes:
+    return json.dumps({"id": event_id, "object": "event", "type": event_type, "livemode": livemode,
                        "data": {"object": {"object": "checkout.session", **obj}}}).encode()
 
 
@@ -184,3 +187,101 @@ async def test_checkout_guards(session: AsyncSession, settings: Settings) -> Non
     live = dataclasses.replace(live_key, dry_run=False)
     ok = Recorder(lambda request: httpx.Response(200, json={"id": "cs_live_fixture", "url": "https://checkout.stripe.com/x"}))
     assert (await create_checkout(session, lead, live, http=ok.client())).mode == "live"
+
+
+# --- the order behind a payment ---------------------------------------------------------------------------------
+
+async def _pay(session: AsyncSession, settings: Settings, event_id: str, obj: dict[str, Any], *,
+               livemode: bool = True) -> Any:
+    body = _event(event_id, "checkout.session.completed", {"payment_status": "paid", **obj}, livemode=livemode)
+    result = await handle_stripe_event(session, body, stripe_signature(body, STRIPE_SECRET, NOW),
+                                       _with_secret(settings), now=NOW)
+    await session.commit()
+    return result
+
+
+async def _stored(session: AsyncSession, event_id: str) -> ConversionEvent:
+    event = await session.scalar(select(ConversionEvent).where(ConversionEvent.external_id == f"stripe:{event_id}"))
+    assert event is not None
+    return event
+
+
+async def test_a_test_mode_payment_never_closes_a_real_business(session: AsyncSession, settings: Settings) -> None:
+    """Regression: a Stripe test-mode payment closed a real business and queued its welcome email."""
+    lead = await seed_lead(session, state=LeadState.PITCHED)
+    result = await _pay(session, settings, "evt_test_mode", {
+        "id": "cs_test_1", "client_reference_id": lead.slug, "amount_total": 49900, "currency": "usd"},
+        livemode=False)
+    assert (result.status, result.lead_id, result.lead_moved) == ("test_payment", lead.id, False)
+    fresh = await session.get(BusinessLead, lead.id, populate_existing=True)
+    assert fresh is not None and fresh.state == LeadState.PITCHED
+    stored = await _stored(session, "evt_test_mode")
+    assert stored.payload["livemode"] is False  # reported as test money
+    # Kept off the business: a payment on a lead would stop its pitches and count it as a customer.
+    assert stored.lead_id is None and stored.payload["test_for_lead"] == lead.id
+    assert not await has_stop_event(session, lead.id)
+    assert await session.scalar(select(func.count()).select_from(OutreachMessage).where(
+        OutreachMessage.variant == WELCOME_VARIANT)) == 0
+
+
+async def test_a_payment_whose_order_names_two_businesses_is_held(session: AsyncSession,
+                                                                  settings: Settings) -> None:
+    lead = await seed_lead(session, i=1, state=LeadState.PITCHED)
+    other = await seed_lead(session, i=2, state=LeadState.PITCHED)
+    result = await _pay(session, settings, "evt_two_names", {
+        "id": "cs_live_2", "client_reference_id": lead.slug, "amount_total": 49900, "currency": "usd",
+        "metadata": {"lead_id": other.id, "offer": "starter"}})
+    assert result.status == "unmatched" and result.lead_id is None
+    for business in (lead, other):
+        fresh = await session.get(BusinessLead, business.id, populate_existing=True)
+        assert fresh is not None and fresh.state == LeadState.PITCHED
+    assert (await _stored(session, "evt_two_names")).lead_id is None
+
+
+@pytest.mark.parametrize(("obj", "problem"), [
+    ({"amount_total": 100, "currency": "usd"}, "amount charged 1.00 USD does not match"),
+    ({"amount_total": 49900, "currency": "eur"}, "does not match the offer"),
+    ({"amount_total": 0, "currency": "usd", "payment_status": "no_payment_required"}, "amount charged 0.00 USD"),
+    ({"amount_total": 49900, "currency": "usd", "metadata": {"offer": "starter"}}, "did not start that checkout"),
+    ({"amount_total": 49900, "currency": "usd", "metadata": {"offer": "platinum"}}, "does not sell"),
+])
+async def test_a_payment_that_does_not_match_the_offer_is_flagged(session: AsyncSession, settings: Settings,
+                                                                   obj: dict[str, Any], problem: str) -> None:
+    """Real money arrived, so the sale stands (delivery is manual); the owner is told what to check."""
+    lead = await seed_lead(session, state=LeadState.PITCHED)
+    result = await _pay(session, settings, "evt_mismatch", {"id": "cs_live_3", "client_reference_id": lead.slug,
+                                                           **obj})
+    assert result.status == "paid" and result.lead_moved
+    assert any(problem in item for item in result.review), result.review
+    assert (await _stored(session, "evt_mismatch")).payload["review"] == list(result.review)
+
+
+async def test_a_checkout_the_engine_started_is_checked_against_its_offer(session: AsyncSession,
+                                                                          settings: Settings) -> None:
+    lead = await seed_lead(session, state=LeadState.PITCHED)
+    session.add(ConversionEvent(lead_id=lead.id, campaign_id=lead.campaign_id, kind=ConversionKind.CHECKOUT_STARTED,
+                                source="stripe", external_id="stripe:cs_live_ours", payload={"offer": "growth"}))
+    await session.commit()
+    order = {"id": "cs_live_ours", "client_reference_id": lead.slug, "currency": "usd",
+             "metadata": {"lead_id": lead.id, "offer": "growth"}}
+    wrong_mode = await _pay(session, settings, "evt_mode", {**order, "amount_total": 104800, "mode": "payment"})
+    assert wrong_mode.review == ("the checkout was a payment, but the growth offer is a subscription",)
+    lead2 = await seed_lead(session, i=2, state=LeadState.PITCHED)
+    session.add(ConversionEvent(lead_id=lead2.id, campaign_id=lead2.campaign_id,
+                                kind=ConversionKind.CHECKOUT_STARTED, source="stripe",
+                                external_id="stripe:cs_live_ours_2", payload={"offer": "growth"}))
+    await session.commit()
+    right = await _pay(session, settings, "evt_right", {
+        "id": "cs_live_ours_2", "client_reference_id": lead2.slug, "currency": "usd", "mode": "subscription",
+        "amount_total": 104800, "metadata": {"lead_id": lead2.id, "offer": "growth"}})
+    assert right.status == "paid" and right.review == ()  # $999 setup + the first $49 month
+    assert "review" not in (await _stored(session, "evt_right")).payload
+
+
+def test_offer_terms_and_expected_charge() -> None:
+    assert offer_terms("starter") == ("Launch site", "$499.00, paid once")
+    assert offer_terms("growth") == ("Site + hosting & updates", "$999.00 to set up, then $49.00 a month")
+    assert offer_terms("care") == ("Managed site, no setup fee", "$99.00 a month")
+    assert expected_charge("growth") == (104800, "usd")
+    with pytest.raises(ConfigError):
+        offer_terms("platinum")

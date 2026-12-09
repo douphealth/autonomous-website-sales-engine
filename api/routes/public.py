@@ -14,7 +14,13 @@ from sqlalchemy.exc import IntegrityError
 from wse.app.models import BusinessLead, ConversionEvent, ConversionKind, utcnow
 from wse.app.outreach.errors import ChannelError, ConfigError
 from wse.app.outreach.inbound import unsubscribe
-from wse.app.outreach.payments import client_reference, create_checkout, payment_link_url
+from wse.app.outreach.payments import (
+    DEFAULT_OFFER,
+    client_reference,
+    create_checkout,
+    offer_terms,
+    payment_link_url,
+)
 from wse.app.outreach.tokens import verify_unsubscribe_token
 from wse.app.previews.suppression import suppression_kind
 from wse.app.settings import Settings
@@ -109,9 +115,41 @@ async def _record_claim(session: Any, lead: BusinessLead, target: str) -> None:
         pass
 
 
+def _claim_kind(settings: Settings) -> str | None:
+    """How a claim is completed with these settings: stripe | payment_link | booking, or None (not available)."""
+    if settings.stripe_secret_key:
+        return "stripe"
+    if settings.stripe_payment_link:
+        return "payment_link"
+    return "booking" if settings.cal_booking_url else None
+
+
 @router.get("/claim/{slug}")
+async def claim_page(slug: str, state: StateDep, session: SessionDep) -> Response:
+    """The claim link's confirmation page: the business, the offer and its price, and one button. Opening it changes
+    nothing (regression: a GET created a Stripe Checkout Session and counted "checkout started", so email security
+    scanners that open every link inflated both)."""
+    lead = await session.scalar(select(BusinessLead).where(BusinessLead.slug == slug))
+    if lead is None or lead.state == LeadState.DISQUALIFIED:
+        return pages.not_found()
+    if lead.state == LeadState.CLOSED:
+        return pages.claim_closed()
+    kind = _claim_kind(state.settings)
+    if kind is None:
+        return pages.claim_unavailable(state.settings.operator_reply_email)
+    terms = None
+    if kind == "stripe":
+        try:
+            terms = offer_terms(DEFAULT_OFFER)
+        except ConfigError:
+            kind = "payment_link" if state.settings.stripe_payment_link else "booking"
+    return pages.claim_confirm(lead.name, kind, terms)
+
+
+@router.post("/claim/{slug}")
 async def claim(slug: str, state: StateDep, session: SessionDep) -> Response:
-    """Record the click and send the owner to Stripe Checkout (session or payment link) or the booking page."""
+    """The confirm button: record the claim and send the owner to Stripe Checkout (session or payment link) or the
+    booking page."""
     settings = state.settings
     lead = await session.scalar(select(BusinessLead).where(BusinessLead.slug == slug))
     if lead is None or lead.state == LeadState.DISQUALIFIED:
@@ -122,7 +160,7 @@ async def claim(slug: str, state: StateDep, session: SessionDep) -> Response:
     kind = "none"
     if settings.stripe_secret_key:
         try:
-            result = await create_checkout(session, lead, settings, http=state.http)
+            result = await create_checkout(session, lead, settings, offer=DEFAULT_OFFER, http=state.http)
             target, kind = result.url, "stripe"
         except (ConfigError, ChannelError) as exc:
             log.warning("claim: checkout session unavailable (%s)", type(exc).__name__)
@@ -139,6 +177,14 @@ async def claim(slug: str, state: StateDep, session: SessionDep) -> Response:
     if target is None:
         return pages.claim_unavailable(settings.operator_reply_email)
     return RedirectResponse(target, status_code=303, headers=REDIRECT_HEADERS)
+
+
+@router.get("/checkout/success")
+async def checkout_success() -> Response:
+    """Where Stripe Checkout returns the customer after paying (regression: this page did not exist, so a customer
+    who had just paid saw "Page not found"). It reads nothing from the query and changes nothing: the signed
+    webhook records the payment."""
+    return pages.checkout_success()
 
 
 @router.get("/u/{token}")

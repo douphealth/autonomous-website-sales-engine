@@ -940,7 +940,9 @@ async def test_a_test_mode_stripe_webhook_is_not_revenue(
         headers = {"Stripe-Signature": stripe_signature(raw, STRIPE_SECRET, int(clock.time())),
                    "Content-Type": "application/json"}
         response = await running.client.post("/api/webhooks/stripe", content=raw, headers=headers)
-        assert response.status_code == 200 and response.json()["status"] == "paid", response.text
+        # A test-mode payment for a real business is recorded but closes nothing (wse.app.outreach.payments).
+        want = "paid" if livemode else "test_payment"
+        assert response.status_code == 200 and response.json()["status"] == want, response.text
 
     async with serve(configured, session_factory, tmp_path) as running:
         await post_paid(running, "evt_fixture_test", tester, 49900, livemode=False)

@@ -523,6 +523,7 @@ class LiveRecorder:
 
     provider = "recorder"
     channels = frozenset({Channel.EMAIL, Channel.SMS})
+    cold_outreach = True
 
     def __init__(self, delay_s: float = 0.0) -> None:
         self.sent: list[str] = []

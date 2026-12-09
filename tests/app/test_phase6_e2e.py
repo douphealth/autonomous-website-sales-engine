@@ -210,7 +210,9 @@ async def test_campaign_to_dry_run_pitch_over_http(settings: Settings,
                 assert detail["previews"][0]["screenshot_mobile_url"].endswith("/screenshot-mobile.png")
                 assert any(e["kind"] == "search_query" and e["outcome"] == "ok" for e in detail["evidence"])
 
-                claim = await client.get(f"/claim/{emailable['slug']}")
+                opened = await client.get(f"/claim/{emailable['slug']}")  # opening the link changes nothing
+                assert opened.status_code == 200 and "Online checkout is not available" in opened.text
+                claim = await client.post(f"/claim/{emailable['slug']}")  # the button records the claim
                 assert claim.status_code == 200 and "Claim this website" in claim.text
 
                 stream = await client.get(f"/api/campaigns/{campaign['id']}/events")

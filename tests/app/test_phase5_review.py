@@ -34,7 +34,6 @@ from wse.app.outreach import (
     OutboundMessage,
     OutreachNotEligible,
     ReplyIntent,
-    ResendChannel,
     SmtpChannel,
     TwilioSmsChannel,
     guards,
@@ -54,6 +53,7 @@ from .test_phase5_support import (
     INDEPENDENT_SEARCH,
     LIVE_NOW,
     REPLY_SECRET,
+    HttpEmailStandIn,
     Recorder,
     dry_settings,
     live_settings,
@@ -118,7 +118,7 @@ async def test_live_gate_rechecks_the_destination_address(session: AsyncSession,
     message.to_address = "sentry@wixpress.com"  # as if written by an older version
     await session.commit()
     recorder = Recorder(refuse)
-    report = await send_due(session, s, channel=ResendChannel("k", http=recorder.client()), now=LIVE_NOW)
+    report = await send_due(session, s, channel=HttpEmailStandIn("k", http=recorder.client()), now=LIVE_NOW)
     assert (report.sent, report.blocked, recorder.requests) == (0, 1, [])
     blocked = await _fresh(session, message.id)
     assert blocked.status == OutreachStatus.BLOCKED and "not a usable contact address" in (blocked.error or "")
@@ -203,7 +203,7 @@ async def test_connect_errors_stay_retryable(session: AsyncSession, settings: Se
             raise httpx.ConnectError("fixture", request=request)
         return httpx.Response(200, json={"id": "re-fixture-9"})
 
-    channel = ResendChannel("k", http=Recorder(flaky).client())
+    channel = HttpEmailStandIn("k", http=Recorder(flaky).client())
     first = await send_due(session, s, channel=channel, now=LIVE_NOW)
     assert (first.sent, first.deferred) == (0, 1)
     held = await _fresh(session, message.id)
@@ -554,7 +554,7 @@ async def test_live_gate_blocks_local_or_plain_http_links(session: AsyncSession,
     message = await queue_outreach(session, await seed_lead(session), s)
     await session.commit()
     recorder = Recorder(refuse)
-    report = await send_due(session, s, channel=ResendChannel("k", http=recorder.client()), now=LIVE_NOW)
+    report = await send_due(session, s, channel=HttpEmailStandIn("k", http=recorder.client()), now=LIVE_NOW)
     assert (report.sent, report.blocked, recorder.requests) == (0, 1, [])
     blocked = await _fresh(session, message.id)
     assert "public https" in (blocked.error or "") and "example-plumbing" not in (blocked.error or "")

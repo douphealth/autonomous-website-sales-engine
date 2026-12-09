@@ -816,8 +816,10 @@ async def test_preview_pages_and_headers(settings: Settings, session_factory: as
 async def test_claim_without_checkout_records_one_event_per_day(api: Api) -> None:
     campaign = await add_campaign(api.sf)
     lead = await add_lead(api.sf, campaign, 1, state=LeadState.PITCHED)
+    page = await api.as_client(REMOTE).get(f"/claim/{lead.slug}")
+    assert page.status_code == 200 and "Online checkout is not available" in page.text
     for _ in range(2):
-        page = await api.as_client(REMOTE).get(f"/claim/{lead.slug}")
+        page = await api.as_client(REMOTE).post(f"/claim/{lead.slug}")
         assert page.status_code == 200 and "Claim this website" in page.text
     async with api.sf() as session:
         events = list(await session.scalars(select(ConversionEvent).where(ConversionEvent.lead_id == lead.id)))
@@ -837,7 +839,9 @@ async def test_claim_redirects_to_payment_link_or_booking(settings: Settings,
                                                           tmp_path: Path, over: dict[str, Any], target: str) -> None:
     async with serve(dataclasses.replace(settings, **over), session_factory, tmp_path) as api:
         lead = await add_lead(api.sf, await add_campaign(api.sf), 1, state=LeadState.PITCHED)
-        response = await api.client.get(f"/claim/{lead.slug}")
+        page = await api.client.get(f"/claim/{lead.slug}")
+        assert page.status_code == 200 and '<form method="post" action="">' in page.text
+        response = await api.client.post(f"/claim/{lead.slug}")
         assert response.status_code == 303 and response.headers["location"].startswith(target)
         if "client_reference_id" in target:
             assert response.headers["location"].endswith(lead.slug)
@@ -858,13 +862,43 @@ async def test_claim_creates_a_stripe_checkout_session(settings: Settings,
                                      stripe_payment_link="https://buy.stripe.com/test_fixture")
     async with serve(configured, session_factory, tmp_path, trap=trap) as api:
         lead = await add_lead(api.sf, await add_campaign(api.sf), 1, state=LeadState.PITCHED)
-        response = await api.client.get(f"/claim/{lead.slug}")
+        response = await api.client.post(f"/claim/{lead.slug}")
         assert response.status_code == 303 and response.headers["location"] == "https://checkout.stripe.com/c/pay/cs_test"
         assert len(trap.requests) == 1 and f"client_reference_id={lead.slug}" in trap.requests[0].content.decode()
         async with api.sf() as session:
             events = list(await session.scalars(select(ConversionEvent)))
         assert [(e.kind, e.source, e.external_id) for e in events] == [
             (ConversionKind.CHECKOUT_STARTED, "stripe", "stripe:cs_test_fixture")]
+
+
+async def test_opening_a_claim_link_changes_nothing(settings: Settings,
+                                                    session_factory: async_sessionmaker[AsyncSession],
+                                                    tmp_path: Path) -> None:
+    """Regression: GET /claim created a Stripe Checkout Session and recorded "checkout started", so email security
+    scanners (which open every link) created sessions and inflated the numbers. Now a GET shows the business, the
+    offer and its price, and only the button (a POST) starts checkout."""
+    trap = Trap()
+    configured = dataclasses.replace(settings, stripe_secret_key="sk_test_fixture")
+    async with serve(configured, session_factory, tmp_path, trap=trap) as api:
+        lead = await add_lead(api.sf, await add_campaign(api.sf), 1, state=LeadState.PITCHED)
+        for _ in range(3):
+            page = await api.as_client(REMOTE).get(f"/claim/{lead.slug}")
+            assert page.status_code == 200 and "Claim your website" in page.text
+        assert lead.name in page.text and "Launch site: $499.00, paid once." in page.text
+        assert '<form method="post" action=""><button type="submit">Continue to secure checkout</button>' in page.text
+        assert page.headers["cache-control"] == "no-store" and "noindex" in page.headers["x-robots-tag"]
+        assert trap.requests == []
+        async with api.sf() as session:
+            assert await session.scalar(select(func.count()).select_from(ConversionEvent)) == 0
+
+
+async def test_checkout_success_page_exists(api: Api) -> None:
+    """Regression: Stripe returns a paying customer to /checkout/success, which did not exist (404)."""
+    page = await api.as_client(REMOTE).get("/checkout/success?session_id=cs_test_fixture")
+    assert page.status_code == 200 and "Your payment went through" in page.text
+    assert "cs_test_fixture" not in page.text  # the query is not echoed or trusted
+    async with api.sf() as session:
+        assert await session.scalar(select(func.count()).select_from(ConversionEvent)) == 0
 
 
 async def test_claim_falls_back_when_stripe_is_down(settings: Settings,
@@ -874,7 +908,7 @@ async def test_claim_falls_back_when_stripe_is_down(settings: Settings,
                                      cal_booking_url="https://cal.com/fixture/intro")
     async with serve(configured, session_factory, tmp_path) as api:  # the trap refuses: Stripe is unreachable
         lead = await add_lead(api.sf, await add_campaign(api.sf), 1, state=LeadState.PITCHED)
-        response = await api.client.get(f"/claim/{lead.slug}")
+        response = await api.client.post(f"/claim/{lead.slug}")
         assert response.status_code == 303 and response.headers["location"] == "https://cal.com/fixture/intro"
 
 
@@ -965,8 +999,8 @@ async def test_stripe_webhook_signature_and_replay(settings: Settings,
         follow_up = await add_message(api.sf, lead, touch=2, status=OutreachStatus.APPROVED)
         call = await add_message(api.sf, lead, channel=Channel.CALL, to_address="+16145550101",
                                  idempotency_key="fixture:paid-call")
-        event = {"id": "evt_fixture_1", "type": "checkout.session.completed", "livemode": False,
-                 "data": {"object": {"id": "cs_test_1", "payment_status": "paid", "client_reference_id": lead.slug,
+        event = {"id": "evt_fixture_1", "type": "checkout.session.completed", "livemode": True,
+                 "data": {"object": {"id": "cs_live_1", "payment_status": "paid", "client_reference_id": lead.slug,
                                      "amount_total": 9900, "currency": "usd"}}}
         raw, headers = _signed(event, STRIPE_SECRET, "Stripe-Signature")
         remote = api.as_client(REMOTE)
@@ -1038,7 +1072,7 @@ async def test_pitch_live_is_refused_with_blockers(api: Api) -> None:
     assert refused.status_code == 409
     body = refused.json()
     assert body["detail"] == "live outreach is not ready" and any("DRY_RUN" in b for b in body["blockers"])
-    assert any("RESEND_API_KEY or SMTP_HOST" in b for b in body["blockers"])
+    assert any("no mailbox for pitches: set SMTP_HOST" in b for b in body["blockers"])
     async with api.sf() as session:
         assert await session.scalar(select(func.count()).select_from(OutreachMessage)) == 0  # nothing was queued
     cancelled = await add_campaign(api.sf, status=CampaignStatus.CANCELLED)
