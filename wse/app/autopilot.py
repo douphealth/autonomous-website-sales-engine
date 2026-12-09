@@ -11,6 +11,8 @@ ARQ worker. While enabled it:
 1. handles finished autopilot campaigns: a COMPLETED one is pitched when ``pitch_after_complete`` (live only when
    DRY_RUN is off and every live blocker is clear, otherwise as a dry run; its messages are approved when
    ``auto_approve`` is on or REQUIRE_APPROVAL is off, otherwise they wait for the owner), a FAILED one is recorded.
+   A RUNNING one whose only remaining work is retries that are not due (a website that did not answer) has its
+   ready businesses pitched the same way at once (:func:`_pitch_waiting`), and the rest when it completes.
    A campaign rehearsed in practice mode (outcome ``rehearsed``: DRY_RUN was on; ``blocked``: live was wanted but
    blocked) is pitched again, live, once DRY_RUN is off and nothing blocks live sending: the live pitch queues a
    live first touch for every rehearsed lead, so businesses found while practising are contacted when the owner
@@ -78,9 +80,9 @@ from .models import (
 )
 from .outreach.aftersale import delivered_lead_ids
 from .outreach.orchestrator import approve, reverify_pending
-from .outreach.pitch import LiveNotReady, PitchMode, current_live_blockers, pitch_campaign
+from .outreach.pitch import LiveNotReady, PitchMode, PitchSummary, current_live_blockers, pitch_campaign
 from .outreach.templates import VARIANT_WELCOME
-from .pipeline import RUN_KEY, campaign_settings, create_campaign, enqueue_campaign, parse_region
+from .pipeline import RUN_KEY, campaign_settings, create_campaign, enqueue_campaign, parse_region, waiting_on_retries
 from .queue import JobQueue
 from .settings import Settings
 from .states import LeadState
@@ -646,6 +648,8 @@ async def autopilot_tick(settings: Settings, session_factory: async_sessionmaker
             if handle_finished:
                 await _guarded(session_factory, now, "autopilot pitching",
                                _handle_finished(settings, session_factory, config, now, result))
+                await _guarded(session_factory, now, "autopilot early pitching",
+                               _pitch_waiting(settings, session_factory, config, now, result))
         await _guarded(session_factory, now, "autopilot start",
                        _start_due(settings, session_factory, config, now, result))
     finally:
@@ -893,6 +897,20 @@ async def _pitch(settings: Settings, session_factory: async_sessionmaker[AsyncSe
     except Exception as exc:  # left "pitching": retried after PITCH_RETRY_AFTER
         await record_error(session_factory, "autopilot", f"pitching a finished campaign failed ({type(exc).__name__})")
         return
+    detail = _pitch_detail(summary)
+    if live or not live_wanted:
+        # A practice-mode pitch is "rehearsed": it is pitched again, live, once the owner goes live.
+        await _set_outcome(session_factory, campaign_id, "pitched" if live else "rehearsed", now, _history(
+            "pitched", f"Pitched {what}{' live' if live else ' in practice mode'}: {detail}.", now, campaign_id))
+        result.pitched += 1
+        return
+    await _set_outcome(session_factory, campaign_id, "blocked", now, _history(
+        "blocked", f"Rehearsed {what} in practice mode ({detail}) because live sending is blocked: "
+                   + "; ".join(blockers), now, campaign_id))
+    result.pitched += 1
+
+
+def _pitch_detail(summary: PitchSummary) -> str:
     held = summary.held
     waiting = held.get("AWAITING_APPROVAL", 0)
     parts = []
@@ -908,17 +926,55 @@ async def _pitch(settings: Settings, session_factory: async_sessionmaker[AsyncSe
         parts.append(f"{held['OUTSIDE_SEND_WINDOW']} waiting for the weekday send window")
     if held.get("DEFERRED"):
         parts.append(f"{held['DEFERRED']} waiting for tomorrow's daily limit")
-    detail = ", ".join(parts) if parts else "nobody new to contact"
-    if live or not live_wanted:
-        # A practice-mode pitch is "rehearsed": it is pitched again, live, once the owner goes live.
-        await _set_outcome(session_factory, campaign_id, "pitched" if live else "rehearsed", now, _history(
-            "pitched", f"Pitched {what}{' live' if live else ' in practice mode'}: {detail}.", now, campaign_id))
-        result.pitched += 1
+    return ", ".join(parts) if parts else "nobody new to contact"
+
+
+async def _pitch_waiting(settings: Settings, session_factory: async_sessionmaker[AsyncSession],
+                         config: AutopilotConfig, now: datetime, result: TickResult) -> None:
+    """Pitch the ready businesses of RUNNING autopilot campaigns whose only remaining work is retries that are not due
+    (:func:`wse.app.pipeline.waiting_on_retries`), instead of holding them until the last retry settles. The same
+    mode rules as a finished campaign apply (live only when nothing blocks it, otherwise practice mode); the run's
+    outcome is left alone, so the campaign is still pitched, for the stragglers, when it completes. A pass that
+    queues, approves and sends nothing new is not recorded (the tick repeats every minute)."""
+    if not config.pitch_after_complete:
         return
-    await _set_outcome(session_factory, campaign_id, "blocked", now, _history(
-        "blocked", f"Rehearsed {what} in practice mode ({detail}) because live sending is blocked: "
-                   + "; ".join(blockers), now, campaign_id))
-    result.pitched += 1
+    async with session_factory() as session:
+        runs = (await session.execute(
+            select(AutopilotRun.campaign_id, AutopilotRun.region, AutopilotRun.profession)
+            .join(Campaign, Campaign.id == AutopilotRun.campaign_id)
+            .where(Campaign.status == CampaignStatus.RUNNING, AutopilotRun.outcome.is_(None))
+            .order_by(AutopilotRun.started_at))).all()
+    live_wanted = not settings.dry_run
+    blockers: list[str] | None = None
+    for campaign_id, region, prof in runs:
+        async with session_factory() as session:
+            campaign = await session.get(Campaign, campaign_id)
+            wait = None if campaign is None else await waiting_on_retries(session, campaign, settings, now)
+        if wait is None:
+            continue
+        if blockers is None:
+            async with session_factory() as session:
+                blockers = await current_live_blockers(session, settings) if live_wanted else []
+        live = live_wanted and not blockers
+        try:
+            summary = await pitch_campaign(session_factory, campaign_id, settings, mode="live" if live else "dry_run",
+                                           approve_messages=config.auto_approve or not settings.require_approval,
+                                           lead_ids=wait.ready, now=now)
+        except LiveNotReady:
+            continue  # a blocker appeared: the finished campaign's pitch reports it
+        except Exception as exc:
+            await record_error(session_factory, "autopilot",
+                               f"pitching a waiting campaign failed ({type(exc).__name__})", now=now)
+            continue
+        if not (summary.queued or summary.approved or summary.sent or summary.sent_dry_run):
+            continue
+        what = f"{label_for(prof)} in {region}"
+        others = f"{wait.waiting} business{'es' if wait.waiting != 1 else ''}"
+        await add_history(session_factory, "pitched",
+                          f"Pitched the ready businesses of {what}{' live' if live else ' in practice mode'} while "
+                          f"{others} wait{'s' if wait.waiting == 1 else ''} for a website check to be retried: "
+                          f"{_pitch_detail(summary)}.", now, campaign_id)
+        result.pitched += 1
 
 
 async def _set_outcome(session_factory: async_sessionmaker[AsyncSession], campaign_id: str, outcome: str,

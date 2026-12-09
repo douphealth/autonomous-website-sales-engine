@@ -20,9 +20,9 @@ import pytest
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from tests.app.factories import make_campaign
+from tests.app.factories import make_campaign, make_lead
 from tests.app.test_phase3_support import FakeResolver, LocalWeb, make_client
-from tests.app.test_phase5_support import LIVE_NOW, STRIPE_SECRET, live_settings
+from tests.app.test_phase5_support import LIVE_NOW, STRIPE_SECRET, live_settings, seed_lead
 from tests.app.test_phase6_api import RecordingQueue, add_lead, add_message, lead_state, serve
 from tests.app.test_phase6_api import _signed as signed
 from wse.app import alerts, autopilot, pipeline
@@ -807,3 +807,78 @@ async def test_an_unsubscribe_received_by_hand_is_recorded(
         customer = await add_lead(api.sf, campaign, 2, state=LeadState.CLOSED)  # a customer stays a customer
         closed = await api.client.post(f"/api/leads/{customer.id}/opt-out")
         assert closed.json()["state"] == "CLOSED" and closed.json()["suppressed"] >= 1
+
+
+# ------------------------------------------------------------------------------------------------ pitch while waiting
+async def waiting_campaign(sf: async_sessionmaker[AsyncSession], settings: Settings
+                           ) -> tuple[Campaign, BusinessLead, BusinessLead]:
+    """A RUNNING autopilot campaign as a run leaves it when one website did not answer: one business queued for its
+    pitch, one VERIFYING with its retry ten minutes away."""
+    async with sf() as session:
+        campaign = make_campaign(status=CampaignStatus.RUNNING, limits={
+            "max_leads": 5, "_autopilot": {"paid": False},
+            "_run": {"discovery": {"ok": True, "at": T0.isoformat()}}})
+        session.add(campaign)
+        await session.flush()
+        session.add(AutopilotRun(campaign_id=campaign.id, region="Austin, TX", region_key="austin-tx",
+                                 profession="plumber", started_at=T0))
+        ready = await seed_lead(session, campaign=campaign, i=1)
+        waiting = make_lead(campaign, 2, state=LeadState.VERIFYING, email=None,
+                            next_attempt_at=T0 + timedelta(minutes=10))
+        session.add(waiting)
+        await session.flush()
+        await pitch.queue_lead_outreach(session, ready, pipeline.campaign_settings(campaign, settings), now=T0)
+        await session.commit()
+    return campaign, ready, waiting
+
+
+async def test_ready_businesses_are_pitched_while_a_website_retry_waits(
+        settings: Settings, session_factory: async_sessionmaker[AsyncSession], no_live_channels: None) -> None:
+    """Regression: the autopilot pitched only COMPLETED campaigns, and a campaign stays RUNNING until its last website
+    retry settles (up to ~35 minutes), so in the Austin run 7 websites that never answered held the 5 ready
+    businesses back for about 35 minutes. Now they are pitched on the next tick."""
+    await configure(session_factory, regions=REGIONS[:1], max_running=1, auto_approve=True)
+    campaign, ready, waiting = await waiting_campaign(session_factory, settings)
+
+    async with session_factory() as session:
+        wait = await pipeline.waiting_on_retries(session, campaign, settings, T0)
+    assert wait is not None and wait.ready == (ready.id,) and wait.waiting == 1
+
+    result = await autopilot.autopilot_tick(settings, session_factory, RecordingQueue(), now=T0 + timedelta(minutes=1))
+    assert result.pitched == 1 and result.started == []  # the running campaign keeps the one running slot
+    sent = [m for m in await messages(session_factory) if m.lead_id == ready.id]
+    assert [m.status for m in sent] == [OutreachStatus.SENT_DRY_RUN]
+    assert await run_outcomes(session_factory) == [("RUNNING", None, True)]  # still pitched again on completion
+    async with session_factory() as session:
+        history = await history_items(session, 50)
+    assert any("while 1 business waits for a website check to be retried" in h["message"] for h in history)
+
+    # Nothing new to pitch: the next tick records nothing.
+    await autopilot.autopilot_tick(settings, session_factory, RecordingQueue(), now=T0 + timedelta(minutes=2))
+    async with session_factory() as session:
+        assert len(await history_items(session, 50)) == len(history)
+
+    # Once the retry is due the run is still working, so nothing is pitched early.
+    async with session_factory() as session:
+        assert await pipeline.waiting_on_retries(session, campaign, settings, T0 + timedelta(minutes=11)) is None
+
+    # The campaign completes (the website was ruled out): the finished pitch runs as before, without repeats.
+    async with session_factory() as session:
+        await session.execute(update(BusinessLead).where(BusinessLead.id == waiting.id).values(
+            state=LeadState.DISQUALIFIED, reason_code=ReasonCode.UNRESOLVED, next_attempt_at=None))
+        await session.execute(update(Campaign).where(Campaign.id == campaign.id).values(
+            status=CampaignStatus.COMPLETED))
+        await session.commit()
+    await autopilot.autopilot_tick(settings, session_factory, RecordingQueue(), now=T0 + timedelta(minutes=40))
+    # (The freed slot also lets the autopilot start its next campaign.)
+    assert (await run_outcomes(session_factory))[0] == ("COMPLETED", "rehearsed", True)
+    assert len([m for m in await messages(session_factory) if m.lead_id == ready.id]) == 1
+
+
+async def test_nothing_is_pitched_early_when_pitching_after_completion_is_off(
+        settings: Settings, session_factory: async_sessionmaker[AsyncSession], no_live_channels: None) -> None:
+    await configure(session_factory, regions=REGIONS[:1], pitch_after_complete=False, auto_approve=True)
+    _, ready, _ = await waiting_campaign(session_factory, settings)
+    result = await autopilot.autopilot_tick(settings, session_factory, RecordingQueue(), now=T0 + timedelta(minutes=1))
+    assert result.pitched == 0
+    assert [m.status for m in await messages(session_factory) if m.lead_id == ready.id] == [OutreachStatus.QUEUED]
