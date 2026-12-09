@@ -580,6 +580,35 @@ async def lead_rows(session: AsyncSession, campaign_id: str) -> list[LeadRow]:
                     r[5]) for r in rows]
 
 
+@dataclass(frozen=True, slots=True)
+class RetryWait:
+    """A RUNNING campaign whose only remaining pipeline work is retries that are not due yet: ``ready`` leads can be
+    pitched now (ENRICHED or OUTREACH_QUEUED) while ``waiting`` leads wait (see :func:`waiting_on_retries`)."""
+
+    ready: tuple[str, ...]
+    waiting: int
+
+
+async def waiting_on_retries(session: AsyncSession, campaign: Campaign, settings: Settings,
+                             now: datetime) -> RetryWait | None:
+    """The campaign's pitch-ready leads when everything still in its pipeline only waits for a retry that is not due
+    (a website that did not answer, a re-check, a failed step's backoff), else None.
+
+    Regression: a campaign stays RUNNING until its last retry settles (up to 5 + 10 + 20 minutes for a website that
+    never answers), and the autopilot pitched only COMPLETED campaigns, so in the Austin run 7 unreachable websites
+    held the 5 ready businesses back for about 35 minutes. The autopilot pitches the ready ones while the rest wait
+    (``wse.app.autopilot``); the campaign still completes, and is pitched again for the stragglers, as before."""
+    if campaign.status != CampaignStatus.RUNNING or not run_info(campaign).get("discovery"):
+        return None  # not started, or discovery not finished: the lead list is not complete yet
+    effective = campaign_settings(campaign, settings)
+    rows = await lead_rows(session, campaign.id)
+    waiting = sum(1 for row in rows if row.pending(effective))
+    if not waiting or any(row.step(effective, now) is not None for row in rows):
+        return None  # finished (the COMPLETED pitch handles it), or work is due now (the run is still going)
+    ready = tuple(row.id for row in rows if row.state in (_S.ENRICHED, _S.OUTREACH_QUEUED))
+    return RetryWait(ready=ready, waiting=waiting) if ready else None
+
+
 # ------------------------------------------------------------------------------------------------ re-verification
 @dataclass
 class _Verifier:
@@ -1313,4 +1342,5 @@ __all__ = [
     "enqueue_rebuild", "ensure_schema", "get_deps", "lead_rows", "needs_reverify", "parse_region", "preview_rebuild",
     "process_lead", "profession_key", "public_limits", "rebuild_job_id", "rebuild_preview", "release_run_lease",
     "resume_campaign", "reverify_lead", "run_campaign", "run_info", "safe_error", "set_deps", "validate_limits",
+    "RetryWait", "waiting_on_retries",
 ]
