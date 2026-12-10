@@ -207,7 +207,8 @@ GROUPS: tuple[SettingGroup, ...] = (
                                    "", ("live",)),
                      _secret_field("STRIPE_WEBHOOK_SECRET", "Stripe webhook secret",
                                    "From Stripe: Developers, Webhooks (starts with whsec_). Point the webhook at "
-                                   "<public address>/api/webhooks/stripe so payments are recorded automatically.",
+                                   "<public address>/api/webhooks/stripe so payments, renewals, refunds and "
+                                   "chargebacks are recorded automatically.",
                                    "whsec_...", ("payments",)),
                      SettingField("LLM_MODEL", "AI model", "text", "Empty: the provider's default model."),
                      _secret_field("HUNTER_API_KEY", "Hunter API key",
@@ -891,7 +892,8 @@ def build_setup(settings: Settings, blockers: list[str], *, autopilot_enabled: b
     add("payments", "Get paid", pay_status,
         "When a business owner claims their preview, they pay you straight away through Stripe." + pay_extra,
         "Create a Payment Link in Stripe and paste it below. Then, in Stripe, add a webhook pointing at your public "
-        "address + /api/webhooks/stripe and paste its signing secret into Stripe webhook secret below.",
+        "address + /api/webhooks/stripe, sending it the checkout, invoice, subscription, refund and dispute events "
+        "(the README lists them), and paste its signing secret into Stripe webhook secret below.",
         ("STRIPE_PAYMENT_LINK", "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET"))
 
     add("booking", "Let prospects book a call", "done" if s.cal_booking_url else "optional",

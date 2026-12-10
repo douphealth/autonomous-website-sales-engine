@@ -151,6 +151,13 @@ class ConversionKind(StrEnum):
     #: The owner marked a paying customer's website delivered (``POST /api/leads/{id}/delivered``; one per lead,
     #: ``external_id = "delivered:<lead id>"``). Stored as a string, so adding it changed no DDL.
     DELIVERED = "DELIVERED"
+    #: Stripe billing after the sale (wse.app.outreach.billing): a subscription's later period paid or failed, the
+    #: subscription ended, a refund (cumulative per charge) and a chargeback. Strings too: no DDL change.
+    RENEWAL = "RENEWAL"
+    RENEWAL_FAILED = "RENEWAL_FAILED"
+    SUBSCRIPTION_ENDED = "SUBSCRIPTION_ENDED"
+    REFUND = "REFUND"
+    DISPUTE = "DISPUTE"
 
 
 class SuppressionKind(StrEnum):

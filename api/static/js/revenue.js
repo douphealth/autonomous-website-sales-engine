@@ -55,12 +55,22 @@ export class RevenueView {
     const known = items.filter((i) => !i.test_mode && i.amount_cents !== null && Number.isFinite(Number(i.amount_cents)));
     const average = known.length ? known.reduce((s, i) => s + Number(i.amount_cents), 0) / known.length : null;
     const testCount = Number(d.test_paid_count) || 0;
+    const backOut = (Number(d.refunded_cents) || 0) + (Number(d.chargeback_cents) || 0);
+    const subs = Number(d.active_subscriptions) || 0;
+    const renewals = Number(d.renewal_count) || 0;
     clear(byId('rev-kpis')).append(
-      kpiCard({ label: 'Total revenue', iconName: 'dollar', tone: 'money', value: formatMoney(d.total_cents || 0, d.currency), index: 0 }),
+      kpiCard({ label: 'Net revenue', iconName: 'dollar', tone: 'money', value: formatMoney(d.total_cents || 0, d.currency), index: 0,
+        delta: backOut ? { direction: 'down', text: `${formatMoney(backOut, d.currency)} refunded`, title: 'Refunds and lost chargebacks, already taken off' } : null }),
       kpiCard({ label: 'Paying customers', iconName: 'users', value: formatCount(paid), index: 1 }),
       kpiCard({ label: 'Checkouts started', iconName: 'eye', value: formatCount(started), index: 2,
         delta: { direction: 'flat', text: started ? `${formatRate(paid / started)} paid` : 'No clicks yet', title: 'Share of businesses that opened checkout and then paid' } }),
-      kpiCard({ label: 'Average sale', iconName: 'wallet', value: average === null ? '–' : formatMoney(average, d.currency), index: 3 }));
+      kpiCard({ label: 'Average sale', iconName: 'wallet', value: average === null ? '–' : formatMoney(average, d.currency), index: 3 }),
+      kpiCard({ label: 'Monthly recurring', iconName: 'bolt', tone: 'money', value: formatMoney(Number(d.mrr_cents) || 0, d.currency), index: 4,
+        delta: { direction: 'flat', text: `${formatCount(subs)} active plan${subs === 1 ? '' : 's'}`, title: 'Monthly plans Stripe has not reported as ended' } }));
+    if (renewals) {
+      byId('rev-kpis').append(kpiCard({ label: 'Renewals paid', iconName: 'check-circle', value: formatCount(renewals), index: 5,
+        delta: { direction: 'flat', text: formatMoney(Number(d.renewal_cents) || 0, d.currency), title: 'Included in net revenue' } }));
+    }
 
     const host = clear(byId('rev-list'));
     if (testCount) {

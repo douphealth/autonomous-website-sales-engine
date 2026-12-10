@@ -1177,8 +1177,13 @@ const ACTIVITY_NOUNS = {
   payment: ['payment', 'payments'],
   opt_out: ['opt-out', 'opt-outs'],
   call_outcome: ['call logged', 'calls logged'],
+  renewal: ['renewal paid', 'renewals paid'],
+  renewal_failed: ['renewal payment failed', 'renewal payments failed'],
+  subscription_ended: ['monthly plan ended', 'monthly plans ended'],
+  refund: ['refund', 'refunds'],
+  chargeback: ['chargeback update', 'chargeback updates'],
 };
-const ACTIVITY_ORDER = ['payment', 'reply', 'lead_qualified', 'preview_built', 'email_sent', 'email_sent_dry_run',
+const ACTIVITY_ORDER = ['payment', 'chargeback', 'refund', 'renewal_failed', 'renewal', 'subscription_ended', 'reply', 'lead_qualified', 'preview_built', 'email_sent', 'email_sent_dry_run',
   'campaign_started', 'campaign_completed', 'campaign_failed', 'call_outcome', 'opt_out'];
 
 /**

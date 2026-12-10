@@ -330,6 +330,114 @@ def total_in(items: Iterable[Payment], currency: str) -> int:
     return sum(p.amount_cents or 0 for p in items if in_currency(p, currency))
 
 
+#: Conversion kinds that move money after the sale (wse.app.outreach.billing).
+MONEY_KINDS = (ConversionKind.PAYMENT, ConversionKind.RENEWAL, ConversionKind.REFUND, ConversionKind.DISPUTE)
+
+
+@dataclass(frozen=True)
+class MoneyMove:
+    """Money in (a payment or renewal, ``cents`` > 0) or back out (a refund or lost chargeback, ``cents`` < 0)."""
+
+    at: datetime
+    lead_id: str | None
+    cents: int
+    currency: str | None
+    test_mode: bool
+    kind: str  # payment | renewal | refund | chargeback
+
+
+async def money_moves(session: AsyncSession) -> list[MoneyMove]:
+    """Every movement of money, oldest first. A refund event carries the charge's cumulative refunded amount, so
+    each charge only subtracts what it adds above its largest earlier amount (a redelivered or late event subtracts
+    nothing twice); a chargeback subtracts its amount once, when it is lost."""
+    rows = await session.execute(
+        select(ConversionEvent.id, ConversionEvent.created_at, ConversionEvent.lead_id, ConversionEvent.kind,
+               ConversionEvent.payload)
+        .where(ConversionEvent.kind.in_(list(MONEY_KINDS)))
+        .order_by(ConversionEvent.created_at, ConversionEvent.id))
+    refunded: dict[str, int] = {}
+    lost: set[str] = set()
+    out: list[MoneyMove] = []
+    for event_id, at, lead_id, raw_kind, payload in rows:
+        data = payload if isinstance(payload, Mapping) else {}
+        kind, test = ConversionKind(raw_kind), data.get("livemode") is False
+        currency = payload_currency(data)
+        if kind in (ConversionKind.PAYMENT, ConversionKind.RENEWAL):
+            cents = payload_amount(data)
+            if cents:
+                out.append(MoneyMove(at, lead_id, cents, currency, test, kind.value.lower()))
+        elif kind == ConversionKind.REFUND:
+            total = payload_amount({"amount_total": data.get("amount_refunded")})
+            key = str(data.get("charge") or event_id)
+            if total and total > refunded.get(key, 0):
+                out.append(MoneyMove(at, lead_id, -(total - refunded.get(key, 0)), currency, test, "refund"))
+                refunded[key] = total
+        elif data.get("closed") and data.get("status") == "lost":
+            key = str(data.get("dispute") or event_id)
+            cents = payload_amount({"amount_total": data.get("amount")})
+            if cents and key not in lost:
+                lost.add(key)
+                out.append(MoneyMove(at, lead_id, -cents, currency, test, "chargeback"))
+    return out
+
+
+def net_in(moves: Iterable[MoneyMove], currency: str) -> int:
+    return sum(m.cents for m in moves if (m.currency or currency) == currency)
+
+
+def refunded_leads(moves: Sequence[MoneyMove]) -> set[str]:
+    """Customers whose real money all went back (refunded in full or lost to chargebacks)."""
+    net: Counter[str] = Counter()
+    paid: set[str] = set()
+    for move in moves:
+        if move.lead_id and not move.test_mode:
+            net[move.lead_id] += move.cents
+            if move.cents > 0:
+                paid.add(move.lead_id)
+    return {lead_id for lead_id in paid if net[lead_id] <= 0}
+
+
+async def subscriptions(session: AsyncSession) -> tuple[int, int, str | None]:
+    """``(active subscriptions, monthly recurring revenue in cents, its currency)`` from real payments: a checkout that
+    started a subscription counts until Stripe reports it ended. Its monthly price is the offer's, else its latest
+    renewal's amount."""
+    started: dict[str, tuple[int, str | None]] = {}
+    ended: set[str] = set()
+    renewed: dict[str, tuple[int, str | None]] = {}
+    rows = await session.execute(
+        select(ConversionEvent.kind, ConversionEvent.payload)
+        .where(ConversionEvent.kind.in_([ConversionKind.PAYMENT, ConversionKind.RENEWAL,
+                                         ConversionKind.SUBSCRIPTION_ENDED]))
+        .order_by(ConversionEvent.created_at, ConversionEvent.id))
+    try:
+        offers = engine_config.settings()["pricing"]["offers"]
+    except Exception:  # an unreadable override file must not break the dashboard
+        offers = {}
+    for raw_kind, payload in rows:
+        data = payload if isinstance(payload, Mapping) else {}
+        sub = data.get("subscription")
+        if data.get("livemode") is False or not isinstance(sub, str) or not sub:
+            continue
+        kind = ConversionKind(raw_kind)
+        if kind == ConversionKind.SUBSCRIPTION_ENDED:
+            ended.add(sub)
+        elif kind == ConversionKind.RENEWAL:
+            renewed[sub] = (payload_amount(data) or 0, payload_currency(data))
+        else:
+            spec = offers.get(data.get("offer")) if isinstance(data.get("offer"), str) else None
+            monthly = int(spec.get("monthly_cents") or 0) if isinstance(spec, Mapping) else 0
+            started[sub] = (monthly, payload_currency(data))
+    active = [sub for sub in started if sub not in ended]
+    currencies = Counter(c for sub in active for c in (started[sub][1],) if c)
+    currency = sorted(currencies.items(), key=lambda kv: (-kv[1], kv[0]))[0][0] if currencies else None
+    mrr = 0
+    for sub in active:
+        cents, code = started[sub] if started[sub][0] else renewed.get(sub, (0, None))
+        if (code or currency) == currency:
+            mrr += cents
+    return len(active), mrr, currency
+
+
 def checkouts_stmt() -> Any:
     """``(checkouts started, of which with a Stripe test key)``; the mode is in the event's JSON payload."""
     test = case((ConversionEvent.payload["mode"].as_string() == "test", 1), else_=0)
@@ -338,7 +446,8 @@ def checkouts_stmt() -> Any:
 
 
 async def revenue(session: AsyncSession) -> dict[str, Any]:
-    """Total revenue in the main currency, payment and checkout counts, and the newest payments.
+    """Net revenue in the main currency (payments and renewals less refunds and lost chargebacks), monthly recurring
+    revenue, payment and checkout counts, and the newest payments.
 
     Real money only: Stripe test-mode payments and checkouts are counted in the ``test_*`` fields instead."""
     paid = await payments(session)
@@ -346,10 +455,21 @@ async def revenue(session: AsyncSession) -> dict[str, Any]:
     currency = main_currency(paid)
     row = (await session.execute(checkouts_stmt())).first()
     checkouts, test_checkouts = (int(row[0] or 0), int(row[1] or 0)) if row is not None else (0, 0)
+    moves = [m for m in await money_moves(session) if not m.test_mode]
+    active, mrr, mrr_currency = await subscriptions(session)
     return {
-        "total_cents": total_in(real, currency),
+        # Net: payments and renewals, less refunds and lost chargebacks.
+        "total_cents": net_in(moves, currency),
+        "gross_cents": net_in([m for m in moves if m.cents > 0], currency),
+        "refunded_cents": -net_in([m for m in moves if m.kind == "refund"], currency),
+        "chargeback_cents": -net_in([m for m in moves if m.kind == "chargeback"], currency),
+        "renewal_count": sum(1 for m in moves if m.kind == "renewal"),
+        "renewal_cents": net_in([m for m in moves if m.kind == "renewal"], currency),
+        "active_subscriptions": active,
+        "mrr_cents": mrr if mrr_currency in (None, currency) else 0,
         "currency": currency,
         "paid_count": len(real),
+        "refunded_customers": len(refunded_leads(moves)),
         "checkouts_started": checkouts - test_checkouts,
         "test_total_cents": total_in(test, currency),
         "test_paid_count": len(test),
@@ -520,8 +640,10 @@ async def overview(session: AsyncSession, *, days: int = 30, now: datetime | Non
     currency = main_currency(paid)
     for payment in real:  # test-mode payments are not money: never in the series
         _add(series, payment.at, "paid", 1)
-        if in_currency(payment, currency):
-            _add(series, payment.at, "revenue_cents", payment.amount_cents or 0)
+    moves = [m for m in await money_moves(session) if not m.test_mode]
+    for move in moves:  # renewals add, refunds and lost chargebacks subtract, on the day they happened
+        if (move.currency or currency) == currency:
+            _add(series, move.at, "revenue_cents", move.cents)
     for point in series.values():
         point["cost_usd"] = round(point["cost_usd"], 4)
 
@@ -533,7 +655,7 @@ async def overview(session: AsyncSession, *, days: int = 30, now: datetime | Non
             "replied": states[_S.REPLIED], "closed": states[_S.CLOSED], "disqualified": states[_S.DISQUALIFIED],
             "emails_sent": emails[OutreachStatus.SENT], "emails_sent_dry_run": emails[OutreachStatus.SENT_DRY_RUN],
             "call_tasks_open": call_tasks,
-            "revenue_cents": total_in(real, currency),
+            "revenue_cents": net_in(moves, currency),
             "currency": currency, "cost_usd": round(cost_total, 4),
             "test_payments": len(test), "test_revenue_cents": total_in(test, currency),
         },
@@ -818,7 +940,8 @@ async def _conversion_activity(session: AsyncSession, window: Window, limit: int
     stmt = (select(ConversionEvent.id, ConversionEvent.created_at, ConversionEvent.kind, ConversionEvent.intent,
                    ConversionEvent.payload, ConversionEvent.lead_id, ConversionEvent.campaign_id, BusinessLead.name)
             .outerjoin(BusinessLead, BusinessLead.id == ConversionEvent.lead_id)
-            .where(ConversionEvent.kind.in_([ConversionKind.REPLY, ConversionKind.PAYMENT, ConversionKind.OPT_OUT]),
+            .where(ConversionEvent.kind.in_([ConversionKind.REPLY, ConversionKind.PAYMENT, ConversionKind.OPT_OUT,
+                                             *BILLING_ACTIVITY]),
                    ConversionEvent.source != "call", window(ConversionEvent.created_at))
             .order_by(ConversionEvent.created_at.desc(), ConversionEvent.id.desc()))
     if limit is not None:
@@ -841,12 +964,41 @@ async def _conversion_activity(session: AsyncSession, window: Window, limit: int
                 detail = f"{detail}, not real money" if detail else "Not real money"
             else:
                 title = f"Payment received from {payer}"
+        elif ConversionKind(kind) in BILLING_ACTIVITY:
+            item_kind, title, detail = _billing_activity(ConversionKind(kind), data,
+                                                         _name(name, "an unmatched customer"))
         else:
             item_kind = "opt_out"
             title = f"{_name(name, 'Someone')} asked not to be contacted again"
             detail = None
         items.append(_activity(item_kind, at, title, detail, campaign_id, lead_id, _item_id("conversion", eid)))
     return items
+
+
+BILLING_ACTIVITY = (ConversionKind.RENEWAL, ConversionKind.RENEWAL_FAILED, ConversionKind.SUBSCRIPTION_ENDED,
+                    ConversionKind.REFUND, ConversionKind.DISPUTE)
+
+
+def _billing_activity(kind: ConversionKind, data: Mapping[str, Any], who: str) -> tuple[str, str, str | None]:
+    """``(item kind, title, detail)`` for a billing event after the sale (wse.app.outreach.billing)."""
+    currency = payload_currency(data) or default_currency()
+    test = data.get("livemode") is False
+    note = "Stripe test mode, not real money" if test else None
+    if kind == ConversionKind.RENEWAL:
+        return "renewal", f"Renewal paid by {who}", money(payload_amount(data), currency) or note
+    if kind == ConversionKind.RENEWAL_FAILED:
+        return "renewal_failed", f"Renewal payment failed for {who}", "Stripe retries it automatically"
+    if kind == ConversionKind.SUBSCRIPTION_ENDED:
+        return "subscription_ended", f"Monthly plan ended for {who}", note
+    if kind == ConversionKind.REFUND:
+        amount = money(payload_amount({"amount_total": data.get("amount_refunded")}), currency)
+        title = f"{'Full' if data.get('full') else 'Partial'} refund for {who}"
+        return "refund", title, (f"{amount} refunded in total" if amount else None) if not test else note
+    amount = money(payload_amount({"amount_total": data.get("amount")}), currency)
+    if not data.get("closed"):
+        return "chargeback", f"Chargeback opened by {who}", amount or note
+    outcome = "lost" if data.get("status") == "lost" else str(data.get("status") or "closed")
+    return "chargeback", f"Chargeback {outcome} for {who}", amount or note
 
 
 SOURCES: tuple[Source, ...] = (_campaign_activity, _transition_activity, _message_activity, _conversion_activity)
@@ -970,7 +1122,8 @@ async def _reply_attention(session: AsyncSession, now: datetime) -> list[Attenti
 async def _customer_attention(session: AsyncSession) -> list[AttentionItem]:
     """Paying customers whose website is not marked delivered yet. A lead whose payments were all Stripe test-mode
     payments is listed as a test (no money arrived), so the owner can try the after-sale flow and clear it."""
-    delivered = await delivered_ids(session)
+    # A customer refunded in full (or who won a chargeback) has nothing left to deliver.
+    delivered = await delivered_ids(session) | refunded_leads(await money_moves(session))
     paid = await payments(session)
     currency = main_currency(paid)
     newest: dict[str, Payment] = {}

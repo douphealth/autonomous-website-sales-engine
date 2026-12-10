@@ -11,7 +11,8 @@
   ``checkout.session.completed`` (or ``checkout.session.async_payment_succeeded``) records a PAYMENT
   ConversionEvent (``external_id = "stripe:" + event id``) and moves the lead to CLOSED/PAID (when the state
   machine allows). After the sale it queues the customer's welcome email (:mod:`.aftersale`; DRY_RUN aware, every
-  send gate applies) and alerts the owner once the transaction commits. Replays are no-ops.
+  send gate applies) and alerts the owner once the transaction commits. Replays are no-ops. Renewals, failed
+  renewals, cancellations, refunds and chargebacks go to :mod:`.billing`.
 """
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ from ..models import BusinessLead, ConversionEvent, ConversionKind, OutreachStat
 from ..settings import Settings
 from ..states import InvalidTransition, LeadState, ReasonCode, transition
 from .aftersale import queue_welcome
+from .billing import BILLING_EVENTS, apply_billing_event
 from .errors import ChannelError, ConfigError, WebhookAuthError
 from .orchestrator import latest_preview
 from .templates import preview_url_for
@@ -58,7 +60,8 @@ class CheckoutResult:
 
 @dataclass(frozen=True, slots=True)
 class PaymentResult:
-    """``status`` is paid | duplicate | ignored | awaiting_payment | unmatched | test_payment. ``review`` lists what
+    """``status`` is paid | duplicate | ignored | awaiting_payment | unmatched | test_payment, or a billing status
+    after the sale (:class:`.billing.BillingResult`: renewal, refunded, dispute, ...). ``review`` lists what
     did not match the order (a paid result with problems: the owner is alerted to check it before building)."""
 
     status: str
@@ -66,6 +69,8 @@ class PaymentResult:
     lead_id: str | None = None
     lead_moved: bool = False
     review: tuple[str, ...] = ()
+    #: A billing event (wse.app.outreach.billing) that refunded a payment in full or lost it to a chargeback.
+    full_refund: bool = False
 
 
 def client_reference(lead: BusinessLead) -> str:
@@ -169,6 +174,10 @@ async def create_checkout(session: AsyncSession, lead: BusinessLead, settings: S
         ("client_reference_id", reference),
         ("metadata[lead_id]", lead.id),
         ("metadata[offer]", offer),
+        # The same tags on the payment (one-time) or subscription (monthly), so a later refund, renewal, failed
+        # renewal, cancellation or chargeback names its business (wse.app.outreach.billing).
+        (f"{'subscription_data' if checkout_mode == 'subscription' else 'payment_intent_data'}[metadata][lead_id]",
+         lead.id),
         *items,
     ]
     body = urlencode(params)
@@ -265,6 +274,10 @@ async def handle_stripe_event(session: AsyncSession, raw_body: bytes | str, sign
         raise ValueError("Stripe webhook body is not JSON") from None
     if not isinstance(event, dict) or not isinstance(event.get("id"), str):
         raise ValueError("Stripe webhook body is not an event")
+    if event.get("type") in BILLING_EVENTS:
+        billed = await apply_billing_event(session, event, settings)
+        return PaymentResult(status=billed.status, event_id=billed.event_id, lead_id=billed.lead_id,
+                             full_refund=billed.full_refund)
     return await apply_payment_event(session, event, settings)
 
 
@@ -298,6 +311,12 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
     payload: dict[str, Any] = {"type": event_type, "session_id": obj.get("id"), "amount_total": obj.get("amount_total"),
                                "currency": obj.get("currency"), "livemode": livemode,
                                "payment_status": obj.get("payment_status"), "offer": _metadata(obj).get("offer")}
+    # Stripe's ids for this customer: billing events after the sale are matched to the lead through them.
+    for key in ("payment_intent", "subscription", "customer"):
+        value = obj.get(key)
+        value = value.get("id") if isinstance(value, dict) else value
+        if isinstance(value, str) and value:
+            payload[key] = value
     if review:
         payload["review"] = review
     # A test payment is kept off the business: any PAYMENT event on a lead stops its pitches and counts it as a
