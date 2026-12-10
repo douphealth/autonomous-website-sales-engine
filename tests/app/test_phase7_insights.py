@@ -790,7 +790,9 @@ async def test_revenue_from_fixture_stripe_payloads(api: Running, world: World) 
     body = await api.get("/api/revenue")
     assert {k: v for k, v in body.items() if k != "items"} == {
         "total_cents": 49900, "currency": "USD", "paid_count": 2, "checkouts_started": 2, "test_total_cents": 0,
-        "test_paid_count": 1, "test_checkouts_started": 0}
+        "test_paid_count": 1, "test_checkouts_started": 0,
+        "gross_cents": 49900, "refunded_cents": 0, "chargeback_cents": 0, "renewal_count": 0, "renewal_cents": 0,
+        "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0}
     items = body["items"]
     assert [(i["amount_cents"], i["currency"], i["test_mode"], i["lead_name"]) for i in items] == [
         (1000, "EUR", True, None), (None, "USD", False, None), (49900, "USD", False, "Example Plumbing 1")]
@@ -800,9 +802,57 @@ async def test_revenue_from_fixture_stripe_payloads(api: Running, world: World) 
 
 
 async def test_revenue_on_an_empty_database(api: Running) -> None:
-    assert await api.get("/api/revenue") == {"total_cents": 0, "currency": "USD", "paid_count": 0,
-                                             "checkouts_started": 0, "test_total_cents": 0, "test_paid_count": 0,
-                                             "test_checkouts_started": 0, "items": []}
+    assert await api.get("/api/revenue") == {
+        "total_cents": 0, "currency": "USD", "paid_count": 0, "checkouts_started": 0, "test_total_cents": 0,
+        "test_paid_count": 0, "test_checkouts_started": 0,
+        "gross_cents": 0, "refunded_cents": 0, "chargeback_cents": 0, "renewal_count": 0, "renewal_cents": 0,
+        "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0, "items": []}
+
+
+async def test_billing_after_the_sale_reaches_the_dashboard(api: Running, settings: Settings,
+                                                            session_factory: async_sessionmaker[AsyncSession]) -> None:
+    """Regression: the API's response models listed only the older fields and activity kinds, so monthly recurring
+    revenue, refunds and renewals never reached the dashboard, and the first billing event made /api/activity fail
+    response validation (HTTP 500)."""
+    async with session_factory() as session:
+        campaign = make_campaign()
+        session.add(campaign)
+        await session.flush()
+        lead = make_lead(campaign, 1, state=LeadState.CLOSED)
+        session.add(lead)
+        await session.flush()
+        base = {"livemode": True, "currency": "usd"}
+        session.add_all([
+            ConversionEvent(lead_id=lead.id, campaign_id=campaign.id, kind=ConversionKind.PAYMENT, source="stripe",
+                            external_id="stripe:evt_sale", payload={**base, "amount_total": 104800, "offer": "growth",
+                                                                    "subscription": "sub_1"}),
+            ConversionEvent(lead_id=lead.id, campaign_id=campaign.id, kind=ConversionKind.RENEWAL, source="stripe",
+                            external_id="stripe:evt_renew", payload={**base, "amount_total": 4900,
+                                                                     "subscription": "sub_1"}),
+            ConversionEvent(lead_id=lead.id, campaign_id=campaign.id, kind=ConversionKind.RENEWAL_FAILED,
+                            source="stripe", external_id="stripe:evt_fail", payload={**base, "amount_total": 4900}),
+            ConversionEvent(lead_id=lead.id, campaign_id=campaign.id, kind=ConversionKind.REFUND, source="stripe",
+                            external_id="stripe:evt_refund", payload={**base, "charge": "ch_1",
+                                                                      "amount_refunded": 900, "full": False}),
+            ConversionEvent(lead_id=lead.id, campaign_id=campaign.id, kind=ConversionKind.DISPUTE, source="stripe",
+                            external_id="stripe:evt_dispute", payload={**base, "dispute": "dp_1", "amount": 4900,
+                                                                       "status": "needs_response", "closed": False}),
+        ])
+        await session.commit()
+    body = await api.get("/api/revenue")
+    assert {k: body[k] for k in ("total_cents", "gross_cents", "refunded_cents", "renewal_count", "renewal_cents",
+                                 "active_subscriptions", "mrr_cents")} == {
+        "total_cents": 104800 + 4900 - 900, "gross_cents": 104800 + 4900, "refunded_cents": 900, "renewal_count": 1,
+        "renewal_cents": 4900, "active_subscriptions": 1, "mrr_cents": 4900}
+    kinds = {item["kind"] for item in (await api.get("/api/activity"))["items"]}
+    assert {"payment", "renewal", "renewal_failed", "refund", "chargeback"} <= kinds
+    async with session_factory() as session:
+        session.add(ConversionEvent(lead_id=lead.id, campaign_id=campaign.id, kind=ConversionKind.SUBSCRIPTION_ENDED,
+                                    source="stripe", external_id="stripe:evt_end",
+                                    payload={"livemode": True, "subscription": "sub_1"}))
+        await session.commit()
+    assert "subscription_ended" in {item["kind"] for item in (await api.get("/api/activity"))["items"]}
+    assert (await api.get("/api/revenue"))["mrr_cents"] == 0
 
 
 def test_payload_parsing_helpers() -> None:
@@ -869,7 +919,9 @@ async def test_stripe_test_mode_payments_are_not_counted_as_revenue(
     revenue = await api.get("/api/revenue")
     assert {k: v for k, v in revenue.items() if k != "items"} == {
         "total_cents": 79800, "currency": "USD", "paid_count": 2, "checkouts_started": 2,
-        "test_total_cents": 51000, "test_paid_count": 3, "test_checkouts_started": 1}
+        "test_total_cents": 51000, "test_paid_count": 3, "test_checkouts_started": 1,
+        "gross_cents": 79800, "refunded_cents": 0, "chargeback_cents": 0, "renewal_count": 0,
+        "renewal_cents": 0, "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0}
     assert [(i["amount_cents"], i["test_mode"], i["lead_name"]) for i in revenue["items"]] == [
         (100, True, "Example Plumbing 3"), (1000, True, None), (49900, True, "Example Plumbing 2"),
         (49900, False, "Example Plumbing 1"), (29900, False, "Example Plumbing 3")]
@@ -913,7 +965,9 @@ async def test_only_test_mode_payments_leave_revenue_at_zero(
     revenue = await api.get("/api/revenue")
     assert {k: v for k, v in revenue.items() if k != "items"} == {
         "total_cents": 0, "currency": "EUR", "paid_count": 0, "checkouts_started": 2, "test_total_cents": 51000,
-        "test_paid_count": 3, "test_checkouts_started": 1}
+        "test_paid_count": 3, "test_checkouts_started": 1,
+        "gross_cents": 0, "refunded_cents": 0, "chargeback_cents": 0, "renewal_count": 0,
+        "renewal_cents": 0, "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0}
     assert len(revenue["items"]) == 3 and all(i["test_mode"] for i in revenue["items"])
     totals = (await api.get("/api/overview"))["totals"]
     assert (totals["revenue_cents"], totals["currency"], totals["test_payments"]) == (0, "EUR", 3)

@@ -25,7 +25,9 @@ router = APIRouter(prefix="/api", dependencies=[Depends(require_api)], tags=["in
 Limit = Annotated[int, Query(ge=1, le=queries.MAX_PAGE)]
 Offset = Annotated[int, Query(ge=0)]
 ActivityKind = Literal["campaign_started", "campaign_completed", "campaign_failed", "lead_qualified", "preview_built",
-                       "email_sent", "email_sent_dry_run", "reply", "payment", "opt_out", "call_outcome", "autopilot"]
+                       "email_sent", "email_sent_dry_run", "reply", "payment", "opt_out", "call_outcome", "autopilot",
+                       # Stripe billing after the sale (wse.app.outreach.billing).
+                       "renewal", "renewal_failed", "subscription_ended", "refund", "chargeback"]
 AttentionKind = Literal["reply", "new_customer", "approval", "call", "delivery_unknown", "campaign_failed", "setup"]
 AttentionAction = Literal["open_lead", "open_campaign", "approve", "open_calls", "resolve_message", "open_setup",
                           "mark_delivered"]
@@ -185,9 +187,21 @@ class RevenueItem(BaseModel):
 
 
 class RevenueOut(BaseModel):
-    #: Sum of the real payments in ``currency`` (payments in another currency are listed but not added; Stripe
-    #: test-mode payments are listed with ``test_mode`` but only counted in the ``test_*`` fields).
+    #: Net real money in ``currency``: payments and renewals less refunds and lost chargebacks (payments in another
+    #: currency are listed but not added; Stripe test-mode payments are listed with ``test_mode`` but only counted in
+    #: the ``test_*`` fields).
     total_cents: int
+    #: Payments and renewals before refunds and chargebacks.
+    gross_cents: int = 0
+    refunded_cents: int = 0
+    chargeback_cents: int = 0
+    renewal_count: int = 0
+    renewal_cents: int = 0
+    #: Monthly plans Stripe has not reported as ended, and their monthly recurring revenue.
+    active_subscriptions: int = 0
+    mrr_cents: int = 0
+    #: Customers whose real money all went back (refunded in full or lost to chargebacks).
+    refunded_customers: int = 0
     currency: str
     #: Real payments (test-mode payments excluded).
     paid_count: int
