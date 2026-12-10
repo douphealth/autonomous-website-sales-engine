@@ -25,6 +25,8 @@ const FEED_ICON = {
   lead_qualified: ['search', 'accent'], preview_built: ['browser', 'accent'], email_sent: ['send', 'good'],
   email_sent_dry_run: ['mail', ''], reply: ['reply', 'good'], payment: ['dollar', 'good'], opt_out: ['x', 'bad'],
   call_outcome: ['phone', ''], autopilot: ['bolt', 'accent'],
+  renewal: ['dollar', 'good'], renewal_failed: ['alert', 'bad'], subscription_ended: ['x', ''], refund: ['wallet', 'bad'],
+  chargeback: ['alert', 'bad'],
 };
 
 export class OverviewView {
