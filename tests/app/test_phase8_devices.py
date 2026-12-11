@@ -815,7 +815,7 @@ def test_migration_upgrades_and_downgrades_on_sqlite(migrated_db: tuple[Config, 
         assert {u["name"] for u in insp.get_unique_constraints("devices")} == {"uq_devices_token_hash"}
         assert {u["name"] for u in insp.get_unique_constraints("pairing_codes")} == {"uq_pairing_codes_code_hash"}
         with engine.connect() as conn:
-            assert conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar() == "0003"
+            assert conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar() == "0004"
         command.downgrade(cfg, "0002")
         insp = sa.inspect(engine)
         assert not {"devices", "pairing_codes"} & set(insp.get_table_names())
