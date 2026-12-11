@@ -49,13 +49,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import ipaddress
 import json
 import os
 import re
 import sys
+import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -211,16 +213,38 @@ def publish_problem(export: PreviewExport, hostname: str | None) -> str | None:
     return None
 
 
+def content_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
 def kv_entries(previews: Sequence[PreviewExport]) -> list[dict[str, Any]]:
-    """KV bulk-write items: key ``<slug>/<path>``, the file as a UTF-8 string, small metadata."""
+    """KV bulk-write items: key ``<slug>/<path>``, the file as a UTF-8 string, small metadata (its version and
+    content hash, so a later deploy can skip a file Cloudflare already holds: :func:`changed_entries`)."""
     out: list[dict[str, Any]] = []
     for p in previews:
         for path, content in sorted(p.files.items()):
             key = f"{p.slug}/{path.lstrip('/')}"
             if len(key.encode("utf-8")) > MAX_KEY_BYTES:
                 raise ValueError("a preview key exceeds the 512-byte KV key limit")
-            out.append({"key": key, "value": content, "metadata": {"version": p.version},
+            out.append({"key": key, "value": content,
+                        "metadata": {"version": p.version, "sha256": content_hash(content)},
                         "expiration_ttl": PREVIEW_TTL_S})
+    return out
+
+
+def changed_entries(entries: Sequence[dict[str, Any]], stored: dict[str, tuple[str | None, int | None]], *,
+                    now: float | None = None) -> list[dict[str, Any]]:
+    """The entries Cloudflare does not hold yet: a key whose stored hash matches is skipped while it has more than
+    half its lifetime left (a rewrite is what renews the 60-day expiry). Free plans allow 1,000 KV writes a day,
+    and a deploy used to rewrite every file of every preview."""
+    renew_before = (time.time() if now is None else now) + PREVIEW_TTL_S / 2
+    out: list[dict[str, Any]] = []
+    for entry in entries:
+        sha, expires = stored.get(str(entry["key"]), (None, None))
+        if sha is not None and sha == entry["metadata"].get("sha256") and expires is not None \
+                and expires > renew_before:
+            continue
+        out.append(entry)
     return out
 
 
@@ -241,16 +265,46 @@ def chunk_entries(entries: Sequence[dict[str, Any]], *, max_keys: int = MAX_BULK
     return chunks
 
 
+CALL_RETRIES = 3
+
+
+def _retry_after(resp: httpx.Response, attempt: int) -> float:
+    """Cloudflare's Retry-After (seconds, capped at 30), else 1, 2, 4 s."""
+    try:
+        return max(0.0, min(30.0, float(resp.headers.get("retry-after", ""))))
+    except ValueError:
+        return min(30.0, 2.0 ** (attempt - 1))
+
+
 class CloudflareClient:
     """Thin async wrapper over the Cloudflare v4 REST API (injectable ``httpx.AsyncClient``)."""
 
-    def __init__(self, http: httpx.AsyncClient, *, token: str, account_id: str, base_url: str = API_BASE) -> None:
+    def __init__(self, http: httpx.AsyncClient, *, token: str, account_id: str, base_url: str = API_BASE,
+                 retries: int = CALL_RETRIES, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
         self._http = http
         self._headers = {"Authorization": f"Bearer {token}"}
         self._account = f"{base_url}/accounts/{account_id}"
+        self._retries = retries
+        self._sleep = sleep
 
-    async def _call(self, method: str, path: str, **kw: Any) -> dict[str, Any]:
-        resp = await self._http.request(method, self._account + path, headers=self._headers, **kw)
+    async def _call(self, method: str, path: str, *, retry: bool = True, **kw: Any) -> dict[str, Any]:
+        """One API call. Rate limits (429), server errors and lost connections are retried with backoff when
+        ``retry`` (every call here but creating a namespace is safe to repeat: writes overwrite, deletes and settings
+        are idempotent)."""
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                resp = await self._http.request(method, self._account + path, headers=self._headers, **kw)
+            except httpx.TransportError:
+                if not retry or attempt > self._retries:
+                    raise
+                await self._sleep(min(30.0, 2.0 ** (attempt - 1)))
+                continue
+            if retry and attempt <= self._retries and (resp.status_code == 429 or resp.status_code >= 500):
+                await self._sleep(_retry_after(resp, attempt))
+                continue
+            break
         try:
             data = resp.json()
         except ValueError:
@@ -277,7 +331,8 @@ class CloudflareClient:
             page += 1
 
     async def create_namespace(self, title: str) -> str:
-        data = await self._call("POST", "/storage/kv/namespaces", json={"title": title})
+        # Not retried: a lost answer may mean it was created, and a second create would fail on the title.
+        data = await self._call("POST", "/storage/kv/namespaces", json={"title": title}, retry=False)
         return str(data["result"]["id"])
 
     async def ensure_namespace(self, title: str) -> tuple[str, bool]:
@@ -298,7 +353,11 @@ class CloudflareClient:
         return written
 
     async def list_keys(self, namespace_id: str) -> list[str]:
-        keys: list[str] = []
+        return list(await self.key_states(namespace_id))
+
+    async def key_states(self, namespace_id: str) -> dict[str, tuple[str | None, int | None]]:
+        """Every key with its stored content hash and expiry (unix seconds), from the key listing's metadata."""
+        keys: dict[str, tuple[str | None, int | None]] = {}
         cursor: str | None = None
         while True:
             params: dict[str, Any] = {"limit": 1000}
@@ -306,7 +365,12 @@ class CloudflareClient:
                 params["cursor"] = cursor
             data = await self._call("GET", f"/storage/kv/namespaces/{namespace_id}/keys", params=params)
             result = data.get("result") or []
-            keys += [str(k["name"]) for k in result if isinstance(k, dict) and "name" in k]
+            for k in result:
+                if isinstance(k, dict) and "name" in k:
+                    meta = k.get("metadata") if isinstance(k.get("metadata"), dict) else {}
+                    sha = meta.get("sha256") if isinstance(meta.get("sha256"), str) else None
+                    expires = k.get("expiration") if isinstance(k.get("expiration"), int) else None
+                    keys[str(k["name"])] = (sha, expires)
             cursor = (data.get("result_info") or {}).get("cursor") or None
             if not cursor or not result:
                 return keys
@@ -438,7 +502,10 @@ async def deploy(session_factory: async_sessionmaker[AsyncSession], settings: Se
                               account_id=settings.cloudflare_account_id)
         namespace_id, created = await cf.ensure_namespace(opts.namespace_title)
         summary["namespace_created"] = created
-        summary["written"] = await cf.bulk_write(namespace_id, entries) if entries else 0
+        stored = await cf.key_states(namespace_id) if (entries or opts.prune) else {}
+        to_write = changed_entries(entries, stored)
+        summary["unchanged"] = len(entries) - len(to_write)
+        summary["written"] = await cf.bulk_write(namespace_id, to_write) if to_write else 0
         await cf.upload_worker(opts.script_name, source, namespace_id, compatibility_date=opts.compatibility_date)
         if opts.workers_dev:
             await cf.enable_workers_dev(opts.script_name)
@@ -450,8 +517,7 @@ async def deploy(session_factory: async_sessionmaker[AsyncSession], settings: Se
             # With --slug, only those slugs' keys: a named preview that may no longer be published (suppressed,
             # disqualified) is taken down. Regression: --slug skipped pruning entirely.
             prefixes = tuple(f"{slug}/" for slug in opts.slugs)
-            stale = [k for k in await cf.list_keys(namespace_id)
-                     if k not in wanted and (not prefixes or k.startswith(prefixes))]
+            stale = [k for k in stored if k not in wanted and (not prefixes or k.startswith(prefixes))]
             summary["pruned"] = await cf.bulk_delete(namespace_id, stale) if stale else 0
     finally:
         if own:
