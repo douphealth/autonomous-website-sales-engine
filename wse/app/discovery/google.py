@@ -43,6 +43,7 @@ from typing import Any
 
 import httpx
 
+from .. import spend
 from ..settings import Settings
 from ..taxonomy import ProfessionSources
 from .base import (
@@ -222,16 +223,30 @@ class GooglePlacesAdapter:
                         return await client.post(SEARCH_URL, json=dict(body), headers=headers,
                                                  timeout=settings.http_timeout_s)
 
+                    try:  # reserved before sending (wse.app.spend); billed once, on HTTP 200
+                        reservation = await spend.reserve(SOURCE, "discovery", COST_PER_REQUEST_USD)
+                    except spend.BudgetExceeded as exc:
+                        raise SourceUnavailable(str(exc)) from None
                     try:
                         response, attempts = await send_with_retry(
                             send, attempts=settings.max_retries + 1, backoff_base_s=settings.backoff_base_s,
                             sleep=self._sleep, what="Google Places Text Search")
                     except SourceUnavailable as exc:  # retries used up: they were still sent
                         run.sent += exc.requests
+                        if reservation is not None:
+                            await reservation.unknown()
+                        raise
+                    except BaseException:
+                        if reservation is not None:
+                            await reservation.unknown()
                         raise
                 run.sent += attempts
                 if response.status_code != 200:
+                    if reservation is not None:
+                        await (reservation.release() if response.status_code < 500 else reservation.unknown())
                     raise SourceUnavailable(f"Google Places HTTP {response.status_code}")
+                if reservation is not None:
+                    await reservation.settle(COST_PER_REQUEST_USD)
                 run.billed += 1
                 try:
                     data = response.json()

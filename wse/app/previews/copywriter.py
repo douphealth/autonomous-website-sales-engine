@@ -36,6 +36,7 @@ from typing import Any
 
 import httpx
 
+from .. import spend
 from ..professions import Profession
 from ..settings import Settings
 from .claims import LIMITS, MAX_FAQS, validate_copy
@@ -57,6 +58,9 @@ OPENAI_URL = "https://api.openai.com/v1/responses"
 DEFAULT_OPENAI_MODEL = "gpt-6.2-astra"
 MAX_OUTPUT_TOKENS = 8000
 LLM_TIMEOUT_S = 90.0
+#: Reserved per AI copywriting call before it is made (wse.app.spend) and kept as its cost: a ceiling for one
+#: call of up to MAX_OUTPUT_TOKENS output tokens, so the daily caps are never under-counted.
+LLM_CALL_RESERVE_USD = 0.25
 
 #: Strict JSON schema shared by both providers (objects closed, every property required).
 COPY_SCHEMA: dict[str, Any] = {
@@ -160,6 +164,11 @@ async def generate_copy(facts: PreviewFacts, profession: Profession, settings: S
         return deterministic_copy(facts)
     model = model_for(provider, settings)
     catalog = service_catalog(profession)
+    try:
+        reservation = await spend.reserve(provider, "copywriting", LLM_CALL_RESERVE_USD)
+    except spend.BudgetExceeded as exc:
+        log.info("copywriter %s skipped: %s", provider, exc)
+        return deterministic_copy(facts, rejected=(f"{provider}: today's paid budget is spent",))
     own_client = client is None
     http = client or httpx.AsyncClient(timeout=max(settings.http_timeout_s, LLM_TIMEOUT_S))
     try:
@@ -182,6 +191,8 @@ async def generate_copy(facts: PreviewFacts, profession: Profession, settings: S
     finally:
         if own_client:
             await http.aclose()
+        if reservation is not None:  # a call that reached the provider may be billed: keep the reserved amount
+            await reservation.settle()
     problems = validate_copy(copy, facts, catalog)
     if problems:
         log.info("copywriter %s output rejected (%d problems)", provider, len(problems))

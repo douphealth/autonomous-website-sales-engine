@@ -137,8 +137,8 @@ GROUPS: tuple[SettingGroup, ...] = (
                                    "The mailbox password or an app password from your mail provider."),
                  )),
     SettingGroup("leads", "Finding better leads",
-                 "A web-search key lets the engine confirm that a business really has no website. Without one, most "
-                 "businesses cannot be confirmed and are skipped, so you get far fewer leads.", (
+                 "Optional. Without a web-search key the engine checks businesses with its free checks, and pitches "
+                 "only say a preview was built. A key adds a search, so a pitch can also say no website was found.", (
                      _secret_field("BRAVE_API_KEY", "Brave Search API key",
                                    "From brave.com/search/api: sign up and create a key. Brave bills searches "
                                    "beyond any free allowance; see their pricing.", "BSA...", ("better_leads",)),
@@ -872,10 +872,10 @@ def build_setup(settings: Settings, blockers: list[str], *, autopilot_enabled: b
     search = bool(s.brave_api_key or s.serper_api_key)
     unused = bool(search and autopilot_enabled and paid_budget_usd is not None and paid_budget_usd <= 0)
     add("better_leads", "Improve lead quality", "warning" if unused else "done" if search else "optional",
-        "A web-search key confirms that a business really has no website. Without one, most businesses cannot be "
-        "confirmed as having no website and are skipped, so you get far fewer leads."
-        + (" Autopilot does not use your key while its daily budget for paid lookups is $0, so its campaigns "
-           "confirm few businesses: set a small daily budget on the Autopilot page." if unused else ""),
+        "Optional. Without a web-search key, businesses are checked with the free checks (the engine's own web "
+        "index and the websites it guesses) and leads found that way are marked for your review; pitches only say "
+        "a preview was built. A key adds a web search, so a pitch can also say no website was found."
+        + (" Autopilot does not use your key while its daily budget for paid lookups is $0." if unused else ""),
         "Get a Brave Search API key (or a Serper key) and paste it below. Autopilot only uses paid lookups within "
         "the daily budget you set on the Autopilot page.",
         ("BRAVE_API_KEY", "SERPER_API_KEY"))

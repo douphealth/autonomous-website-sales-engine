@@ -37,6 +37,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from wse.app import spend
 from wse.app.queue import backoff_delay
 from wse.app.settings import Settings
 from wse.text import host_of, is_directory, is_social
@@ -139,6 +140,11 @@ class _HttpSearch:
             for attempt in range(1, self.max_retries + 2):
                 response.attempts = attempt
                 response.error, response.status = "", 0
+                try:  # every attempt may be billed, so each reserves its cost first (wse.app.spend)
+                    reservation = await spend.reserve(self.name, "search", self.cost_per_call_usd)
+                except spend.BudgetExceeded:
+                    response.error = "budget_exhausted"
+                    break
                 try:
                     async with self._sem:
                         reply = await self._client.send(self._build(query))
@@ -149,14 +155,22 @@ class _HttpSearch:
                         except ValueError:
                             response.error = "bad_response"
                         response.cost_usd = self.cost_per_call_usd
+                        if reservation is not None:
+                            await reservation.settle(self.cost_per_call_usd)
                         break
+                    if reservation is not None:  # an error answer: 4xx are not billed, 5xx may be
+                        await (reservation.release() if reply.status_code < 500 else reservation.unknown())
                     if reply.status_code in (401, 402, 403):
                         response.error = "unauthorized"  # bad key or no credit: retrying will not help
                         break
                 except httpx.TimeoutException:
                     response.error = "timeout"
+                    if reservation is not None:
+                        await reservation.unknown()
                 except httpx.HTTPError:
                     response.error = "network_error"
+                    if reservation is not None:
+                        await reservation.unknown()
                 if not response.transient or attempt > self.max_retries:
                     break
                 await self._sleep(backoff_delay(attempt, self.backoff_base_s, cap_s=30.0, rng=self._rng))

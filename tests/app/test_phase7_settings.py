@@ -418,7 +418,7 @@ async def test_setup_checklist(settings: Settings, session_factory: async_sessio
         assert items["business"]["title"] == "Tell us about your business"
         assert items["engine_online"]["status"] == "warning" and "localhost" in items["engine_online"]["why"]
         assert items["email"]["status"] == "todo" and items["payments"]["status"] == "todo"
-        assert "cannot be confirmed as having no website" in items["better_leads"]["why"]
+        assert "free checks" in items["better_leads"]["why"]
         assert items["alerts"]["status"] == "optional" and "ntfy" in items["alerts"]["how"]
         assert items["autopilot"]["status"] == "todo" and items["go_live"]["status"] == "todo"
         assert doc["live_ready"] is False and doc["live_blockers"]
