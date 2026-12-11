@@ -35,6 +35,7 @@ from typing import Any, Literal
 import httpx
 
 from ...sales.outreach import QUOTE_START, STOP
+from .. import spend
 from ..settings import Settings
 
 log = logging.getLogger("wse.app.outreach")
@@ -176,6 +177,10 @@ def parse_label(raw: str) -> ReplyIntent | None:
         return None
 
 
+# Ceiling reserved per classification (max_tokens 1024 on the configured model), settled at this amount.
+LLM_CLASSIFY_RESERVE_USD = 0.02
+
+
 async def _ask_llm(provider: str, key: str, model: str, text: str, http: httpx.AsyncClient, limit_s: float) -> str:
     user = f"<reply>\n{text[:MAX_REPLY_CHARS]}\n</reply>\nLabel:"
     if provider == "anthropic":
@@ -216,6 +221,12 @@ async def classify_reply_detailed(text: str, settings: Settings, *, subject: str
     if not own:
         return Classification(rules, "rules", needs_review=ambiguous)
     provider, key, model = target
+    try:  # a paid call: reserve its cost first (wse.app.spend); a spent budget means the rules decide
+        reservation = await spend.reserve(provider, "reply_intent", LLM_CLASSIFY_RESERVE_USD)
+    except spend.BudgetExceeded:
+        log.info("reply classifier used the rules: today's paid budget is spent")
+        return Classification(rules, "rules", needs_review=ambiguous)
+    failure: BaseException | None = None
     try:
         if http is not None:
             raw = await _ask_llm(provider, key, model, own, http, settings.http_timeout_s)
@@ -223,8 +234,15 @@ async def classify_reply_detailed(text: str, settings: Settings, *, subject: str
             async with httpx.AsyncClient() as client:
                 raw = await _ask_llm(provider, key, model, own, client, settings.http_timeout_s)
     except (httpx.HTTPError, ValueError) as exc:
+        failure = exc if isinstance(exc, httpx.HTTPError) else None  # a bad answer was still billed
         log.warning("reply classifier fell back to rules (%s %s)", provider, type(exc).__name__)
         return Classification(rules, "rules", needs_review=ambiguous)
+    except BaseException as exc:  # cancelled mid-call: it may have reached the provider
+        failure = exc
+        raise
+    finally:
+        if reservation is not None:
+            await reservation.finish_after(failure)
     label = parse_label(raw)
     if label is None:
         log.warning("reply classifier returned an invalid label (%s); using rules", provider)

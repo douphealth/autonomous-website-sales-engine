@@ -23,8 +23,9 @@ import logging
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
+import httpx
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -101,6 +102,23 @@ class Reservation:
         """No answer (timeout, lost connection): keep the reserved amount counted."""
         await self._finish("unknown", self.amount_usd)
 
+    async def finish_after(self, failure: BaseException | None) -> None:
+        """Close the reservation after the call: settled when it succeeded, released when the request certainly
+        never left this machine (:data:`NOT_SENT_ERRORS`), otherwise (timeout, cancelled, lost answer) unknown."""
+        if failure is None:
+            await self.settle()
+        elif isinstance(failure, NOT_SENT_ERRORS):
+            await self.release()
+        else:
+            await self.unknown()
+
+
+# Errors raised before a request reached the provider, so it cannot have been billed (as in outreach.channels).
+NOT_SENT_ERRORS: tuple[type[httpx.HTTPError], ...] = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
+                                                      httpx.UnsupportedProtocol, httpx.ProxyError)
+# A reservation still open after this long belongs to a call that crashed or was killed before it settled.
+STALE_RESERVATION = timedelta(minutes=15)
+
 
 def _lock_key(day: str) -> int:
     return int.from_bytes(hashlib.sha256(f"wse-spend:{day}".encode()).digest()[:8], "big", signed=True)
@@ -146,6 +164,22 @@ async def reserve(provider: str, purpose: str, amount_usd: float, *, now: dateti
         return Reservation(scope, entry.id, round(amount_usd, 6))
 
 
+async def sweep_stale_reservations(session_factory: async_sessionmaker[AsyncSession], *,
+                                   now: datetime | None = None) -> int:
+    """Mark reservations left open by a crashed or killed call as ``unknown`` (the amount stays counted, so caps
+    stay safe, and reports no longer show them as in flight). Returns how many were closed."""
+    now = now or utcnow()
+    async with session_factory() as session:
+        result = await session.execute(update(SpendEntry).where(
+            SpendEntry.status == "reserved", SpendEntry.created_at < now - STALE_RESERVATION).values(
+            status="unknown", settled_at=now))
+        await session.commit()
+    closed = int(getattr(result, "rowcount", 0) or 0)
+    if closed:
+        log.warning("spend ledger: %d reservation(s) never settled; kept counted as unknown", closed)
+    return closed
+
+
 async def spent_today(session: AsyncSession, *, now: datetime | None = None, autopilot_only: bool = False) -> float:
     """Today's counted spend (reserved, settled and unknown) from the ledger."""
     return round(await _sum(session, day_of(now or utcnow()), autopilot_only=autopilot_only), 4)
@@ -158,5 +192,6 @@ async def by_provider(session: AsyncSession, *, days: Iterable[str]) -> dict[str
     return {str(p): round(float(v or 0.0), 4) for p, v in rows}
 
 
-__all__ = ["COUNTED", "BudgetExceeded", "Reservation", "SpendScope", "by_provider", "current_scope", "day_of",
-           "reserve", "spend_scope", "spent_today"]
+__all__ = ["COUNTED", "NOT_SENT_ERRORS", "STALE_RESERVATION", "BudgetExceeded", "Reservation", "SpendScope",
+           "by_provider", "current_scope", "day_of", "reserve", "spend_scope", "spent_today",
+           "sweep_stale_reservations"]

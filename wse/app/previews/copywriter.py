@@ -171,6 +171,7 @@ async def generate_copy(facts: PreviewFacts, profession: Profession, settings: S
         return deterministic_copy(facts, rejected=(f"{provider}: today's paid budget is spent",))
     own_client = client is None
     http = client or httpx.AsyncClient(timeout=max(settings.http_timeout_s, LLM_TIMEOUT_S))
+    failure: BaseException | None = None  # how the call ended, for the reservation
     try:
         user = build_user_message(facts, catalog)
         if provider == "anthropic":
@@ -182,17 +183,21 @@ async def generate_copy(facts: PreviewFacts, profession: Profession, settings: S
         log.info("copywriter %s fell back to template: %s", provider, exc)
         return deterministic_copy(facts, rejected=(f"{provider}: {exc}",))
     except httpx.HTTPError as exc:
+        failure = exc
         log.info("copywriter %s fell back to template: %s", provider, type(exc).__name__)
         return deterministic_copy(facts, rejected=(f"{provider}: {type(exc).__name__}",))
     except (TypeError, ValueError, KeyError, AttributeError, IndexError) as exc:
         # A response shape nobody anticipated (proxy, gateway, API change): never fail the build over it.
         log.info("copywriter %s fell back to template: unexpected response (%s)", provider, type(exc).__name__)
         return deterministic_copy(facts, rejected=(f"{provider}: unexpected response ({type(exc).__name__})",))
+    except BaseException as exc:  # cancelled mid-call: it may have reached the provider
+        failure = exc
+        raise
     finally:
         if own_client:
             await http.aclose()
-        if reservation is not None:  # a call that reached the provider may be billed: keep the reserved amount
-            await reservation.settle()
+        if reservation is not None:  # an answer, even a useless one, is billed; a request never sent is not
+            await reservation.finish_after(failure)
     problems = validate_copy(copy, facts, catalog)
     if problems:
         log.info("copywriter %s output rejected (%d problems)", provider, len(problems))
