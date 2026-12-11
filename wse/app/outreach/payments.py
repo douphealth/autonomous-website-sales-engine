@@ -47,6 +47,9 @@ STRIPE_API = "https://api.stripe.com"
 #: The offer the claim page quotes and its checkout sells (``wse.config`` ``pricing.offers``).
 DEFAULT_OFFER = "starter"
 PAID_EVENTS = frozenset({"checkout.session.completed", "checkout.session.async_payment_succeeded"})
+#: A bank payment (ACH, SEPA, ...) that was started at checkout and then failed: nothing was paid.
+ASYNC_FAILED = "checkout.session.async_payment_failed"
+PAYMENT_EVENTS = PAID_EVENTS | {ASYNC_FAILED}
 _CLIENT_REFERENCE = re.compile(r"^[A-Za-z0-9_-]{1,200}$")
 
 
@@ -60,7 +63,8 @@ class CheckoutResult:
 
 @dataclass(frozen=True, slots=True)
 class PaymentResult:
-    """``status`` is paid | duplicate | ignored | awaiting_payment | unmatched | test_payment, or a billing status
+    """``status`` is paid | duplicate | ignored | awaiting_payment | payment_failed | already_refunded | unmatched |
+    test_payment, or a billing status
     after the sale (:class:`.billing.BillingResult`: renewal, refunded, dispute, ...). ``review`` lists what
     did not match the order (a paid result with problems: the owner is alerted to check it before building)."""
 
@@ -287,13 +291,11 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
     close the lead, queue the welcome email and alert the owner. ``source`` names where the event came from (the
     self-test passes ``"self_test"`` with a test-mode event). Does not commit."""
     event_id, event_type = str(event["id"]), str(event.get("type") or "")
-    if event_type not in PAID_EVENTS:
+    if event_type not in PAYMENT_EVENTS:
         return PaymentResult(status="ignored", event_id=event_id)
     obj = (event.get("data") or {}).get("object") or {}
     if not isinstance(obj, dict):
         raise ValueError("Stripe event has no data.object")
-    if event_type == "checkout.session.completed" and obj.get("payment_status") not in ("paid", "no_payment_required"):
-        return PaymentResult(status="awaiting_payment", event_id=event_id)  # async methods settle later
     external_id = f"{source}:{event_id}"
     if await session.scalar(select(ConversionEvent.id).where(ConversionEvent.external_id == external_id)) is not None:
         return PaymentResult(status="duplicate", event_id=event_id)
@@ -307,7 +309,21 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
         lead = None  # the order names another business than the reference: held for the owner, never applied
     livemode = bool(event.get("livemode"))
     test_payment = not livemode and lead is not None and lead.source != SELF_TEST_SOURCE
+    unpaid = event_type == "checkout.session.completed" and obj.get("payment_status") not in (
+        "paid", "no_payment_required")
+    if unpaid or event_type == ASYNC_FAILED:
+        # Regression: a bank payment still settling, or one that failed, was dropped without a record: the business
+        # kept getting pitches while paying, and nobody heard that its payment failed.
+        return await _record_unsettled(session, settings, obj, lead, external_id, event_id, event_type, source,
+                                       livemode=livemode, test_payment=test_payment)
     review = [] if lead is None or test_payment else await _review(session, obj, lead)
+    if lead is not None and not test_payment:
+        earlier = await _earlier_payment(session, lead.id)
+        if earlier is not None:
+            # Regression: a second completed checkout for a business that had already paid was recorded as an
+            # ordinary sale; it is usually a duplicate charge to refund.
+            review.append(f"this business had already paid on {earlier:%Y-%m-%d}, so this may be a duplicate charge "
+                          "to refund")
     payload: dict[str, Any] = {"type": event_type, "session_id": obj.get("id"), "amount_total": obj.get("amount_total"),
                                "currency": obj.get("currency"), "livemode": livemode,
                                "payment_status": obj.get("payment_status"), "offer": _metadata(obj).get("offer")}
@@ -348,6 +364,18 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
             f"A Stripe test-mode payment{amount} arrived for {lead.name}. Test payments never close a real business "
             "or email it: use the Self-test page to practise a sale."))
         return PaymentResult(status="test_payment", event_id=event_id, lead_id=lead.id)
+    taken_back = await _claim_earlier_refunds(session, lead, payload.get("payment_intent"))
+    if taken_back:
+        # Regression: Stripe does not deliver events in order; a refund (or lost chargeback) that arrived before its
+        # payment left the sale standing: the business was closed, its welcome email queued and the owner told to
+        # build the website. The money is recorded (it moved), but the sale is not acted on.
+        log.warning("stripe payment arrived after its refund: recorded, lead unchanged")
+        notify_after_commit(session, settings, Alert(
+            "payment", "Payment already refunded",
+            f"{lead.name} paid{_amount_text(obj.get('amount_total'), obj.get('currency'))}, but that payment was "
+            f"already {taken_back}. Nothing was queued for them: don't build their website unless you agree "
+            "otherwise."))
+        return PaymentResult(status="already_refunded", event_id=event_id, lead_id=lead.id, review=tuple(review))
     moved = False
     try:
         moved = await transition(session, lead, LeadState.CLOSED, ReasonCode.PAID, detail={"event": external_id})
@@ -360,6 +388,8 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
     if not isinstance(customer_email, str):
         customer_email = obj.get("customer_email") if isinstance(obj.get("customer_email"), str) else None
     welcome = await queue_welcome(session, lead, settings, customer_email=customer_email)
+    owner_check = (" Before you hand it over, confirm the payer runs this business (call the phone number on its "
+                   "listing): anyone with the preview link can pay.")
     next_step = ("A welcome email is waiting for your approval." if welcome is not None
                  and welcome.status == OutreachStatus.QUEUED else
                  "A welcome email is queued." if welcome is not None else
@@ -369,12 +399,74 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
         notify_after_commit(session, settings, Alert(
             "payment", "Payment needs a check",
             f"{lead.name} paid{amount}, but {'; '.join(review)}. Check it in Stripe before you build their website. "
-            f"{next_step}"))
+            f"{next_step}{owner_check}"))
     else:
         notify_after_commit(session, settings, Alert(
             "payment", "Payment received",
-            f"{lead.name} paid{amount}. {next_step} Build their website, then mark it delivered in the dashboard."))
+            f"{lead.name} paid{amount}. {next_step} Build their website, then mark it delivered in the dashboard."
+            f"{owner_check}"))
     return PaymentResult(status="paid", event_id=event_id, lead_id=lead.id, lead_moved=moved, review=tuple(review))
+
+
+async def _earlier_payment(session: AsyncSession, lead_id: str) -> Any:
+    """When the lead's earliest real payment was recorded, or None."""
+    return await session.scalar(
+        select(ConversionEvent.created_at).where(
+            ConversionEvent.lead_id == lead_id, ConversionEvent.kind == ConversionKind.PAYMENT,
+            ConversionEvent.payload["livemode"].as_boolean().is_not(False))
+        .order_by(ConversionEvent.created_at).limit(1))
+
+
+async def _claim_earlier_refunds(session: AsyncSession, lead: BusinessLead, payment_intent: Any) -> str | None:
+    """Attach refunds and chargebacks recorded for ``payment_intent`` before its payment arrived (unmatched until
+    now) to ``lead``; "refunded in full" / "lost to a chargeback" when that money already went back, else None."""
+    if not isinstance(payment_intent, str) or not payment_intent:
+        return None
+    rows = (await session.scalars(select(ConversionEvent).where(
+        ConversionEvent.kind.in_([ConversionKind.REFUND, ConversionKind.DISPUTE]),
+        ConversionEvent.payload["payment_intent"].as_string() == payment_intent))).all()
+    outcome: str | None = None
+    for row in rows:
+        data = row.payload if isinstance(row.payload, dict) else {}
+        if data.get("test_for_lead"):
+            continue
+        if row.lead_id is None:
+            row.lead_id, row.campaign_id = lead.id, lead.campaign_id
+        if row.kind == ConversionKind.REFUND and data.get("full"):
+            outcome = "refunded in full"
+        elif row.kind == ConversionKind.DISPUTE and data.get("closed") and data.get("status") == "lost":
+            outcome = outcome or "lost to a chargeback"
+    await session.flush()
+    return outcome
+
+
+async def _record_unsettled(session: AsyncSession, settings: Settings, obj: dict[str, Any],
+                            lead: BusinessLead | None, external_id: str, event_id: str, event_type: str, source: str,
+                            *, livemode: bool, test_payment: bool) -> PaymentResult:
+    """A completed checkout whose bank payment is still settling (PAYMENT_PENDING: the business is not pitched
+    again meanwhile) or one that failed (PAYMENT_FAILED: the owner is told)."""
+    failed = event_type == ASYNC_FAILED
+    owner = None if lead is None or test_payment else lead
+    payload: dict[str, Any] = {"type": event_type, "session_id": obj.get("id"), "amount_total": obj.get("amount_total"),
+                               "currency": obj.get("currency"), "livemode": livemode,
+                               "payment_status": obj.get("payment_status"), "offer": _metadata(obj).get("offer")}
+    if test_payment and lead is not None:
+        payload["test_for_lead"] = lead.id
+    try:
+        async with session.begin_nested():
+            session.add(ConversionEvent(
+                lead_id=owner.id if owner else None, campaign_id=owner.campaign_id if owner else None,
+                kind=ConversionKind.PAYMENT_FAILED if failed else ConversionKind.PAYMENT_PENDING, source=source,
+                external_id=external_id, payload=payload))
+    except IntegrityError:
+        return PaymentResult(status="duplicate", event_id=event_id)
+    if failed and owner is not None:
+        notify_after_commit(session, settings, Alert(
+            "payment", "Payment failed",
+            f"{owner.name}'s bank payment{_amount_text(obj.get('amount_total'), obj.get('currency'))} failed, so "
+            "nothing was paid. You may want to contact them to try again."))
+    return PaymentResult(status="payment_failed" if failed else "awaiting_payment", event_id=event_id,
+                         lead_id=owner.id if owner else None)
 
 
 def _amount_text(amount: Any, currency: Any) -> str:

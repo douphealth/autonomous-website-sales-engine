@@ -49,6 +49,10 @@ async def reply_webhook(request: Request, state: StateDep) -> JSONResponse:
     return JSONResponse({"ok": True, "kind": result.kind, "intent": result.intent.value if result.intent else None})
 
 
+#: Payment results after which the business gets no more pitches.
+STOP_PITCHES = frozenset({"paid", "awaiting_payment", "already_refunded"})
+
+
 @router.post("/stripe")
 async def stripe_webhook(request: Request, state: StateDep) -> JSONResponse:
     settings = state.settings
@@ -58,9 +62,10 @@ async def stripe_webhook(request: Request, state: StateDep) -> JSONResponse:
     async with state.session_factory() as session:
         try:
             result = await handle_stripe_event(session, raw, request.headers.get("stripe-signature"), settings)
-            if result.status == "paid" and result.lead_id is not None:
-                # A paying customer gets no more pitches: unsent messages and open call tasks are cancelled.
-                await cancel_pending(session, result.lead_id, reason="paid")
+            if result.status in STOP_PITCHES and result.lead_id is not None:
+                # A paying customer (or one whose payment is settling, or already refunded) gets no more pitches:
+                # unsent messages and open call tasks are cancelled.
+                await cancel_pending(session, result.lead_id, reason=result.status)
             await session.commit()
         except WebhookAuthError:
             await session.rollback()

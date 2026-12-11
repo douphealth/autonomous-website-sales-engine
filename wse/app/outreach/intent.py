@@ -68,7 +68,16 @@ CLEAR_OPT_OUT = re.compile(
     r"do not contact|don'?t contact|leave (?:me|us) alone|"
     r"(?:do not|don'?t|never) (?:e-?mail|message|text) (?:me|us)( again)?|"
     r"stop (?:e-?mailing|contacting|sending|messaging|texting|writing|spamming|calling|bothering|"
-    r"(?:the |these |your )?(?:e-?mails|messages|texts)))\b", re.I)
+    r"(?:the |these |your )?(?:e-?mails|messages|texts))|"
+    # Regression: asking for the preview to be taken down read as OTHER or QUESTIONS (and "who gave you permission"
+    # moved the lead to REPLIED), so the business kept its preview and its pitches.
+    r"(?:take|pull|bring)\s+(?:(?:it|this|that|the|my|our|your)\s+)?(?:\w+\s+){0,2}?"
+    r"(?:site|website|page|preview|it)\s+down|"
+    r"take\s+down\s+(?:the|this|that|my|our|your)\b|"
+    r"(?:remove|delete|unpublish)\s+(?:(?:it|this|that|the|my|our|your)\s+)?(?:\w+\s+){0,2}?"
+    r"(?:site|website|page|preview|listing|business)\b|"
+    r"(?:delete|remove)\s+(?:it|this|that)\b|"
+    r"(?:who|what)\s+gave\s+you\s+(?:the\s+)?(?:permission|right)|without\s+(?:my|our)\s+permission)\b", re.I)
 #: A line that is nothing but an opt-out keyword (the SMS convention: STOP, STOPALL, END, CANCEL, QUIT...).
 STOP_LINE = re.compile(
     r"(?im)^[\s>*_-]*(?:please\s+)?(?:stop|stopall|stop all|end|cancel|quit|unsubscribe|optout|opt out|revoke)"

@@ -59,7 +59,8 @@ MAX_TOUCHES = 2
 WARMUP_START = 5
 WARMUP_STEP = 5
 #: Conversion kinds after which no follow-up is ever sent.
-STOP_EVENT_KINDS = (ConversionKind.REPLY, ConversionKind.OPT_OUT, ConversionKind.BOUNCE, ConversionKind.PAYMENT)
+STOP_EVENT_KINDS = (ConversionKind.REPLY, ConversionKind.OPT_OUT, ConversionKind.BOUNCE, ConversionKind.PAYMENT,
+                    ConversionKind.PAYMENT_PENDING)
 #: Prefix of ``OutreachMessage.error`` for a message whose provider call may have been accepted (FAILED, never
 #: retried automatically; an operator decides).
 DELIVERY_UNKNOWN = "delivery unknown"
