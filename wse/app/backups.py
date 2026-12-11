@@ -44,6 +44,8 @@ EVERY = timedelta(hours=24)
 #: A failed attempt is retried after this long, not on every scheduler tick.
 RETRY_AFTER = timedelta(hours=1)
 _NAME = re.compile(r"^app-\d{8}-\d{6}-[0-9a-f]{6}\.sqlite3$")
+#: Daily backups and the safety copies a restore keeps (restoring one undoes that restore).
+_RESTORABLE = re.compile(r"^(?:app|pre-restore)-\d{8}-\d{6}-[0-9a-f]{6}\.sqlite3$")
 POSTGRES_NOTE = ("Automatic backups cover the built-in SQLite database only; back up PostgreSQL with pg_dump or your "
                  "host's snapshots.")
 
@@ -225,5 +227,104 @@ def _parse(raw: Any) -> datetime | None:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
 
 
-__all__ = ["KEEP", "POSTGRES_NOTE", "BackupResult", "backup_dir", "backup_now", "list_backups", "maybe_daily_backup",
-           "run_backup", "sqlite_path", "status"]
+#: Tables a backup must hold to be restored (a file that is not this app's database is refused).
+REQUIRED_TABLES = frozenset({"alembic_version", "campaigns", "business_leads", "outreach_messages"})
+
+
+class RestoreError(RuntimeError):
+    """A restore was refused or failed; the message is safe to show and the live database is unchanged."""
+
+
+def check_backup(path: Path) -> None:
+    """Raise :class:`RestoreError` unless ``path`` is a readable, intact copy of this app's database."""
+    try:
+        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
+    except sqlite3.Error as exc:
+        raise RestoreError(f"the backup cannot be opened ({type(exc).__name__})") from None
+    try:
+        result = conn.execute("PRAGMA integrity_check").fetchone()
+        if not result or result[0] != "ok":
+            raise RestoreError("the backup failed SQLite's integrity check")
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    except sqlite3.Error as exc:
+        raise RestoreError(f"the backup cannot be read ({type(exc).__name__})") from None
+    finally:
+        conn.close()
+    missing = REQUIRED_TABLES - tables
+    if missing:
+        raise RestoreError("the file is not a sales engine database (missing " + ", ".join(sorted(missing)) + ")")
+
+
+def restore_backup(name: str, target: Path, *, data_dir: Path | None = None, now: datetime | None = None) -> Path:
+    """Replace the database ``target`` with the backup ``name`` (one of :func:`list_backups`). Run only while the
+    engine is stopped (``sudo sales-engine restore`` stops it). Returns the safety copy of the database it replaced
+    (``backups/pre-restore-<time>.sqlite3``, kept outside the daily rotation), so a restore can itself be undone.
+
+    Regression: backups were made every day, but nothing could restore one (the old tool only knew the legacy
+    store), so recovering meant copying files by hand on the server."""
+    if not _RESTORABLE.match(name):
+        raise RestoreError("name one of the backups listed by: sales-engine restore")
+    source = backup_dir(data_dir) / name
+    if not source.is_file():
+        raise RestoreError("no backup with that name")
+    check_backup(source)
+    folder = backup_dir(data_dir)
+    stamp = (now or utcnow()).astimezone(UTC).strftime("%Y%m%d-%H%M%S")
+    safety = folder / f"pre-restore-{stamp}-{secrets.token_hex(3)}.sqlite3"
+    if target.is_file():
+        _copy(target, folder, safety.name, keep=KEEP)  # consistent copy; prunes only app-* daily backups
+    staged = target.with_name(target.name + ".restoring")
+    src = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True, timeout=30)
+    try:
+        dst = sqlite3.connect(str(staged))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    check_backup(staged)
+    for suffix in ("-wal", "-shm"):  # the stopped engine's journal belongs to the database being replaced
+        with contextlib.suppress(FileNotFoundError):
+            target.with_name(target.name + suffix).unlink()
+    staged.replace(target)
+    return safety
+
+
+def _cli(argv: list[str]) -> int:
+    """``python -m wse.app.backups list`` | ``restore <name>`` (used by ``sales-engine restore``)."""
+    from .settings import get_settings
+
+    if argv == ["list"]:
+        folder = backup_dir()
+        files = sorted(p for p in folder.iterdir() if p.is_file() and _RESTORABLE.match(p.name)) \
+            if folder.is_dir() else []
+        for path in files:
+            print(f"{path.name}  {path.stat().st_size // 1024} KB")
+        if not files:
+            print("No backups yet.")
+        return 0
+    if len(argv) == 2 and argv[0] == "restore":
+        target = sqlite_path(get_settings())
+        if target is None:
+            print("Restore covers the built-in SQLite database only; restore PostgreSQL with pg_restore.")
+            return 2
+        try:
+            safety = restore_backup(argv[1], target)
+        except (RestoreError, OSError, sqlite3.Error) as exc:
+            print(f"Restore refused: {exc}")
+            return 1
+        print(f"Restored {argv[1]}. The database it replaced is kept as backups/{safety.name}.")
+        return 0
+    print("usage: python -m wse.app.backups list | restore <backup name>")
+    return 2
+
+
+if __name__ == "__main__":  # pragma: no cover - exercised through _cli in tests
+    import sys
+
+    raise SystemExit(_cli(sys.argv[1:]))
+
+
+__all__ = ["KEEP", "POSTGRES_NOTE", "BackupResult", "RestoreError", "backup_dir", "backup_now", "check_backup",
+           "list_backups", "maybe_daily_backup", "restore_backup", "run_backup", "sqlite_path", "status"]

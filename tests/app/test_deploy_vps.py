@@ -115,7 +115,7 @@ def test_helper_is_a_safe_bash_script() -> None:
     assert 'docker compose --project-directory "$APP_DIR/deploy/vps"' in script
     assert 'exec -T engine python -m wse.app.cli pair --minutes "$minutes"' in script
     assert 'exec bash "$APP_DIR/deploy/vps/install.sh"' in script
-    for command in ("pair)", "status)", "logs)", "update)", "restart)", "help | -h | --help)"):
+    for command in ("pair)", "status)", "logs)", "update)", "restart)", "restore)", "help | -h | --help)"):
         assert command in script
     # It reads only SITE_ADDRESS from the private settings file, never the key.
     code = [line for line in script.splitlines() if not line.lstrip().startswith("#")]
@@ -164,6 +164,8 @@ case "$*" in
   *"wse.app.cli pair --minutes "*)
     [ -z "${STUB_PAIR_FAIL:-}" ] || { echo "error: could not create a pairing code" >&2; exit 1; }
     echo "Pairing code: TEST-CODE (valid ${*: -1} minutes, works once)" ;;
+  *"wse.app.backups restore "*)
+    [ -z "${STUB_RESTORE_FAIL:-}" ] || { echo "Restore refused: the integrity check failed"; exit 1; } ;;
 esac
 """
 FAKE_KEY = "feedface" * 8
@@ -546,3 +548,41 @@ def test_install_pairs_links_the_command_and_tells_passing_trouble_from_an_old_e
     assert "cannot create one yet" in result.stdout and "Advanced fallback" in result.stdout
     assert "API_TOKEN line in" in result.stdout
     assert link.read_bytes() == b"#!/bin/sh\necho somebody else's program\n"
+
+
+BACKUP = "app-20261211-031500-abc123.sqlite3"
+
+
+def compose_calls(tmp_path: Path) -> list[str]:
+    return [call for call in docker_calls(tmp_path) if call != "info"]  # need_admin's docker check
+
+
+def test_helper_restore_lists_then_restores_with_the_engine_stopped(tmp_path: Path) -> None:
+    """Regression: daily backups had no restore command (recovery meant copying files by hand on the server)."""
+    app = (tmp_path / "app").as_posix()
+    base = (f"compose --project-directory {app}/deploy/vps -f {app}/deploy/vps/docker-compose.yml "
+            f"--env-file {app}/.env")
+    result = run_helper(tmp_path, "restore")
+    assert result.returncode == 0, result.stderr
+    assert compose_calls(tmp_path) == [f"{base} run --rm --no-deps -T engine python -m wse.app.backups list"]
+
+    (tmp_path / "docker.log").unlink()
+    result = run_helper(tmp_path, "restore", BACKUP, STUB_HEALTHY="1")
+    assert result.returncode == 0, result.stderr
+    assert compose_calls(tmp_path) == [
+        f"{base} stop engine",
+        f"{base} run --rm --no-deps -T engine python -m wse.app.backups restore {BACKUP}",
+        f"{base} up -d --no-build engine"]
+
+    # A refused restore still starts the engine again and says the database was not changed.
+    (tmp_path / "docker.log").unlink()
+    result = run_helper(tmp_path, "restore", BACKUP, STUB_HEALTHY="1", STUB_RESTORE_FAIL="1")
+    assert result.returncode == 1 and "was not changed" in result.stderr
+    assert compose_calls(tmp_path)[-1] == f"{base} up -d --no-build engine"
+
+
+@pytest.mark.parametrize("name", ["../wse.sqlite3", "-rf", "app-x;rm.sqlite3"])
+def test_helper_restore_refuses_other_names(tmp_path: Path, name: str) -> None:
+    result = run_helper(tmp_path, "restore", name)
+    assert result.returncode == 2 and "not a backup name" in result.stderr
+    assert compose_calls(tmp_path) == []

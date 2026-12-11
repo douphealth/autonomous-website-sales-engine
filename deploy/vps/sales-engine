@@ -8,6 +8,7 @@
 #   sudo sales-engine update          the latest code of the server's branch, rebuilt and restarted (runs install.sh)
 #   sudo sales-engine update main     the same, switching to another branch
 #   sudo sales-engine restart         restart both containers (also applies changes made to .env)
+#   sudo sales-engine restore         list the database backups; restore <name> puts one back
 #
 # Without sudo it asks for it itself. install.sh also links it as /usr/bin/sales-engine, where sudo finds it on
 # every distribution. Optional: APP_DIR (default /opt/sales-engine). It never prints the access key (API_TOKEN).
@@ -31,6 +32,9 @@ Usage: sudo sales-engine <command>
   update [branch]  Download the latest version, rebuild and restart. Your settings and data are kept. It stays on
                    the branch the server uses; name a branch to switch, for example: sudo sales-engine update main
   restart          Restart the engine and Caddy (also applies changes made to the .env file).
+  restore [name]   Without a name, list the database backups (one is made every day). With a name, stop the
+                   engine, put that backup back and start again. The database it replaces is kept as a
+                   pre-restore backup, so a restore can be undone the same way.
   help             Show this help.
 EOF
 }
@@ -173,6 +177,34 @@ cmd_restart() {
   fi
 }
 
+cmd_restore() {
+  local name="${1:-}"
+  case "$name" in
+    "" | app-[0-9]*.sqlite3 | pre-restore-[0-9]*.sqlite3) ;;
+    *) say "sales-engine: '$name' is not a backup name; run: sudo sales-engine restore" >&2; exit 2 ;;
+  esac
+  [ -z "$name" ] || ARGS=(restore "$name")
+  need_admin restore
+  if [ -z "$name" ]; then
+    compose run --rm --no-deps -T engine python -m wse.app.backups list
+    say ""
+    say "To put one back: sudo sales-engine restore <name>   (the engine stops for a moment)"
+    return 0
+  fi
+  say "Stopping the engine to restore $name..."
+  compose stop engine
+  # Start again whatever happens, so a refused restore never leaves the engine down.
+  local status=0
+  compose run --rm --no-deps -T engine python -m wse.app.backups restore "$name" || status=$?
+  compose up -d --no-build engine
+  if wait_healthy; then
+    say "Engine: running and healthy."
+  else
+    die "the engine did not report healthy within 2 minutes. Look at: sudo sales-engine logs"
+  fi
+  [ "$status" -eq 0 ] || die "the restore was refused (see above); the database was not changed"
+}
+
 main() {
   ARGS=("$@")  # for the re-run through sudo
   local command="${1:-help}"
@@ -183,6 +215,7 @@ main() {
     logs) [ "$#" -le 1 ] || { usage >&2; exit 2; }; cmd_logs "$@" ;;
     update) [ "$#" -le 1 ] || { usage >&2; exit 2; }; cmd_update "$@" ;;
     restart) [ "$#" -eq 0 ] || { usage >&2; exit 2; }; cmd_restart ;;
+    restore) [ "$#" -le 1 ] || { usage >&2; exit 2; }; cmd_restore "$@" ;;
     help | -h | --help) usage ;;
     *) say "sales-engine: unknown command '$command'" >&2; echo >&2; usage >&2; exit 2 ;;
   esac
