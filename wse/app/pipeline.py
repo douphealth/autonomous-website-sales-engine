@@ -581,14 +581,22 @@ class LeadRow:
         return self.state == _S.ACTIVE_NO_SITE and self.reason_code != ReasonCode.PREVIEW_QA_FAILED
 
 
+#: The only parts of ``provenance`` that picking work reads (LeadRow): selected alone, so a campaign's whole
+#: evidence trail (about 1.5 KB a lead) is not re-read on every scheduler tick.
+ROW_PROVENANCE_KEYS = ("pipeline", "reverify")
+
+
 async def lead_rows(session: AsyncSession, campaign_id: str) -> list[LeadRow]:
     rows = await session.execute(
         select(BusinessLead.id, BusinessLead.state, BusinessLead.reason_code, BusinessLead.website_status,
-               BusinessLead.provenance, BusinessLead.next_attempt_at)
+               BusinessLead.next_attempt_at, *(BusinessLead.provenance[key] for key in ROW_PROVENANCE_KEYS))
         .where(BusinessLead.campaign_id == campaign_id, BusinessLead.state.in_(sorted(WORK_STATES)))
         .order_by(BusinessLead.commercial_score.desc().nulls_last(), BusinessLead.id))
-    return [LeadRow(r[0], LeadState(r[1]), r[2], WebsiteStatus(r[3]), r[4] if isinstance(r[4], Mapping) else {},
-                    r[5]) for r in rows]
+    out: list[LeadRow] = []
+    for r in rows:
+        provenance = {key: value for key, value in zip(ROW_PROVENANCE_KEYS, r[5:], strict=True) if value is not None}
+        out.append(LeadRow(r[0], LeadState(r[1]), r[2], WebsiteStatus(r[3]), provenance, r[4]))
+    return out
 
 
 @dataclass(frozen=True, slots=True)
