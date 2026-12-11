@@ -191,8 +191,10 @@ def test_kv_entries_and_chunking() -> None:
     exports = [cf.PreviewExport("p1", "l1", "a-slug", 3, {"index.html": "<p>a</p>", "contact/index.html": "c"})]
     entries = cf.kv_entries(exports)
     assert entries == [
-        {"key": "a-slug/contact/index.html", "value": "c", "metadata": {"version": 3}},
-        {"key": "a-slug/index.html", "value": "<p>a</p>", "metadata": {"version": 3}},
+        {"key": "a-slug/contact/index.html", "value": "c", "metadata": {"version": 3},
+         "expiration_ttl": cf.PREVIEW_TTL_S},
+        {"key": "a-slug/index.html", "value": "<p>a</p>", "metadata": {"version": 3},
+         "expiration_ttl": cf.PREVIEW_TTL_S},
     ]
     many = [{"key": f"k{i}", "value": "v" * 10, "metadata": {}} for i in range(25)]
     assert [len(c) for c in cf.chunk_entries(many, max_keys=10)] == [10, 10, 5]
@@ -334,9 +336,9 @@ async def test_deploy_request_payloads(session: AsyncSession, session_factory: a
     assert json.loads(create_ns.content) == {"title": "wse-previews"}
     expected: list[dict[str, Any]] = [
         {"key": f"{slugs['good']}/index.html", "value": SEEDED_FILES["good v1"]["index.html"],
-         "metadata": {"version": 1}},
+         "metadata": {"version": 1}, "expiration_ttl": cf.PREVIEW_TTL_S},
         {"key": f"{slugs['rebuilt']}/index.html", "value": SEEDED_FILES["rebuilt v2"]["index.html"],
-         "metadata": {"version": 2}},
+         "metadata": {"version": 2}, "expiration_ttl": cf.PREVIEW_TTL_S},
     ]
     sent: list[dict[str, Any]] = json.loads(bulk.content)
     assert sorted(sent, key=lambda e: str(e["key"])) == sorted(expected, key=lambda e: str(e["key"]))
@@ -370,16 +372,58 @@ async def test_deploy_request_payloads(session: AsyncSession, session_factory: a
                     slugs["rebuilt"]: (2, f"https://{HOST}/{slugs['rebuilt']}/")}
 
 
-async def test_deploy_reuses_namespace_and_skips_prune_for_selected_slugs(
+async def test_deploy_reuses_namespace_and_prunes_only_selected_slugs(
         session: AsyncSession, session_factory: async_sessionmaker[AsyncSession], settings: Settings) -> None:
+    """Regression: --slug skipped pruning, so naming a suppressed preview never took its public copy down."""
     slugs = await seed(session, settings)
-    fake = FakeCloudflare(existing_namespace=True)
-    opts = cf.DeployOptions(slugs=(slugs["good"],))
+    fake = FakeCloudflare(existing_namespace=True, existing_keys=(
+        f"{slugs['good']}/old.html", f"{slugs['suppressed']}/index.html", "another-slug/index.html"))
+    opts = cf.DeployOptions(slugs=(slugs["good"], slugs["suppressed"]))
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake)) as http:
         summary = await cf.deploy(session_factory, cf_settings(settings), opts, http=http)
+    keys = f"/storage/kv/namespaces/{NAMESPACE_ID}/keys"
     assert fake.calls() == [("GET", "/storage/kv/namespaces"), ("PUT", f"/storage/kv/namespaces/{NAMESPACE_ID}/bulk"),
-                            ("PUT", "/workers/scripts/wse-previews")]
-    assert summary["namespace_created"] is False and summary["written"] == 1
+                            ("PUT", "/workers/scripts/wse-previews"), ("GET", keys), ("GET", keys),
+                            ("POST", f"/storage/kv/namespaces/{NAMESPACE_ID}/bulk/delete")]
+    assert sorted(json.loads(fake.requests[-1].content)) == sorted(
+        [f"{slugs['good']}/old.html", f"{slugs['suppressed']}/index.html"])  # never another slug's keys
+    assert summary["namespace_created"] is False and summary["written"] == 1 and summary["pruned"] == 2
+
+
+async def _mark_published(session_factory: async_sessionmaker[AsyncSession], *slugs: str) -> None:
+    async with session_factory() as s:
+        for row in await s.scalars(select(PreviewSite).where(PreviewSite.slug.in_(list(slugs)))):
+            row.published_url = f"https://{HOST}/{row.slug}/"
+        await s.commit()
+
+
+async def test_suppressed_published_preview_is_taken_down(
+        session: AsyncSession, session_factory: async_sessionmaker[AsyncSession], settings: Settings) -> None:
+    """Regression: suppressing a business hid only the engine's copy; the Cloudflare copy that pitch emails link
+    stayed up until someone ran a full deploy by hand."""
+    slugs = await seed(session, settings)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(refuse_network)) as http:
+        assert await cf.unpublish_removed(session_factory, cf_settings(settings), http=http) == 0  # nothing published
+    await _mark_published(session_factory, slugs["good"], slugs["suppressed"], slugs["disqualified"])
+    fake = FakeCloudflare(existing_namespace=True, existing_keys=(
+        f"{slugs['good']}/index.html", f"{slugs['suppressed']}/index.html", f"{slugs['disqualified']}/index.html"))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake)) as http:
+        assert await cf.unpublish_removed(session_factory, cf_settings(settings), http=http) == 2
+    assert sorted(json.loads(fake.requests[-1].content)) == sorted(
+        [f"{slugs['suppressed']}/index.html", f"{slugs['disqualified']}/index.html"])
+    async with session_factory() as s:
+        still = {p.slug for p in await s.scalars(select(PreviewSite).where(PreviewSite.published_url.is_not(None)))}
+    assert still == {slugs["good"]}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(refuse_network)) as http:
+        assert await cf.unpublish_removed(session_factory, cf_settings(settings), http=http) == 0  # done once
+
+
+async def test_take_down_without_credentials_is_an_error(
+        session: AsyncSession, session_factory: async_sessionmaker[AsyncSession], settings: Settings) -> None:
+    slugs = await seed(session, settings)
+    await _mark_published(session_factory, slugs["suppressed"])
+    with pytest.raises(cf.CloudflareError, match="1 published preview"):
+        await cf.unpublish_removed(session_factory, settings)
 
 
 async def test_deploy_errors_name_codes_not_secrets(session: AsyncSession,

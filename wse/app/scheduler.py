@@ -51,6 +51,7 @@ from .models import Campaign, CampaignStatus, Channel, OutreachMessage, Outreach
 from .outreach.orchestrator import release_stale_claims, schedule_followups, send_due
 from .outreach.templates import VARIANT_WELCOME
 from .pipeline import campaign_settings, enqueue_campaign
+from .previews.cloudflare import unpublish_removed
 from .queue import JobContext, JobQueue, job
 from .settings import Settings
 from .settings_store import effective_settings
@@ -76,6 +77,7 @@ class TickReport:
     autopilot_pitched: int = 0
     backups: int = 0
     pruned: int = 0
+    unpublished: int = 0
     errors: int = 0
 
 
@@ -137,6 +139,13 @@ async def run_tick(settings: Settings, session_factory: async_sessionmaker[Async
         report.errors += 1
         problems.append(f"the daily backup failed ({type(exc).__name__})")
         log.error("scheduler: backup failed (%s)", type(exc).__name__)
+    try:
+        # Cheap when nothing is published (one query); calls Cloudflare only when a public copy must come down.
+        report.unpublished = await unpublish_removed(session_factory, settings)
+    except Exception as exc:
+        report.errors += 1
+        problems.append(f"taking down removed public previews failed ({type(exc).__name__}: {str(exc)[:160]})")
+        log.error("scheduler: unpublishing previews failed (%s)", type(exc).__name__)
     try:
         report.pruned = await maybe_daily_prune(session_factory, now)
     except Exception as exc:

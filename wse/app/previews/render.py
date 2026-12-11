@@ -249,6 +249,7 @@ def render_preview(lead_or_facts: Any, settings: Settings, *, copy: SiteCopy | N
         "copy": _copy_view(copy),
         "claim_url": claim_url_for(facts.slug, settings, claim_url),
         "maker": maker_name(settings),
+        "remove_url": f"{settings.public_base_url.rstrip('/')}/remove/{quote(facts.slug, safe='')}",
         "cta": {"primary": text.primary, "secondary": secondary, "secondary_href": secondary_href,
                 "bar": text.bar, "note": text.note if facts.tel_href else None},
         "nav": _nav(facts, copy),

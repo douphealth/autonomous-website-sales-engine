@@ -20,7 +20,7 @@ import json
 import re
 from html import unescape
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from wse.sitegen.qa import contrast
 from wse.verify.page import parse
@@ -141,6 +141,13 @@ def _structure(html: str) -> list[str]:
     return errors
 
 
+def _is_remove_link(href: str, slug: str) -> bool:
+    """The operator's "Remove this preview" page for this preview (http(s), path exactly /remove/<slug>)."""
+    parts = urlsplit(href)
+    return parts.scheme in ("http", "https") and bool(parts.netloc) and not parts.query and \
+        parts.path.endswith(f"/remove/{quote(slug, safe='')}")
+
+
 def _external_requests(html: str, facts: PreviewFacts, claim_url: str) -> list[str]:
     errors: list[str] = []
     for tag, value in _SRC_ATTR.findall(html):
@@ -169,7 +176,7 @@ def _external_requests(html: str, facts: PreviewFacts, claim_url: str) -> list[s
         href = str(href)
         if href.startswith(("#", "tel:", "mailto:")):
             continue
-        if href not in allowed:
+        if href not in allowed and not _is_remove_link(href, facts.slug):
             errors.append(f"unexpected link {href[:60]}")
         elif urlsplit(href).scheme not in ("http", "https"):
             errors.append(f"link is not http(s): {href[:40]}")

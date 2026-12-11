@@ -127,7 +127,9 @@ def test_no_external_requests(family: str, settings: Settings) -> None:
     style = re.search(r"<style>(.*?)</style>", html, re.DOTALL)
     assert style is not None and "@import" not in style.group(1) and "url(" not in style.group(1)
     # Every absolute URL in the document is a navigation target, an identifier or a licence notice.
-    allowed = {canonical, claim, "https://schema.org", "https://tailwindcss.com"}
+    remove = f"{settings.public_base_url.rstrip('/')}/remove/{facts.slug}"  # the take-down page
+    allowed = {canonical, claim, remove, "https://schema.org", "https://tailwindcss.com"}
+    assert remove in html
     if facts.map_url:
         allowed.add(facts.map_url)
     urls = {u.replace("&amp;", "&") for u in re.findall(r"https?://[^\s\"'<>)]+", html)}
