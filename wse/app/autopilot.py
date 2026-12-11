@@ -39,9 +39,9 @@ Paid providers (Google Places, Brave, Serper, and Hunter email lookups) are used
 today's paid cost of autopilot campaigns is below ``paid_budget_usd_per_day``: with a budget of 0 the campaign limits
 exclude the Google source, and every run of an autopilot campaign re-checks the budget and drops the paid keys and
 web search once it is spent (:func:`paid_lookups_allowed`, used by ``wse.app.pipeline``). Hunter reports no price
-per lookup, so its lookups follow the same on/off switch but are not counted in the dollar total; AI copywriting is
-outside the budget (the owner adds an AI key to have every preview written by AI). A run already working may finish
-its current batch, so the budget can be exceeded by at most one run's lookups.
+per lookup, so it reserves a nominal cost per lookup (``wse.app.enrich``); AI copywriting reserves against the same
+budget, so with a budget of 0 previews use the template copy. Every paid call reserves its cost before it is made
+(``wse.app.spend``), so the budget is never exceeded, even by concurrent runs.
 
 History (``app_events``, ``source="autopilot"``; :func:`history_items`): started, completed, failed, pitched, blocked,
 budget, paused and resumed. Failures are recorded (``GET /api/system`` recent errors) and never stop the loop.

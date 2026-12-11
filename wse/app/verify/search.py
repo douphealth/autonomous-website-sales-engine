@@ -163,14 +163,14 @@ class _HttpSearch:
                     if reply.status_code in (401, 402, 403):
                         response.error = "unauthorized"  # bad key or no credit: retrying will not help
                         break
-                except httpx.TimeoutException:
-                    response.error = "timeout"
+                except httpx.HTTPError as exc:  # never sent: released; sent but no answer: counted
+                    response.error = "timeout" if isinstance(exc, httpx.TimeoutException) else "network_error"
+                    if reservation is not None:
+                        await reservation.finish_after(exc)
+                except BaseException:  # cancelled mid-call: it may have reached the provider
                     if reservation is not None:
                         await reservation.unknown()
-                except httpx.HTTPError:
-                    response.error = "network_error"
-                    if reservation is not None:
-                        await reservation.unknown()
+                    raise
                 if not response.transient or attempt > self.max_retries:
                     break
                 await self._sleep(backoff_delay(attempt, self.backoff_base_s, cap_s=30.0, rng=self._rng))

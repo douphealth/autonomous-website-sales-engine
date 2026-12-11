@@ -89,7 +89,7 @@ def test_chrome_shows_badges_mode_autopilot_and_health() -> None:
     assert "campaign: {" in app and "app.campaignView.open(route.id)" in app
     # Live updates: attention and the open page every 15 s, paused while the tab is hidden.
     assert "const POLL_MS = 15000;" in app
-    assert "if (document.hidden || !app.started) return;" in app
+    assert "if (document.hidden || !app.started) return Promise.resolve();" in app
     assert "document.addEventListener('visibilitychange'" in app
     # Routing: hash routes, the back button (hashchange), the lead drawer as /lead/<id>, focus on the heading.
     hashchange = app.split("window.addEventListener('hashchange', () => {", 1)[1].split("\n  });\n", 1)[0]

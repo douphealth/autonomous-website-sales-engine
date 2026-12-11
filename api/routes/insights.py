@@ -44,7 +44,9 @@ class OverviewTotals(BaseModel):
     active_no_site: int
     #: Leads with a QA-passed preview website.
     previews: int
+    #: Real pitches only; leads pitched in practice (DRY_RUN, nothing sent) are in ``pitched_dry_run``.
     pitched: int
+    pitched_dry_run: int = 0
     replied: int
     closed: int
     disqualified: int
@@ -66,9 +68,11 @@ class OverviewFunnel(BaseModel):
     discovered: int
     active_no_site: int
     preview_built: int
+    #: Real pitches; practice (DRY_RUN) pitches are counted apart, never in ``pitched`` or the rates.
     pitched: int
     replied: int
     closed: int
+    pitched_dry_run: int = 0
 
 
 class OverviewRates(BaseModel):

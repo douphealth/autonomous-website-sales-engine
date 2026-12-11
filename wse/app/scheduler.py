@@ -55,6 +55,7 @@ from .previews.cloudflare import unpublish_removed
 from .queue import JobContext, JobQueue, job
 from .settings import Settings
 from .settings_store import effective_settings
+from .spend import sweep_stale_reservations
 
 log = logging.getLogger("wse.app.scheduler")
 
@@ -78,6 +79,7 @@ class TickReport:
     autopilot_pitched: int = 0
     backups: int = 0
     pruned: int = 0
+    stale_reservations: int = 0
     unpublished: int = 0
     errors: int = 0
 
@@ -153,6 +155,12 @@ async def run_tick(settings: Settings, session_factory: async_sessionmaker[Async
         report.errors += 1
         problems.append(f"taking down removed public previews failed ({type(exc).__name__}: {str(exc)[:160]})")
         log.error("scheduler: unpublishing previews failed (%s)", type(exc).__name__)
+    try:  # reservations a crashed or killed call never settled: kept counted, no longer shown as in flight
+        report.stale_reservations = await sweep_stale_reservations(session_factory, now=now)
+    except Exception as exc:
+        report.errors += 1
+        problems.append(f"closing stale budget reservations failed ({type(exc).__name__})")
+        log.error("scheduler: closing stale budget reservations failed (%s)", type(exc).__name__)
     try:
         report.pruned = await maybe_daily_prune(session_factory, now)
     except Exception as exc:

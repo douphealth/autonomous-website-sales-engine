@@ -165,7 +165,7 @@ export class InboxView {
       this.error = err;
     }
     this.render();
-    this.app.refreshAttention();
+    this.app.renderBadges();  // the fetch above is the refresh: no second request for the same list
   }
 
   poll() {
