@@ -192,6 +192,9 @@ async def _first_touch(session: AsyncSession, lead: BusinessLead, chosen: Channe
     address = _address(lead, chosen)
     if address is None:
         raise OutreachNotEligible("no_address")
+    outside = guards.jurisdiction_problem(lead)
+    if outside:
+        raise OutreachNotEligible("jurisdiction", outside)
     if chosen == Channel.SMS and not await guards.sms_consent(session, lead, address):
         raise OutreachNotEligible("sms_consent_required", "SMS only after the contact opted in or texted first")
     hit = await guards.suppression_hit(session, lead_id=lead.id, email=address if chosen == Channel.EMAIL else None,
@@ -800,6 +803,9 @@ async def _send_one(session: AsyncSession, settings: Settings, message_id: str,
     welcome = message.variant == VARIANT_WELCOME
     if live:
         problems += guards.live_send_problems(message, settings, names=[lead.name])
+        outside = None if welcome else guards.jurisdiction_problem(lead)  # a customer's welcome is transactional
+        if outside:
+            problems.append(outside)
         if message.touch == 1 and not welcome and await guards.active_sequence_conflict(
                 session, lead, message.to_address, channel, live_only=True):
             problems.append("another live sequence exists for this address or business domain")

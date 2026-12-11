@@ -722,3 +722,42 @@ async def test_smtp_failures_and_implicit_tls() -> None:
     assert not any(isinstance(c, tuple) and c[0] == "starttls" for c in FakeSMTP.instances[-1].calls)
     with pytest.raises(ChannelError):
         await implicit.send(_outbound(subject="Hi\r\nBcc: someone@example.invalid"))
+
+
+@pytest.mark.parametrize(("over", "why"), [
+    ({"country": "CA", "region": "ON"}, "outside the US (CA)"),
+    ({"country": "GB", "region": "England"}, "outside the US (GB)"),
+    ({"country": None, "region": "Bavaria"}, "could not be confirmed as US"),
+    ({"country": None, "region": None}, "could not be confirmed as US"),
+])
+async def test_businesses_outside_the_us_are_never_pitched(session: AsyncSession, settings: Settings,
+                                                           over: dict[str, Any], why: str) -> None:
+    """Regression: the country was stored but never checked, so a campaign geocoded to Toronto or London would cold
+    email businesses where that needs prior consent (CASL, PECR/GDPR)."""
+    lead = await seed_lead(session, **over)
+    with pytest.raises(OutreachNotEligible) as err:
+        await queue_outreach(session, lead, dry_settings(settings))
+    assert err.value.reason == "jurisdiction" and why in str(err.value)
+
+
+@pytest.mark.parametrize("over", [{"country": "US", "region": "Texas"}, {"country": None, "region": "TX"},
+                                  {"country": "usa", "region": None}])
+async def test_us_businesses_pass_the_jurisdiction_gate(session: AsyncSession, settings: Settings,
+                                                        over: dict[str, Any]) -> None:
+    lead = await seed_lead(session, **over)
+    assert await queue_outreach(session, lead, dry_settings(settings)) is not None
+
+
+async def test_live_send_rechecks_the_jurisdiction(session: AsyncSession, settings: Settings,
+                                                   deliverable: None) -> None:
+    """A pitch queued before the business's country was corrected (or merged in) is blocked at send time."""
+    s = live_settings(settings)
+    lead = await seed_lead(session)
+    message = await queue_outreach(session, lead, s)
+    await approve(session, [message.id])
+    lead.country = "CA"
+    await session.commit()
+    refusing = HttpEmailStandIn("re_fixture_key", http=Recorder(refuse).client())
+    report = await send_due(session, s, channel=refusing, now=LIVE_NOW)
+    assert report.blocked == 1 and report.sent == 0
+    assert "outside the US (CA)" in ((await _fresh(session, message)).error or "")

@@ -45,7 +45,7 @@ async def _drain(settings: Settings, queue_name: str, names: set[str]) -> None:
     functions = [f for f in worker.build_functions(settings) if f.name in names]
     w = Worker(functions=functions, redis_settings=RedisSettings.from_dsn(REDIS_URL), queue_name=queue_name,
                burst=True, poll_delay=0.05, keep_result=worker.KEEP_RESULT_S, handle_signals=False,
-               max_tries=settings.max_retries + 1)
+               max_tries=settings.max_retries + 1, on_startup=worker.startup, on_shutdown=worker.shutdown)
     try:
         await w.main()
     finally:

@@ -53,6 +53,7 @@ async def deps(settings: Settings) -> AsyncIterator[PipelineDeps]:
         await web.stop()
 
 
+@pytest.mark.sqlite_only
 async def test_campaign_command_runs_waits_and_pitches(settings: Settings, deps: PipelineDeps) -> None:
     lines: list[str] = []
     code = await run_cli(["campaign", "--region", BBOX, "--profession", "Plumbers", "--max-leads", "10", "--wait",

@@ -69,7 +69,7 @@ def qa_for(lead_or_facts: BusinessLead | PreviewFacts, settings: Settings, files
     facts = lead_or_facts if isinstance(lead_or_facts, PreviewFacts) else facts_from_lead(lead_or_facts)
     claim = claim_url_for(facts.slug, settings, claim_url)
     return run_qa(files, facts, palette=palette_for(facts.profession), claim_url=claim,
-                  canonical=preview_url(facts.slug, settings))
+                  canonical=preview_url(facts.slug, settings), maker=render_mod.maker_name(settings))
 
 
 def jsonld_of(html: str) -> dict[str, Any]:
@@ -140,7 +140,7 @@ def test_canonical_noindex_and_title(settings: Settings) -> None:
     page = parse(html)
     assert f'<link rel="canonical" href="http://localhost:8000/preview/{lead.slug}/">' in html
     assert page.meta["robots"] == "noindex, nofollow, noarchive"
-    assert page.title == "Example Plumbing 1 | Plumber in Exampleville, OH"
+    assert page.title == "Unofficial preview: Example Plumbing 1 | Plumber in Exampleville, OH"
     assert 50 <= len(page.meta["description"]) <= 160
 
 
@@ -230,7 +230,9 @@ def test_claim_bar_uses_caller_url(settings: Settings) -> None:
     lead = fixture_lead("home_service")
     html = render_preview(lead, settings, claim_url="https://app.example.test/claim/abc")["index.html"]
     assert claim_href(html) == "https://app.example.test/claim/abc"
-    assert "Free preview made for <strong>Example Plumbing 1</strong>." in html
+    assert ("Unofficial free preview made for <strong>Example Plumbing 1</strong> by a web designer. "
+            "Not created or endorsed by Example Plumbing 1.") in html
+    assert "checks and confirms every detail" not in html  # regression: implied the business was involved
     assert re.search(r'<aside id="claim-bar" aria-label="Preview notice" class="sticky top-0', html)
 
 
@@ -679,3 +681,21 @@ async def test_build_preview_uses_the_copywriter_output(session: AsyncSession, s
     assert preview.qa_passed, preview.qa_report["errors"]
     assert preview.copy_source == "anthropic:test-model"
     assert "Car trouble in Exampleville?" in preview.files["index.html"]
+
+
+def test_preview_names_the_operator_and_is_never_presented_as_the_business(settings: Settings) -> None:
+    """Regression: the bar said only "Free preview made for X", the footer said X "checks and confirms every
+    detail", and the title presented the page as X's own site."""
+    lead = fixture_lead("home_service")
+    named = replace(settings, operator_business_name="Owner Web Studio LLC")  # "Owner" alone reads as a claim
+    html = render_preview(lead, named)["index.html"]
+    assert "made for <strong>Example Plumbing 1</strong> by Owner Web Studio LLC." in html
+    assert "unofficial sample made by Owner Web Studio LLC, not by Example Plumbing 1" in html
+    assert qa_for(lead, named, {"index.html": html})["passed"]
+
+    old_bar = html.replace("Unofficial free preview made for", "Free preview made for")
+    assert "claim bar must say the preview is unofficial and not from the business" in \
+        qa_for(lead, named, {"index.html": old_bar})["errors"]
+    old_title = html.replace("<title>Unofficial preview: ", "<title>")
+    assert "title must say the page is an unofficial preview" in \
+        qa_for(lead, named, {"index.html": old_title})["errors"]

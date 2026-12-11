@@ -103,6 +103,7 @@ def current(lead: BusinessLead) -> BusinessLead:
 # --------------------------------------------------------------------------------------------
 # settings
 # --------------------------------------------------------------------------------------------
+@pytest.mark.sqlite_only
 def test_settings_defaults(app_env: Path) -> None:
     s = get_settings()
     assert s.dry_run is True
@@ -336,6 +337,7 @@ def test_dotenv_quoted_values_may_carry_inline_comments() -> None:
 # --------------------------------------------------------------------------------------------
 # models
 # --------------------------------------------------------------------------------------------
+@pytest.mark.sqlite_only
 async def test_sqlite_connections_use_wal_foreign_keys_and_busy_timeout(engine: AsyncEngine) -> None:
     async with engine.connect() as conn:
         assert (await conn.execute(sa.text("PRAGMA journal_mode"))).scalar() == "wal"

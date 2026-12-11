@@ -63,6 +63,7 @@ async def test_config_json_is_public(settings: Settings, session_factory: async_
 
 
 # ------------------------------------------------------------------------------------------------ GET /api/system
+@pytest.mark.sqlite_only
 async def test_system_reports_health(settings: Settings, session_factory: async_sessionmaker[AsyncSession],
                                      tmp_path: Path, app_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     configured = dataclasses.replace(settings, brave_api_key="brave-fixture-secret-123")
@@ -326,6 +327,7 @@ async def test_reply_and_failure_alerts(settings: Settings, session_factory: asy
 
 
 # ------------------------------------------------------------------------------------------------ backups
+@pytest.mark.sqlite_only
 async def test_backup_now_and_retention(settings: Settings, session_factory: async_sessionmaker[AsyncSession],
                                         tmp_path: Path) -> None:
     async with serve(settings, session_factory, tmp_path) as api:
@@ -350,6 +352,7 @@ async def test_backup_now_and_retention(settings: Settings, session_factory: asy
     assert len(files) == backups.KEEP and files[-1].name.startswith(newest)
 
 
+@pytest.mark.sqlite_only
 async def test_daily_backup_is_claimed_once_a_day(settings: Settings,
                                                   session_factory: async_sessionmaker[AsyncSession],
                                                   tmp_path: Path) -> None:
@@ -362,6 +365,7 @@ async def test_daily_backup_is_claimed_once_a_day(settings: Settings,
     assert later is not None and later.ok and len(backups.list_backups(tmp_path)) == 2
 
 
+@pytest.mark.sqlite_only
 async def test_backup_failures_alert_and_postgres_is_skipped(settings: Settings,
                                                              session_factory: async_sessionmaker[AsyncSession],
                                                              tmp_path: Path, sink: Sink,

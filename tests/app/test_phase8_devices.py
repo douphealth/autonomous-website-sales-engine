@@ -675,6 +675,7 @@ async def _redeem_with_fresh_engine(settings: Settings, code: str) -> str:
         await engine.dispose()
 
 
+@pytest.mark.sqlite_only
 async def test_pair_command_prints_a_code_and_links(cli_settings: Settings) -> None:
     lines: list[str] = []
     assert await run_cli(["pair"], out=lines.append, settings=cli_settings) == 0
@@ -694,6 +695,7 @@ async def test_pair_command_prints_a_code_and_links(cli_settings: Settings) -> N
     assert one[0].endswith("(valid 1 minute, works once)")
 
 
+@pytest.mark.sqlite_only
 async def test_pair_command_json(cli_settings: Settings) -> None:
     lines: list[str] = []
     before = utcnow()
@@ -755,6 +757,7 @@ def test_pairing_links_need_a_safe_engine_address(settings: Settings) -> None:
     assert pairing_links(plain, "K7QM-4XPA") == []
 
 
+@pytest.mark.sqlite_only
 async def test_pair_command_without_a_safe_address_still_gives_the_code(settings: Settings) -> None:
     plain = dataclasses.replace(settings, public_base_url="http://203.0.113.10:8000")
     lines: list[str] = []
@@ -775,6 +778,7 @@ def test_pair_command_rejects_bad_arguments(argv: list[str], capsys: pytest.Capt
     capsys.readouterr()
 
 
+@pytest.mark.sqlite_only
 def test_pair_command_from_main_exits_zero(capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
                                            ) -> None:
     monkeypatch.setenv("API_TOKEN", TOKEN)

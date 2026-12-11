@@ -364,6 +364,7 @@ async def test_without_cors_origins_nothing_is_allowed(api: Api) -> None:
 
 
 # ------------------------------------------------------------------------------------------------ system
+@pytest.mark.sqlite_only
 async def test_health_and_config(settings: Settings, session_factory: async_sessionmaker[AsyncSession],
                                  tmp_path: Path) -> None:
     async with serve(settings, session_factory, tmp_path) as api:
