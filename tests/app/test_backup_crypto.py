@@ -13,6 +13,9 @@ from wse.app.settings import Settings
 
 from .factories import make_campaign
 
+# The backup is a SQLite file copy; on PostgreSQL the operator uses pg_dump instead.
+pytestmark = pytest.mark.sqlite_only
+
 PASS = "correct horse battery staple 42"
 
 
