@@ -633,8 +633,11 @@ def _settle(record: dict[str, Any], reading: _Reading, subs: Sequence[FetchResul
         signals["redirected_to"] = offsite_to
         if state in FIRST_PARTY_STATES:
             signals["offsite_redirect"] = True  # identity holds; the site lives on another domain
-        elif state not in ("parked_or_placeholder", "franchise_or_brand"):
+        elif state == "unrelated_page":
             state = "redirect_offsite"
+        # Regression: any other off-site redirect (a page naming the business without its phone, such as its
+        # renamed site) became redirect_offsite, read as UNRELATED: a definitive negative that allowed the explicit
+        # "we couldn't find a website" email. It keeps its own state (ambiguous_name_match: never definitive).
     if state in ("unrelated_page", "redirect_offsite") and _thin([page, *extra]):
         # A client-rendered shell or splash page: live, but nothing to judge. Never definitive.
         signals["thin_page"] = True

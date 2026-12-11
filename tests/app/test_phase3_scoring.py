@@ -174,12 +174,15 @@ def test_no_site_needs_more_than_missing_records_and_dead_guesses() -> None:
     checked = decide(listed(), scan(), searched(), facts=FACTS, has_profiles=False)
     assert (checked.status, checked.reason, checked.target) == (
         WebsiteStatus.NO_SITE, ReasonCode.NO_WEBSITE_EVIDENCE, Target.ACTIVE)
+    # Regression: a phone-judged guess or an index lookup used to stand in for the web search. Neither can see
+    # a site on a domain we did not guess, so without a completed search there is no claim.
     other = SiteProbe(target="c0.test", verdict=Verdict.UNRELATED, via="candidate", identity="unrelated_page")
     judged = decide(listed(), scan(probes=[other]), None, facts=FACTS, has_profiles=False)
-    assert judged.confidence.components["phone"] == 10.0 and judged.target is Target.ACTIVE
+    assert judged.confidence.components["phone"] == 10.0 and judged.target is Target.DISQUALIFY
+    assert decide(listed(), scan(probes=[other]), searched(), facts=FACTS, has_profiles=False).target is Target.ACTIVE
     indexed = scan()
     indexed.index_used = True
-    assert decide(listed(), indexed, None, facts=FACTS, has_profiles=False).target is Target.ACTIVE  # 20+25+5
+    assert decide(listed(), indexed, None, facts=FACTS, has_profiles=False).target is Target.DISQUALIFY
 
 
 def test_agreeing_missing_records_are_still_missing_records() -> None:
@@ -191,9 +194,9 @@ def test_agreeing_missing_records_are_still_missing_records() -> None:
     # A campaign that lowers its threshold still gets no claim from missing records alone.
     lax = decide(listed(), scan(), None, facts=FACTS, has_profiles=False, sources=2, min_confidence=30)
     assert lax.target is Target.DISQUALIFY
-    # Absence claims that rest on observing the listed URL are not affected.
+    # A dead listed URL alone is not enough either: the business may have moved to a new domain.
     broken = decide(listed(ListedKind.SITE, Verdict.BROKEN), scan(), None, facts=FACTS, has_profiles=False)
-    assert broken.target is Target.ACTIVE
+    assert broken.target is Target.DISQUALIFY
 
 
 @pytest.mark.parametrize(("check", "profiles", "status", "reason"), [
@@ -205,9 +208,12 @@ def test_agreeing_missing_records_are_still_missing_records() -> None:
     (listed(ListedKind.SITE, Verdict.SOCIAL), False, WebsiteStatus.SOCIAL_ONLY, ReasonCode.SOCIAL_ONLY),
 ])
 def test_absence_claims(check: ListedCheck, profiles: bool, status: WebsiteStatus, reason: ReasonCode) -> None:
-    decision = decide(check, scan(), None, facts=FACTS, has_profiles=profiles)
+    decision = decide(check, scan(), searched(), facts=FACTS, has_profiles=profiles)
     assert (decision.status, decision.reason, decision.target) == (status, reason, Target.ACTIVE)
-    assert decision.confidence.value <= NO_SEARCH_CAP
+    # Regression: the same claim without a completed web search made the business a lead.
+    unchecked = decide(check, scan(), None, facts=FACTS, has_profiles=profiles)
+    assert (unchecked.reason, unchecked.target) == (ReasonCode.LOW_CONFIDENCE, Target.DISQUALIFY)
+    assert unchecked.confidence.value <= NO_SEARCH_CAP
 
 
 def test_transient_listed_site_is_retried_never_claimed() -> None:
@@ -247,8 +253,9 @@ def test_below_threshold_with_transient_failures_is_retried() -> None:
 def test_below_threshold_without_transients_is_disqualified() -> None:
     ambiguous = SiteProbe(target="c0.test", verdict=Verdict.AMBIGUOUS, via="candidate")
     decision = decide(listed(), scan(probes=[ambiguous]), None, facts=FACTS, has_profiles=False)
+    # A live site that may be theirs is not "no site": it stays unresolved, and is never pitched.
     assert (decision.status, decision.reason, decision.target) == (
-        WebsiteStatus.NO_SITE, ReasonCode.LOW_CONFIDENCE, Target.DISQUALIFY)
+        WebsiteStatus.UNRESOLVED, ReasonCode.LOW_CONFIDENCE, Target.DISQUALIFY)
 
 
 def test_threshold_is_respected() -> None:

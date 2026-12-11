@@ -76,6 +76,13 @@ def serper(handler: Callable[[httpx.Request], httpx.Response]) -> tuple[SerperSe
     return SerperSearch("test-key-not-real", client=api), api
 
 
+def nothing_found() -> tuple[SerperSearch, httpx.AsyncClient]:
+    """A completed web search that finds only a directory listing: the independent check every absence claim
+    (no site, social only, broken, parked) needs."""
+    return serper(lambda request: httpx.Response(
+        200, json={"organic": [{"title": "Yelp", "link": "https://www.yelp.com/biz/x"}]}))
+
+
 # ----------------------------------------------------------------------------------- has a website
 
 
@@ -143,18 +150,34 @@ async def test_campaign_threshold_blocks_weak_claims(session: AsyncSession, sett
 
 async def test_broken_listed_site(session: AsyncSession, settings: Settings) -> None:
     lead = await add_lead(session, listed_website="https://gone-plumbing.test/")
-    async with make_client(settings, None, FakeResolver()) as client:
-        outcome = await run(session, lead, settings, client)
+    provider, api = nothing_found()
+    async with api, make_client(settings, None, FakeResolver()) as client:
+        outcome = await run(session, lead, settings, client, search=provider)
     assert (outcome.state, outcome.website_status, outcome.reason) == (
         LeadState.ACTIVE_NO_SITE, WebsiteStatus.BROKEN_SITE, ReasonCode.WEBSITE_BROKEN)
-    assert outcome.confidence_score == 60  # capped: no independent search
+
+
+@pytest.mark.parametrize("over", [{"listed_website": "https://gone-plumbing.test/"},
+                                  {"listed_website": "https://www.facebook.com/exampleplumbing1"},
+                                  {"socials": ["https://www.instagram.com/exampleplumbing1"]}])
+async def test_no_absence_claim_without_a_web_search(session: AsyncSession, settings: Settings,
+                                                     over: dict[str, Any]) -> None:
+    """Regression: a dead listed site or a social profile alone made the business a lead (broken / social only)
+    with no web search, so a business with a working site elsewhere could be pitched."""
+    lead = await add_lead(session, **over)
+    async with make_client(settings, None, FakeResolver()) as client:
+        outcome = await run(session, lead, settings, client, search=None)
+    assert (outcome.state, outcome.reason) == (LeadState.DISQUALIFIED, ReasonCode.LOW_CONFIDENCE)
+    decision = next(r for r in await evidence(session, lead.id) if r.kind == "decision").detail
+    assert decision["notes"][-1] == "no independent check completed"
 
 
 async def test_parked_listed_site(session: AsyncSession, settings: Settings, web: LocalWeb) -> None:
     web.page("exampleplumbing1.test", PARKED_PAGE)
     lead = await add_lead(session, listed_website="exampleplumbing1.test")
-    async with make_client(settings, web, FakeResolver()) as client:
-        outcome = await run(session, lead, settings, client)
+    provider, api = nothing_found()
+    async with api, make_client(settings, web, FakeResolver()) as client:
+        outcome = await run(session, lead, settings, client, search=provider)
     assert (outcome.state, outcome.website_status, outcome.reason) == (
         LeadState.ACTIVE_NO_SITE, WebsiteStatus.PARKED, ReasonCode.WEBSITE_PARKED)
 
@@ -163,8 +186,9 @@ async def test_parked_listed_site(session: AsyncSession, settings: Settings, web
                                   {"socials": ["https://www.instagram.com/exampleplumbing1"]}])
 async def test_social_only(session: AsyncSession, settings: Settings, over: dict[str, Any]) -> None:
     lead = await add_lead(session, **over)
-    async with make_client(settings, None, FakeResolver()) as client:
-        outcome = await run(session, lead, settings, client)
+    provider, api = nothing_found()
+    async with api, make_client(settings, None, FakeResolver()) as client:
+        outcome = await run(session, lead, settings, client, search=provider)
     assert (outcome.state, outcome.website_status, outcome.reason) == (
         LeadState.ACTIVE_NO_SITE, WebsiteStatus.SOCIAL_ONLY, ReasonCode.SOCIAL_ONLY)
 
@@ -176,8 +200,21 @@ async def test_ambiguous_candidate_is_low_confidence(session: AsyncSession, sett
     async with make_client(settings, web, FakeResolver()) as client:
         outcome = await run(session, lead, settings, client)
     assert (outcome.state, outcome.website_status, outcome.reason) == (
-        LeadState.DISQUALIFIED, WebsiteStatus.NO_SITE, ReasonCode.LOW_CONFIDENCE)
-    assert outcome.confidence_score == 40
+        LeadState.DISQUALIFIED, WebsiteStatus.UNRESOLVED, ReasonCode.LOW_CONFIDENCE)
+    decision = next(r for r in await evidence(session, lead.id) if r.kind == "decision").detail
+    assert decision["notes"] == ["a live site that may be theirs could not be ruled out: exampleplumbing1.com"]
+
+
+async def test_an_ambiguous_site_blocks_the_claim_even_after_a_clean_search(
+        session: AsyncSession, settings: Settings, web: LocalWeb) -> None:
+    """Regression: a live guessed domain naming the trade but not proven theirs only cost 15 points, so with a
+    clean search the business was still pitched as having no website."""
+    web.page("exampleplumbing1.com", "<html><title>Welcome</title><body><p>Plumbing and drains.</p></body></html>")
+    lead = await add_lead(session)
+    provider, api = nothing_found()
+    async with api, make_client(settings, web, FakeResolver()) as client:
+        outcome = await run(session, lead, settings, client, search=provider)
+    assert (outcome.state, outcome.website_status) == (LeadState.DISQUALIFIED, WebsiteStatus.UNRESOLVED)
 
 
 async def test_live_unattributed_listed_site(session: AsyncSession, settings: Settings, web: LocalWeb) -> None:
@@ -440,14 +477,15 @@ async def test_search_is_skipped_when_a_site_is_already_found(session: AsyncSess
 # ---------------------------------------------------------------------------- idempotency and races
 
 
-BROKEN_LISTING = "https://gone-plumbing.test/"  # NXDOMAIN: a definitive BROKEN_SITE claim without search
+BROKEN_LISTING = "https://gone-plumbing.test/"  # NXDOMAIN: a definitive BROKEN_SITE claim (with a search)
 
 
 async def test_rerun_after_a_decision_is_a_no_op(session: AsyncSession, settings: Settings) -> None:
     lead = await add_lead(session, listed_website=BROKEN_LISTING)
-    async with make_client(settings, None, FakeResolver()) as client:
-        first = await run(session, lead, settings, client)
-        again = await run(session, lead, settings, client)
+    provider, api = nothing_found()
+    async with api, make_client(settings, None, FakeResolver()) as client:
+        first = await run(session, lead, settings, client, search=provider)
+        again = await run(session, lead, settings, client, search=provider)
     assert first.state is LeadState.ACTIVE_NO_SITE
     assert again.skipped == "state" and not again.changed and again.state is LeadState.ACTIVE_NO_SITE
     assert again.confidence_score == first.confidence_score
@@ -459,18 +497,23 @@ async def test_concurrent_verifiers_write_once(session_factory: async_sessionmak
                                                settings: Settings) -> None:
     async with session_factory() as setup:
         lead_id = (await add_lead(setup, listed_website=BROKEN_LISTING)).id
-    async with session_factory() as a, session_factory() as b, \
+    provider, api = nothing_found()
+    async with session_factory() as a, session_factory() as b, api, \
             make_client(settings, None, FakeResolver()) as client:
         lead_a = await a.get_one(BusinessLead, lead_id)
         lead_b = await b.get_one(BusinessLead, lead_id)  # same snapshot: DISCOVERED
-        won = await run(a, lead_a, settings, client)
-        lost = await run(b, lead_b, settings, client)
+        won = await run(a, lead_a, settings, client, search=provider)
+        lost = await run(b, lead_b, settings, client, search=provider)
     assert won.changed and won.state is LeadState.ACTIVE_NO_SITE
     assert lost.skipped == "lost_race" and not lost.changed
     async with session_factory() as check:
         count = await check.scalar(select(func.count()).select_from(VerificationEvidence)
                                    .where(VerificationEvidence.lead_id == lead_id))
-        assert count == len(await evidence(check, lead_id)) == won.evidence_count
+        rows = await evidence(check, lead_id)
+        assert count == len(rows)
+        # The winner's run wrote its evidence once; the loser keeps only the searches it paid for.
+        assert sum(1 for r in rows if r.detail.get("run_id") == won.run_id) == won.evidence_count
+        assert all(r.kind == "search_query" for r in rows if r.detail.get("run_id") != won.run_id)
         assert len(await history(check, lead_id)) == 2
 
 
@@ -568,8 +611,9 @@ async def test_own_client_from_a_resolver_never_reaches_loopback(session: AsyncS
     lead = await add_lead(session, listed_website="http://exampleplumbing1.test/")
     outcome = await verify_lead(session, lead, settings, resolver=resolver, search=False)
     await session.commit()
-    # Without the test hook the loopback answer is refused: the listed site counts as broken.
-    assert outcome.website_status is WebsiteStatus.BROKEN_SITE
+    # Without the test hook the loopback answer is refused. A private-only DNS answer is the resolver's doing (a
+    # local filter), not evidence the site is down: the listed site stays unattributed, never "broken".
+    assert outcome.website_status is WebsiteStatus.UNRESOLVED
     assert web.requests == []
 
 
