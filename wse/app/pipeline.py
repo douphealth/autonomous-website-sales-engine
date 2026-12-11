@@ -932,7 +932,12 @@ async def _process_all(run: _Run, lead_ids: Sequence[str], concurrency: int) -> 
             if await run.stopped():
                 counts["stopped"] += 1
                 return
-            counts[await process_lead(run, lead_id)] += 1
+            try:
+                counts[await process_lead(run, lead_id)] += 1
+            except Exception as exc:  # e.g. no database connection free in time: recorded, tried next run
+                counts["crashed"] += 1
+                log.error("lead %s: task crashed (%s)", lead_id, type(exc).__name__)
+                await _record_failure(run, lead_id, "run", exc, count=False)
 
     results = await asyncio.gather(*(one(lead_id) for lead_id in lead_ids), return_exceptions=True)
     for result in results:

@@ -27,6 +27,7 @@ from typing import Any, Final, Literal
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from wse.app.db import release_connection
 from wse.app.models import BusinessLead, Campaign, VerificationEvidence, WebsiteStatus
 from wse.app.queue import backoff_delay
 from wse.app.settings import Settings, get_settings
@@ -270,6 +271,7 @@ async def verify_lead(
         own_search = provider is not None
     index: DomainIndexLookup | None = default_domain_index() if isinstance(domain_index, str) else domain_index
 
+    await release_connection(session)  # the checks below are network waits: no pooled connection held
     try:
         listed = await check_listed(client, facts, listed_raw)
         # Skip exactly what the listed probe covered (its host, not its registrable domain), and give the

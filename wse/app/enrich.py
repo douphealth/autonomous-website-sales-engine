@@ -52,6 +52,7 @@ from ..text import (
     registrable,
 )
 from . import spend
+from .db import release_connection
 from .models import BusinessLead, WebsiteStatus, utcnow
 from .settings import Settings
 from .states import LeadState, ReasonCode, transition
@@ -418,6 +419,7 @@ async def enrich_lead(session: AsyncSession, lead: BusinessLead, settings: Setti
         client = hunter or HunterClient(settings.hunter_api_key, timeout=max(settings.http_timeout_s, 5.0))
     if not emails and client is not None and searched:
         found: tuple[HunterEmail, ...] = ()
+        await release_connection(session)  # a network wait: no pooled connection held meanwhile
         try:  # a paid lookup: reserve its cost first (wse.app.spend)
             reservation = await spend.reserve("hunter", "email_lookup", HUNTER_SEARCH_RESERVE_USD)
         except spend.BudgetExceeded:
