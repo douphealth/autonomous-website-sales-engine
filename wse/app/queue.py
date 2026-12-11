@@ -47,6 +47,10 @@ ARQ_QUEUE_NAME = "arq:queue"
 log = logging.getLogger("wse.app.queue")
 _rng = random.SystemRandom()
 _REGISTRY: dict[str, JobFunc] = {}
+#: Jobs the in-process queue runs on a worker of their own (``@job(name, own_worker=True)``), so long jobs filling
+#: every slot can never hold them back. Regression: with as many campaign runs as WORKER_CONCURRENCY, the scheduler
+#: tick (sends, follow-ups, backups, take-downs) waited until a campaign finished.
+_OWN_WORKER: set[str] = set()
 
 
 class UnknownJobError(KeyError):
@@ -93,8 +97,9 @@ class JobQueue(Protocol):
         ...
 
 
-def job(name: str) -> Callable[[F], F]:
-    """Register an ``async def fn(ctx: JobContext, **kwargs)`` under ``name``."""
+def job(name: str, *, own_worker: bool = False) -> Callable[[F], F]:
+    """Register an ``async def fn(ctx: JobContext, **kwargs)`` under ``name``. ``own_worker``: the in-process queue
+    runs it on a dedicated worker, never behind long jobs (keep such jobs short and few)."""
     if not isinstance(name, str) or not name.strip():
         raise ValueError("job name must be a non-empty string")
 
@@ -106,6 +111,8 @@ def job(name: str) -> Callable[[F], F]:
         if existing is not None and existing is not fn and _qualified(existing) != _qualified(fn):
             raise ValueError(f"job {name!r} is already registered to {_qualified(existing)}")
         _REGISTRY[name] = fn
+        if own_worker:
+            _OWN_WORKER.add(name)
         return fn
 
     return register
@@ -130,6 +137,7 @@ def get_job(name: str) -> JobFunc:
 def unregister(name: str) -> None:
     """Remove a job (tests)."""
     _REGISTRY.pop(name, None)
+    _OWN_WORKER.discard(name)
 
 
 def autodiscover(modules: Iterable[str] = JOB_MODULES) -> list[str]:
@@ -215,6 +223,7 @@ class InProcessQueue:
         self._http = http
         self._context: JobContext | None = None
         self._ready: asyncio.Queue[_Item] = asyncio.Queue()
+        self._ready_own: asyncio.Queue[_Item] = asyncio.Queue()  # jobs registered with own_worker=True
         self._active: set[str] = set()  # queued, deferred, waiting to retry, or running
         self._idle = asyncio.Event()
         self._idle.set()
@@ -257,7 +266,7 @@ class InProcessQueue:
         if defer_s > 0:
             self._schedule(item, defer_s)
         else:
-            self._ready.put_nowait(item)
+            self._lane(item.name).put_nowait(item)
         return True
 
     async def start(self) -> None:
@@ -268,6 +277,7 @@ class InProcessQueue:
         self._started = True
         self._workers = [asyncio.create_task(self._worker(), name=f"wse-job-worker-{n}")
                          for n in range(self.concurrency)]
+        self._workers.append(asyncio.create_task(self._worker(self._ready_own), name="wse-job-worker-own"))
 
     async def stop(self) -> None:
         if self._stopped:
@@ -309,25 +319,29 @@ class InProcessQueue:
         await self.stop()
 
     # -- internals -------------------------------------------------------------------------
+    def _lane(self, name: str) -> asyncio.Queue[_Item]:
+        return self._ready_own if name in _OWN_WORKER else self._ready
+
     def _schedule(self, item: _Item, delay_s: float) -> None:
         async def release() -> None:
             await asyncio.sleep(delay_s)
-            self._ready.put_nowait(item)
+            self._lane(item.name).put_nowait(item)
 
         task = asyncio.create_task(release(), name=f"wse-job-timer-{item.job_id}")
         self._timers.add(task)
         task.add_done_callback(self._timers.discard)
 
-    async def _worker(self) -> None:
+    async def _worker(self, ready: asyncio.Queue[_Item] | None = None) -> None:
         me = asyncio.current_task()
+        source = ready if ready is not None else self._ready
         while True:
-            item = await self._ready.get()
+            item = await source.get()
             self._running += 1
             try:
                 await self._run(item)
             finally:
                 self._running -= 1
-                self._ready.task_done()
+                source.task_done()
             if me is not None and me.cancelling():
                 # stop() cancelled this worker but the job swallowed the CancelledError and returned.
                 raise asyncio.CancelledError
@@ -444,6 +458,17 @@ class ArqQueue:
             return False
         self._enqueued += 1
         return True
+
+    async def release_stale(self, job_id: str) -> bool:
+        """Clear the in-progress marker a killed worker left on ``job_id``, so a live worker picks the job up now.
+
+        ARQ keeps that marker for its longest job timeout plus 10 s (6 h, from the campaign run), so a worker killed
+        mid-run stalled the campaign for hours. Call only when nothing runs the job: the scheduler calls it for a
+        campaign whose run lease has expired (a live run renews it every 30 s). True when a marker was cleared."""
+        from arq.constants import in_progress_key_prefix
+
+        await self.start()
+        return bool(await self._pool.delete(in_progress_key_prefix + job_id))
 
     async def _release_finished(self, job_id: str) -> bool:
         """Delete the stored result of a finished ``job_id`` so the id can be queued again.

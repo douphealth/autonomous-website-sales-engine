@@ -259,8 +259,10 @@ def phone_checked(facts: BusinessFacts, probes: Iterable[SiteProbe], search: Sea
 
 
 def independent_check(scan: CandidateScan, probes: Iterable[SiteProbe], search: SearchCheck | None) -> bool:
-    """True when a check that could have found a site the records missed completed: a search query,
-    the local Common Crawl index, or a probe that read and judged a page."""
+    """True when a check that could have found a site the records missed completed: a search query, the local
+    Common Crawl index (free), or a probe that read and judged a page (free). The engine qualifies leads without a
+    paid search provider; the pitch only says "no website" when a search also found none
+    (``outreach.guards.has_independent_absence_check``), so a lead found by the free checks gets neutral wording."""
     return bool((search is not None and search.completed) or scan.index_used or any(p.page_judged for p in probes))
 
 
@@ -277,6 +279,11 @@ def site_record(probe: SiteProbe, *, checked_at: str | None = None) -> dict[str,
     if checked_at:
         record["checked_at"] = checked_at
     return record
+
+
+#: Claims that a business lacks a working website of its own: each needs a completed web search.
+ABSENCE_CLAIMS = frozenset({WebsiteStatus.NO_SITE, WebsiteStatus.SOCIAL_ONLY, WebsiteStatus.BROKEN_SITE,
+                            WebsiteStatus.PARKED})
 
 
 def decide(listed: ListedCheck, scan: CandidateScan, search: SearchCheck | None, *, facts: BusinessFacts,
@@ -339,8 +346,12 @@ def decide(listed: ListedCheck, scan: CandidateScan, search: SearchCheck | None,
         unverifiable_sites=sum(1 for p in others if p.verdict is Verdict.UNVERIFIABLE), source_count=sources,
         listed_live_unattributed=listed_unattributed, independent_check=independent)
     any_transient = bool(listed_transient or scan.transient_dns or transient_sites or searches_transient)
-    # Missing records and dead guesses never make a NO_SITE claim, whatever the campaign threshold.
+    # Missing records and dead guesses alone never make a NO_SITE claim, whatever the campaign threshold. (Social
+    # only, broken and parked rest on observing the listed URL; a possible live site still blocks them below.)
     records_only = claim is WebsiteStatus.NO_SITE and not independent
+    # Regression: a live site that may be theirs (bot-blocked, unreadable, or naming the business without its
+    # phone) only cost 10-15 points, so the business was still pitched as having no website.
+    unruled = sorted({p.target for p in others if p.verdict in (Verdict.UNVERIFIABLE, Verdict.AMBIGUOUS)})
 
     if listed_transient:
         return Decision(WebsiteStatus.UNRESOLVED, ReasonCode.UNRESOLVED, Target.RETRY, score,
@@ -351,6 +362,10 @@ def decide(listed: ListedCheck, scan: CandidateScan, search: SearchCheck | None,
     if listed_unattributed:
         return Decision(WebsiteStatus.UNRESOLVED, ReasonCode.LOW_CONFIDENCE, Target.DISQUALIFY, score,
                         notes=tuple(notes))
+    if unruled and claim in ABSENCE_CLAIMS:
+        return Decision(WebsiteStatus.UNRESOLVED, ReasonCode.LOW_CONFIDENCE, Target.DISQUALIFY, score,
+                        notes=(*notes, "a live site that may be theirs could not be ruled out: "
+                               + ", ".join(unruled[:5])))
     if score.value >= min_confidence and not records_only:
         return Decision(claim, CLAIM_REASON[claim], Target.ACTIVE, score, notes=tuple(notes))
     if any_transient:

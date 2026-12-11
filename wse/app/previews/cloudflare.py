@@ -83,6 +83,10 @@ COMPATIBILITY_DATE = "2026-11-01"
 MAX_BULK_KEYS = 10_000
 MAX_BULK_BYTES = 50 * 1024 * 1024
 MAX_KEY_BYTES = 512
+#: Every published file expires this long after its last upload (Cloudflare deletes it), so a preview nobody
+#: re-publishes never stays public for ever. Regression: uploads set no expiry and the worker served any key.
+PREVIEW_TTL_DAYS = 60
+PREVIEW_TTL_S = PREVIEW_TTL_DAYS * 24 * 3600
 #: Leads whose previews are never published.
 UNPUBLISHED_STATES = frozenset({LeadState.DISQUALIFIED})
 #: Host names that never resolve publicly (RFC 2606, RFC 6761, RFC 6762, RFC 8375) or are used only
@@ -181,11 +185,22 @@ def normalize_hostname(hostname: str) -> str:
     return host
 
 
+UNOFFICIAL_TITLE = "<title>Unofficial preview: "
+
+
+def has_unofficial_label(html: object) -> bool:
+    """True when a stored page carries the current unofficial-preview labelling. Regression: previews built before the
+    label existed said only "Free preview made for X" and kept being served (and published) until rebuilt."""
+    return isinstance(html, str) and UNOFFICIAL_TITLE in html
+
+
 def publish_problem(export: PreviewExport, hostname: str | None) -> str | None:
     """Why ``export`` would be broken on the public host (a short code), or None when it can be published."""
     html = export.files.get("index.html")
     if not isinstance(html, str):
         return "no_index_html"
+    if not has_unofficial_label(html):
+        return "old_label_rebuild_needed"
     canonical, claim = page_urls(html)
     if claim is None or not is_public_https(claim):
         return "claim_url_not_public"
@@ -204,7 +219,8 @@ def kv_entries(previews: Sequence[PreviewExport]) -> list[dict[str, Any]]:
             key = f"{p.slug}/{path.lstrip('/')}"
             if len(key.encode("utf-8")) > MAX_KEY_BYTES:
                 raise ValueError("a preview key exceeds the 512-byte KV key limit")
-            out.append({"key": key, "value": content, "metadata": {"version": p.version}})
+            out.append({"key": key, "value": content, "metadata": {"version": p.version},
+                        "expiration_ttl": PREVIEW_TTL_S})
     return out
 
 
@@ -429,9 +445,13 @@ async def deploy(session_factory: async_sessionmaker[AsyncSession], settings: Se
         if hostname:
             await cf.attach_domain(hostname, opts.script_name, zone_id=opts.zone_id, zone_name=opts.zone_name)
         summary["pruned"] = 0
-        if opts.prune and not opts.slugs:
+        if opts.prune:
             wanted = {str(e["key"]) for e in entries}
-            stale = [k for k in await cf.list_keys(namespace_id) if k not in wanted]
+            # With --slug, only those slugs' keys: a named preview that may no longer be published (suppressed,
+            # disqualified) is taken down. Regression: --slug skipped pruning entirely.
+            prefixes = tuple(f"{slug}/" for slug in opts.slugs)
+            stale = [k for k in await cf.list_keys(namespace_id)
+                     if k not in wanted and (not prefixes or k.startswith(prefixes))]
             summary["pruned"] = await cf.bulk_delete(namespace_id, stale) if stale else 0
     finally:
         if own:
@@ -440,6 +460,47 @@ async def deploy(session_factory: async_sessionmaker[AsyncSession], settings: Se
         await _record_published(session_factory, previews, hostname)
         summary["published_urls"] = len(previews)
     return summary
+
+
+async def unpublish_removed(session_factory: async_sessionmaker[AsyncSession], settings: Settings, *,
+                            namespace_title: str = DEFAULT_NAMESPACE, http: httpx.AsyncClient | None = None) -> int:
+    """Take down the public copy of every published preview that may no longer be published (its business was
+    disqualified, unsubscribed, complained, asked for it to be taken down, or is otherwise suppressed). Returns the
+    number of previews taken down; their ``published_url`` is cleared so no message links them again.
+
+    Regression: suppressing a business hid only the engine's own copy; the Cloudflare copy, which pitch emails link,
+    stayed up until someone ran a full deploy by hand."""
+    async with session_factory() as session:
+        published = sorted(set(await session.scalars(
+            select(PreviewSite.slug).where(PreviewSite.published_url.is_not(None)))))
+        if not published:
+            return 0
+        exports, _suppressed = await _load(session, published)
+    removed = sorted(set(published) - {p.slug for p in exports})
+    if not removed:
+        return 0
+    if not settings.cloudflare_api_token or not settings.cloudflare_account_id:
+        raise CloudflareError(f"{len(removed)} published preview(s) must be taken down, but CLOUDFLARE_API_TOKEN "
+                              "and CLOUDFLARE_ACCOUNT_ID are not set")
+    own = http is None
+    client_http = http or httpx.AsyncClient(timeout=max(settings.http_timeout_s, 60.0))
+    try:
+        cf = CloudflareClient(client_http, token=settings.cloudflare_api_token,
+                              account_id=settings.cloudflare_account_id)
+        namespace_id = await cf.find_namespace(namespace_title)
+        if namespace_id is not None:
+            prefixes = tuple(f"{slug}/" for slug in removed)
+            stale = [k for k in await cf.list_keys(namespace_id) if k.startswith(prefixes)]
+            if stale:
+                await cf.bulk_delete(namespace_id, stale)
+    finally:
+        if own:
+            await client_http.aclose()
+    async with session_factory() as session:
+        for row in await session.scalars(select(PreviewSite).where(PreviewSite.slug.in_(removed))):
+            row.published_url = None
+        await session.commit()
+    return len(removed)
 
 
 async def _record_published(session_factory: async_sessionmaker[AsyncSession], previews: Sequence[PreviewExport],

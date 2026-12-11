@@ -164,11 +164,17 @@ def _favicon(color: str) -> str:
     return "data:image/svg+xml," + quote(svg, safe="")
 
 
+#: Every preview's tab and share title starts with this, so the page is never presented as the business's own site.
+TITLE_PREFIX = "Unofficial preview: "
+
+
 def _title(facts: PreviewFacts) -> str:
     where = f" in {facts.place}" if facts.place else ""
-    title = f"{facts.name} | {facts.label}{where}"
+    title = f"{TITLE_PREFIX}{facts.name} | {facts.label}{where}"
     if len(title) > 70:
-        title = f"{facts.name} | {facts.label}"
+        title = f"{TITLE_PREFIX}{facts.name} | {facts.label}"
+    if len(title) > 70:
+        title = f"{TITLE_PREFIX}{facts.name}"
     return title[:70].rstrip()
 
 
@@ -198,6 +204,15 @@ def _nav(facts: PreviewFacts, copy: SiteCopy) -> list[tuple[str, str]]:
         items.append(("#about", "About"))
     items.append(("#contact", "Contact"))
     return items
+
+
+#: Who the preview says made it when no operator name is configured.
+ANONYMOUS_MAKER = "a web designer"
+
+
+def maker_name(settings: Settings) -> str:
+    """The operator named on every preview, so it is never mistaken for the business's own site."""
+    return (settings.operator_business_name or settings.operator_sender_name or ANONYMOUS_MAKER).strip()
 
 
 def render_preview(lead_or_facts: Any, settings: Settings, *, copy: SiteCopy | None = None,
@@ -233,6 +248,8 @@ def render_preview(lead_or_facts: Any, settings: Settings, *, copy: SiteCopy | N
         "biz": _biz(facts),
         "copy": _copy_view(copy),
         "claim_url": claim_url_for(facts.slug, settings, claim_url),
+        "maker": maker_name(settings),
+        "remove_url": f"{settings.public_base_url.rstrip('/')}/remove/{quote(facts.slug, safe='')}",
         "cta": {"primary": text.primary, "secondary": secondary, "secondary_href": secondary_href,
                 "bar": text.bar, "note": text.note if facts.tel_href else None},
         "nav": _nav(facts, copy),

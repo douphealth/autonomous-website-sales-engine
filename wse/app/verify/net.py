@@ -370,13 +370,20 @@ TRANSIENT_ERRORS = frozenset({
 #: Failures that will repeat for every visitor: the URL cannot serve a page to anyone. Only these may
 #: support a BROKEN claim.
 DEFINITIVE_ERRORS = frozenset({
-    "dns_nxdomain", "dns_nodata", "dns_badname", "connection_refused", "blocked_address",
+    "dns_nxdomain", "dns_nodata", "dns_badname",
+    # Many small sites have no https listener at all, so a refused port is ordinary and permanent. It is still
+    # not enough on its own: every absence claim also needs a completed web search (scoring.ABSENCE_CLAIMS).
+    "connection_refused",
 })
 #: A server answered, but this client could not or would not read it (its TLS stack, or its own
 #: policy). Browsers may well show the site, so these are never evidence of absence.
 UNVERIFIABLE_ERRORS = frozenset({
     "tls_invalid_certificate", "tls_error", "nonstandard_port", "bad_url", "too_many_redirects",
     "blocked_mixed_address", "unsupported_encoding", "bad_encoding",
+    # Regression: an answer with only private addresses (a Pi-hole or office DNS filter answering 0.0.0.0) counted
+    # as a definitive failure, so the operator's own filter could make a listed site "broken". The site may well be
+    # up for everyone else; the fetch stays refused (SSRF protection), it is just not evidence.
+    "blocked_address",
 })
 #: Transient, but not retried inside one fetch: a server that closes the TLS handshake usually does
 #: so every time (no certificate for the name), and the probe moves on to plain http at once. The

@@ -158,6 +158,10 @@ class ConversionKind(StrEnum):
     SUBSCRIPTION_ENDED = "SUBSCRIPTION_ENDED"
     REFUND = "REFUND"
     DISPUTE = "DISPUTE"
+    #: A completed checkout whose bank payment is still settling, and one whose bank payment failed
+    #: (wse.app.outreach.payments). A pending payment stops the pitches like a payment does.
+    PAYMENT_PENDING = "PAYMENT_PENDING"
+    PAYMENT_FAILED = "PAYMENT_FAILED"
 
 
 class SuppressionKind(StrEnum):

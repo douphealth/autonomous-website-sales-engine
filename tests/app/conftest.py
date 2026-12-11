@@ -3,10 +3,12 @@ no inherited app variables, a fresh settings cache and disposed engines."""
 from __future__ import annotations
 
 import dataclasses
+import os
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from wse.app import db
@@ -20,19 +22,48 @@ def sqlite_url(path: Path) -> str:
     return "sqlite+aiosqlite:///" + path.as_posix()
 
 
+#: A real PostgreSQL database (``postgresql+asyncpg://...``) to run the suite against instead of a SQLite file per
+#: test (CI's ``postgres`` job). Every test starts from an empty ``public`` schema. Never point it at data you keep.
+POSTGRES_URL = os.environ.get("WSE_TEST_POSTGRES_URL", "").strip()
+#: A real Redis for the queue tests marked ``redis`` (CI's ``postgres`` job); they are skipped without it.
+REDIS_URL = os.environ.get("WSE_TEST_REDIS_URL", "").strip()
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    for item in items:
+        if POSTGRES_URL and item.get_closest_marker("sqlite_only") is not None:
+            item.add_marker(pytest.mark.skip(reason="exercises the SQLite file itself"))
+        if not REDIS_URL and item.get_closest_marker("redis") is not None:
+            item.add_marker(pytest.mark.skip(reason="needs WSE_TEST_REDIS_URL"))
+
+
 @pytest.fixture(autouse=True)
 def app_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """Isolated data dir (returned) with the app database inside it."""
+    """Isolated data dir (returned) with the app database inside it (or the test PostgreSQL database)."""
     for name in APP_ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
     data = tmp_path / "data"
     data.mkdir()
     monkeypatch.setenv("WSE_DATA_DIR", str(data))
     monkeypatch.setenv(DOTENV_ENV, "")
-    monkeypatch.setenv("DATABASE_URL", sqlite_url(data / "app.sqlite3"))
+    monkeypatch.setenv("DATABASE_URL", POSTGRES_URL or sqlite_url(data / "app.sqlite3"))
     reset_settings_cache()
     yield data
     reset_settings_cache()
+
+
+@pytest.fixture(autouse=True)
+async def _empty_postgres() -> None:
+    """With WSE_TEST_POSTGRES_URL, drop every table before the test (create_all then builds a fresh schema)."""
+    if not POSTGRES_URL:
+        return
+    eng = db.create_engine_for(url=POSTGRES_URL)
+    try:
+        async with eng.begin() as conn:
+            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
+            await conn.execute(text("CREATE SCHEMA public"))
+    finally:
+        await eng.dispose()
 
 
 @pytest.fixture(autouse=True)

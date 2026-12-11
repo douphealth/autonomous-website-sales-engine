@@ -397,6 +397,29 @@ def refunded_leads(moves: Sequence[MoneyMove]) -> set[str]:
     return {lead_id for lead_id in paid if net[lead_id] <= 0}
 
 
+def over_collected(moves: Sequence[MoneyMove]) -> dict[str, tuple[int, str | None]]:
+    """Customers who paid at checkout more than once and still hold the extra: lead id -> (extra cents, currency).
+    The extra is what is left after refunds and lost chargebacks above the largest single checkout payment; it
+    clears when the duplicate is refunded. Renewals are not checkout payments and never count."""
+    paid: dict[str, list[int]] = {}
+    back: Counter[str] = Counter()
+    currency: dict[str, str | None] = {}
+    for move in moves:
+        if not move.lead_id or move.test_mode:
+            continue
+        if move.kind == "payment":
+            paid.setdefault(move.lead_id, []).append(move.cents)
+            currency.setdefault(move.lead_id, move.currency)
+        elif move.cents < 0:
+            back[move.lead_id] += move.cents
+    out: dict[str, tuple[int, str | None]] = {}
+    for lead_id, amounts in paid.items():
+        extra = sum(amounts) + back[lead_id] - max(amounts)
+        if len(amounts) > 1 and extra > 0:
+            out[lead_id] = (extra, currency[lead_id])
+    return out
+
+
 async def subscriptions(session: AsyncSession) -> tuple[int, int, str | None]:
     """``(active subscriptions, monthly recurring revenue in cents, its currency)`` from real payments: a checkout that
     started a subscription counts until Stripe reports it ended. Its monthly price is the offer's, else its latest
@@ -1132,6 +1155,17 @@ async def _customer_attention(session: AsyncSession) -> list[AttentionItem]:
             newest[payment.lead_id] = payment
     ordered = sorted(newest.items(), key=lambda kv: (kv[1].at, kv[1].id), reverse=True)
     items: list[AttentionItem] = []
+    latest = {p.lead_id: p for p in sorted(paid, key=lambda p: (p.at, p.id)) if p.lead_id and not p.test_mode}
+    for lead_id, (extra, cur) in sorted((await _over_collected(session)).items()):
+        last = latest.get(lead_id)
+        if last is None:
+            continue
+        items.append(_attention(
+            f"duplicate_charge:{lead_id}", "duplicate_charge", "high",
+            f"Possible duplicate payment from {_name(last.lead_name)}: refund {money(extra, cur or currency)}",
+            "They paid more than once. Unless they meant to buy twice, refund the extra payment in Stripe; this "
+            "clears when the refund arrives.", last.at, "open_lead", campaign_id=last.campaign_id,
+            lead_id=lead_id))
     for lead_id, payment in ordered[:ATTENTION_PER_KIND]:
         business = _name(payment.lead_name)
         amount = money(payment.amount_cents, payment.currency or currency)
@@ -1146,6 +1180,10 @@ async def _customer_attention(session: AsyncSession) -> list[AttentionItem]:
         items.append(_attention(f"new_customer:{lead_id}", "new_customer", "high", title, detail, payment.at,
                                 "mark_delivered", campaign_id=payment.campaign_id, lead_id=lead_id))
     return items
+
+
+async def _over_collected(session: AsyncSession) -> dict[str, tuple[int, str | None]]:
+    return over_collected(await money_moves(session))
 
 
 async def _campaign_names(session: AsyncSession, ids: Iterable[str]) -> dict[str, str]:

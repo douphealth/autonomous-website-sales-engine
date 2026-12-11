@@ -421,6 +421,8 @@ def test_scan_flags_common_invented_claims(text: str) -> None:
     "Open Monday to Friday, 8:00 AM to 5:00 PM, and Saturday 9 am to 12:00.",  # listed days and times
     "Listed hours: Mon–Fri: 08:00 – 17:00; Sat: 09:00 – 12:00.",
     "Free preview made for Example Plumbing 1.",
+    "Unofficial free preview made for Example Plumbing 1 by a web designer. "
+    "Not created or endorsed by Example Plumbing 1.",
 ])
 def test_scan_allows_rephrased_listed_phone_days_and_times(text: str) -> None:
     facts = plumber_facts(provenance={"opening_hours": "Mo-Fr 08:00-17:00; Sa 09:00-12:00"})

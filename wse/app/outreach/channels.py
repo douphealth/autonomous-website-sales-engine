@@ -283,6 +283,12 @@ class TwilioSmsChannel:
                                data={"To": to, "From": self._from, "Body": message.body},
                                auth=(self._sid, self._token))
         data = _json_object(response)
+        if response.status_code >= 500:
+            # Twilio takes no idempotency key and a gateway error may come after the message was created, so a
+            # retry could text the business twice. Regression: 5xx was retried; now it waits for the operator's
+            # check (Delivery unknown), like a timeout after the request was written.
+            raise ChannelError(f"twilio delivery unknown (HTTP {response.status_code})", transient=False,
+                               delivery_unknown=True, status_code=response.status_code)
         if response.status_code >= 300:
             raise _status_error("twilio", response, data.get("code"))
         sid = data.get("sid")

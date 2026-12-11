@@ -722,3 +722,75 @@ async def test_smtp_failures_and_implicit_tls() -> None:
     assert not any(isinstance(c, tuple) and c[0] == "starttls" for c in FakeSMTP.instances[-1].calls)
     with pytest.raises(ChannelError):
         await implicit.send(_outbound(subject="Hi\r\nBcc: someone@example.invalid"))
+
+
+@pytest.mark.parametrize(("over", "why"), [
+    ({"country": "CA", "region": "ON"}, "outside the US (CA)"),
+    ({"country": "GB", "region": "England"}, "outside the US (GB)"),
+    ({"country": None, "region": "Bavaria"}, "could not be confirmed as US"),
+    ({"country": None, "region": None}, "could not be confirmed as US"),
+])
+async def test_businesses_outside_the_us_are_never_pitched(session: AsyncSession, settings: Settings,
+                                                           over: dict[str, Any], why: str) -> None:
+    """Regression: the country was stored but never checked, so a campaign geocoded to Toronto or London would cold
+    email businesses where that needs prior consent (CASL, PECR/GDPR)."""
+    lead = await seed_lead(session, **over)
+    with pytest.raises(OutreachNotEligible) as err:
+        await queue_outreach(session, lead, dry_settings(settings))
+    assert err.value.reason == "jurisdiction" and why in str(err.value)
+
+
+@pytest.mark.parametrize("over", [{"country": "US", "region": "Texas"}, {"country": None, "region": "TX"},
+                                  {"country": "usa", "region": None}])
+async def test_us_businesses_pass_the_jurisdiction_gate(session: AsyncSession, settings: Settings,
+                                                        over: dict[str, Any]) -> None:
+    lead = await seed_lead(session, **over)
+    assert await queue_outreach(session, lead, dry_settings(settings)) is not None
+
+
+async def test_live_send_rechecks_the_jurisdiction(session: AsyncSession, settings: Settings,
+                                                   deliverable: None) -> None:
+    """A pitch queued before the business's country was corrected (or merged in) is blocked at send time."""
+    s = live_settings(settings)
+    lead = await seed_lead(session)
+    message = await queue_outreach(session, lead, s)
+    await approve(session, [message.id])
+    lead.country = "CA"
+    await session.commit()
+    refusing = HttpEmailStandIn("re_fixture_key", http=Recorder(refuse).client())
+    report = await send_due(session, s, channel=refusing, now=LIVE_NOW)
+    assert report.blocked == 1 and report.sent == 0
+    assert "outside the US (CA)" in ((await _fresh(session, message)).error or "")
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+async def test_twilio_gateway_error_is_never_resent(session: AsyncSession, settings: Settings, deliverable: None,
+                                                     status: int) -> None:
+    """Regression: a Twilio 5xx was retried, but the message may already exist and Twilio takes no idempotency key,
+    so the business could get the same text twice. It now waits for the operator's check (delivery unknown)."""
+    s = live_settings(settings, twilio_account_sid=TWILIO_SID, twilio_auth_token="fixture-token",
+                      twilio_from_number="+16145550100")
+    lead = await seed_lead(session, email=None, phone="(614) 555-0177")
+    await record_sms_consent(session, lead, source="operator")
+    message = await queue_outreach(session, lead, s)
+    await session.commit()
+    recorder = Recorder(lambda request: httpx.Response(status, json={"code": 20500}))
+    twilio = TwilioSmsChannel(TWILIO_SID, "fixture-token", "+16145550100", http=recorder.client())
+    await send_due(session, s, channel=twilio, now=LIVE_NOW)
+    await send_due(session, s, channel=twilio, now=LIVE_NOW + timedelta(hours=1))
+    assert len(recorder.requests) == 1  # one POST, never repeated
+    fresh = await _fresh(session, message)
+    # FAILED with the "delivery unknown" prefix: the Messages page asks the operator whether it arrived.
+    assert fresh.status == OutreachStatus.FAILED and (fresh.error or "").startswith("delivery unknown")
+
+
+async def test_twilio_rate_limit_is_retried(session: AsyncSession, settings: Settings, deliverable: None) -> None:
+    """A 429 means Twilio refused the request, so a retry cannot duplicate the text."""
+    try:
+        await TwilioSmsChannel(TWILIO_SID, "t", "+16145550100", http=Recorder(
+            lambda request: httpx.Response(429, json={"code": 20429})).client()).send(
+            OutboundMessage(message_id="m", channel=Channel.SMS, to="+16145550177", body="hi"))
+    except ChannelError as exc:
+        assert exc.transient and not exc.delivery_unknown
+    else:
+        raise AssertionError("a 429 must raise")

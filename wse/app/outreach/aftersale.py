@@ -83,11 +83,18 @@ async def queue_welcome(session: AsyncSession, lead: BusinessLead, settings: Set
     existing = await session.scalar(select(OutreachMessage).where(OutreachMessage.idempotency_key == key))
     if existing is not None:
         return existing
-    address = normalize_email(lead.email or "") or normalize_email(customer_email or "")
+    # Regression: when the lead's own address was suppressed (an old opt-out or bounce), the welcome was dropped even
+    # though the customer gave another address at checkout, and the owner was told there was no email for them.
+    address: str | None = None
+    for candidate in dict.fromkeys(filter(None, (normalize_email(lead.email or ""),
+                                                  normalize_email(customer_email or "")))):
+        hit = await guards.suppression_hit(session, lead_id=lead.id, email=candidate)
+        if hit == SuppressionKind.LEAD:
+            return None  # the business asked not to be contacted at all
+        if hit is None or hit == SuppressionKind.DOMAIN:
+            address = candidate
+            break
     if address is None:
-        return None
-    hit = await guards.suppression_hit(session, lead_id=lead.id, email=address)
-    if hit is not None and hit != SuppressionKind.DOMAIN:
         return None
     campaign = await session.get(Campaign, lead.campaign_id)
     dry_run = settings.dry_run or (campaign is not None and campaign.dry_run)

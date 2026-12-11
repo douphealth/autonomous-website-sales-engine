@@ -36,6 +36,7 @@ from ..models import (
     utcnow,
 )
 from ..settings import Settings
+from ..verify.candidates import state_code
 from .tokens import body_link_valid, has_signing_secret
 
 #: Special-use names (RFC 2606 / RFC 6761) and placeholder domains: never a live destination.
@@ -73,6 +74,26 @@ def operator_problems(settings: Settings) -> list[str]:
     names = {"operator_business_name": "OPERATOR_BUSINESS_NAME", "operator_postal_address": "OPERATOR_POSTAL_ADDRESS",
              "operator_reply_email": "OPERATOR_REPLY_EMAIL"}
     return [f"{env} missing" for attr, env in names.items() if not getattr(settings, attr)]
+
+
+_US_NAMES = frozenset({"US", "USA", "UNITED STATES"})
+
+
+def jurisdiction_problem(lead: BusinessLead) -> str | None:
+    """Why a cold pitch to ``lead`` is not allowed where the business is, or None.
+
+    The engine implements US rules for cold email only (CAN-SPAM: identification, postal address, working opt-out).
+    Canada (CASL), the UK and the EU (PECR, GDPR) need prior consent before a cold email even to a business, so a
+    business outside the US, or one whose location cannot be placed in the US, is never pitched. Regression: the
+    country was stored but never checked, and campaign locations are geocoded worldwide."""
+    country = (lead.country or "").strip().upper()
+    if country:
+        if country in _US_NAMES:
+            return None
+        return f"business is outside the US ({country}); cold outreach there needs prior consent"
+    if state_code(lead.region or ""):
+        return None
+    return "business location could not be confirmed as US (no country, region is not a US state)"
 
 
 def is_reserved_destination(address: str, channel: Channel) -> bool:
@@ -383,7 +404,8 @@ __all__ = [
     "NOTHING_LISTED_OUTCOMES", "PENDING_STATUSES", "PROBE_KINDS", "RESERVED_DOMAINS", "RESERVED_TLDS",
     "SEARCH_KINDS", "SEARCH_SOURCES",
     "active_sequence_conflict", "business_email_domain", "has_independent_absence_check", "in_send_window",
-    "is_operator_address", "is_public_https", "is_reserved_destination", "latest_run", "link_problems",
+    "is_operator_address", "is_public_https", "is_reserved_destination", "jurisdiction_problem", "latest_run",
+    "link_problems",
     "live_send_problems", "mask_names", "message_problems", "normalize_value", "operator_problems",
     "public_url_problem", "record_sms_consent", "send_window_note", "sms_consent", "suppress", "suppress_contact",
     "suppression_hit",

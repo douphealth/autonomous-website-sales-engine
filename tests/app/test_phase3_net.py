@@ -81,14 +81,14 @@ def test_loopback_hook_is_test_only(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(("location", "code", "cls"), [
-    ("http://127.0.0.1/", "blocked_address", FetchClass.FAILED),
-    ("http://169.254.169.254/latest/meta-data/", "blocked_address", FetchClass.FAILED),
-    ("http://10.0.0.5/admin", "blocked_address", FetchClass.FAILED),
-    ("http://192.168.1.10/", "blocked_address", FetchClass.FAILED),
-    ("http://[::1]/", "blocked_address", FetchClass.FAILED),
-    ("http://[::ffff:127.0.0.1]/", "blocked_address", FetchClass.FAILED),
-    ("http://internal.test/", "blocked_address", FetchClass.FAILED),   # resolves to a private address
-    ("http://rebind.test/", "blocked_address", FetchClass.FAILED),     # loopback, but not an allowed test host
+    ("http://127.0.0.1/", "blocked_address", FetchClass.UNVERIFIABLE),
+    ("http://169.254.169.254/latest/meta-data/", "blocked_address", FetchClass.UNVERIFIABLE),
+    ("http://10.0.0.5/admin", "blocked_address", FetchClass.UNVERIFIABLE),
+    ("http://192.168.1.10/", "blocked_address", FetchClass.UNVERIFIABLE),
+    ("http://[::1]/", "blocked_address", FetchClass.UNVERIFIABLE),
+    ("http://[::ffff:127.0.0.1]/", "blocked_address", FetchClass.UNVERIFIABLE),
+    ("http://internal.test/", "blocked_address", FetchClass.UNVERIFIABLE),   # resolves to a private address
+    ("http://rebind.test/", "blocked_address", FetchClass.UNVERIFIABLE),     # loopback, but not an allowed test host
     # One public and one private address: refused as a whole, but browsers may reach the public one, so
     # the refusal is this client's policy, not evidence that the site is down.
     ("http://mixed.test/", "blocked_mixed_address", FetchClass.UNVERIFIABLE),
@@ -393,7 +393,7 @@ def test_connect_errors_are_classified() -> None:
     ("nonstandard_port", FetchClass.UNVERIFIABLE), ("too_many_redirects", FetchClass.UNVERIFIABLE),
     ("bad_url", FetchClass.UNVERIFIABLE), ("blocked_mixed_address", FetchClass.UNVERIFIABLE),
     ("dns_nxdomain", FetchClass.FAILED), ("connection_refused", FetchClass.FAILED),
-    ("blocked_address", FetchClass.FAILED),
+    ("blocked_address", FetchClass.UNVERIFIABLE),
 ])
 def test_only_world_facts_are_definitive(code: str, cls: FetchClass) -> None:
     assert FetchResult(url="https://acme.test/", error=code).fetch_class is cls

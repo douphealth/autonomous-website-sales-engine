@@ -29,7 +29,7 @@ async function welcomeInBatch(api, campaignId, ids) {
 }
 
 const KIND_ICON = {
-  reply: 'reply', new_customer: 'package', approval: 'mail', call: 'phone', delivery_unknown: 'alert',
+  reply: 'reply', new_customer: 'package', duplicate_charge: 'alert', approval: 'mail', call: 'phone', delivery_unknown: 'alert',
   campaign_failed: 'alert', setup: 'checklist',
 };
 

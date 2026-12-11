@@ -77,6 +77,23 @@ def claim_closed() -> HTMLResponse:
     return page("Already claimed", ["This website has already been claimed. Thank you!"])
 
 
+def remove_confirm() -> HTMLResponse:
+    return page("Remove this preview", [
+        "This sample website was made without the business's involvement.",
+        "Click the button to take it down and stop all further messages to this business from us."],
+        form_action="", button="Remove the preview")
+
+
+def remove_done() -> HTMLResponse:
+    return page("Preview removed", ["The preview is taken down and we will not contact this business again. "
+                                    "Sorry for the bother."])
+
+
+def remove_customer() -> HTMLResponse:
+    return page("Remove this preview", ["This website belongs to a customer. Reply to any message from us and we "
+                                        "will take it down for you."])
+
+
 def unsubscribe_confirm() -> HTMLResponse:
     # An empty action posts back to this same URL (works behind any path prefix).
     return page("Unsubscribe", ["Click the button to stop all further messages from us."],

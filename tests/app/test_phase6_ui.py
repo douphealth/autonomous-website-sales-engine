@@ -424,7 +424,8 @@ async def test_ui_origin_on_pages_gets_cors_and_private_network_access(
         assert res.headers["access-control-allow-origin"] == "https://control.example.pages.dev"
 
 
-FIXTURE_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Fixture preview</title></head>"
+FIXTURE_PAGE = ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Unofficial preview: Fixture"
+                "</title></head>"
                 "<body><h1>Fixture preview</h1></body></html>")
 
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import mimetypes
-from datetime import UTC
+from datetime import UTC, timedelta
 from typing import Any
 
 from fastapi import APIRouter
@@ -11,9 +11,9 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Resp
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from wse.app.models import BusinessLead, ConversionEvent, ConversionKind, utcnow
+from wse.app.models import BusinessLead, ConversionEvent, ConversionKind, PreviewSite, utcnow
 from wse.app.outreach.errors import ChannelError, ConfigError
-from wse.app.outreach.inbound import unsubscribe
+from wse.app.outreach.inbound import remove_preview, unsubscribe
 from wse.app.outreach.payments import (
     DEFAULT_OFFER,
     client_reference,
@@ -22,6 +22,7 @@ from wse.app.outreach.payments import (
     payment_link_url,
 )
 from wse.app.outreach.tokens import verify_unsubscribe_token
+from wse.app.previews.cloudflare import PREVIEW_TTL_DAYS, has_unofficial_label
 from wse.app.previews.suppression import suppression_kind
 from wse.app.settings import Settings
 from wse.app.states import LeadState
@@ -65,13 +66,24 @@ async def index(state: StateDep) -> Response:
     return pages.ui_fallback()
 
 
+def preview_expired(preview: PreviewSite, lead: BusinessLead) -> bool:
+    """A preview stops being served ``PREVIEW_TTL_DAYS`` after it was built, as its public copy expires, unless the
+    business became a customer. Regression: the engine served a preview for ever."""
+    if lead.state == LeadState.CLOSED or preview.created_at is None:
+        return False
+    built = preview.created_at if preview.created_at.tzinfo else preview.created_at.replace(tzinfo=UTC)
+    return utcnow() - built > timedelta(days=PREVIEW_TTL_DAYS)
+
+
 async def _serve_preview(state: Any, session: Any, slug: str, path: str) -> Response:
     lead = await session.scalar(select(BusinessLead).where(BusinessLead.slug == slug))
     if lead is None or lead.state == LeadState.DISQUALIFIED:
         return pages.not_found()
     preview = (await latest_previews(session, [lead.id])).get(lead.id)
-    if preview is None or await suppression_kind(session, lead) is not None:
+    if preview is None or await suppression_kind(session, lead) is not None or preview_expired(preview, lead):
         return pages.not_found()
+    if not has_unofficial_label((preview.files or {}).get("index.html")):
+        return pages.not_found()  # built before the unofficial label: hidden until rebuilt
     headers = preview_headers(state.settings)
     name = path.strip("/") or "index.html"
     if name in SCREENSHOT_NAMES.values():
@@ -185,6 +197,30 @@ async def checkout_success() -> Response:
     who had just paid saw "Page not found"). It reads nothing from the query and changes nothing: the signed
     webhook records the payment."""
     return pages.checkout_success()
+
+
+@router.get("/remove/{slug}")
+async def remove_page(slug: str, session: SessionDep) -> Response:
+    """Confirmation page for taking a preview down (a GET never removes anything: link scanners fetch links)."""
+    if await session.scalar(select(BusinessLead.id).where(BusinessLead.slug == slug)) is None:
+        return pages.not_found()
+    return pages.remove_confirm()
+
+
+@router.post("/remove/{slug}")
+async def remove_post(slug: str, session: SessionDep) -> Response:
+    lead = await session.scalar(select(BusinessLead).where(BusinessLead.slug == slug))
+    if lead is None:
+        return pages.not_found()
+    try:
+        result = await remove_preview(session, lead)
+        await session.commit()
+    except Exception as exc:  # never show a trace on a public page
+        await session.rollback()
+        log.error("preview removal failed (%s)", type(exc).__name__)
+        return pages.page("Remove this preview", ["We could not process this right now. Reply \"remove\" to the "
+                                                  "message you received and we will take it down."], status=503)
+    return pages.remove_customer() if result == "customer" else pages.remove_done()
 
 
 @router.get("/u/{token}")

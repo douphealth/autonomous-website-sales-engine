@@ -18,8 +18,10 @@ from wse.app.models import (
     LeadTransition,
     OutreachMessage,
     PreviewSite,
+    WebsiteStatus,
 )
 from wse.app.models import VerificationEvidence as Evidence
+from wse.app.outreach.guards import has_independent_absence_check
 from wse.app.outreach.manual import OutcomeNotAllowed, record_opt_out, record_reply_outcome
 from wse.app.pipeline import enqueue_rebuild
 from wse.app.previews.build import BUILDABLE, REBUILD_ONLY
@@ -42,6 +44,14 @@ from . import SessionDep, StateDep
 router = APIRouter(prefix="/api", dependencies=[Depends(require_api)], tags=["leads"])
 
 
+def absence_check(lead: BusinessLead, evidence: list[Evidence]) -> str:
+    """Regression: a lead qualified on the free checks alone looked as verified as one a web search confirmed. Only a
+    NO_SITE verdict claims absence; a broken, parked or social-only listing is an observed fact."""
+    if lead.website_status != WebsiteStatus.NO_SITE:
+        return "not_applicable"
+    return "web_search" if has_independent_absence_check(lead, evidence) else "free_checks_only"
+
+
 @router.get("/leads/{lead_id}", response_model=LeadDetail)
 async def lead_detail(lead_id: str, state: StateDep, session: SessionDep) -> dict[str, Any]:
     lead = await session.get(BusinessLead, lead_id)
@@ -53,8 +63,8 @@ async def lead_detail(lead_id: str, state: StateDep, session: SessionDep) -> dic
     url = public_preview_url(latest.slug, latest.published_url, settings) if served and latest is not None else None
     transitions = await session.scalars(select(LeadTransition).where(LeadTransition.lead_id == lead.id)
                                         .order_by(LeadTransition.at))
-    evidence = await session.scalars(select(Evidence).where(Evidence.lead_id == lead.id)
-                                     .order_by(Evidence.created_at, Evidence.kind))
+    evidence = list(await session.scalars(select(Evidence).where(Evidence.lead_id == lead.id)
+                                          .order_by(Evidence.created_at, Evidence.kind)))
     previews = await session.scalars(select(PreviewSite).where(PreviewSite.lead_id == lead.id)
                                      .order_by(PreviewSite.version.desc()))
     messages = await session.scalars(select(OutreachMessage).where(OutreachMessage.lead_id == lead.id)
@@ -64,6 +74,7 @@ async def lead_detail(lead_id: str, state: StateDep, session: SessionDep) -> dic
     data_dir = state.extras["data_dir"]
     return {
         "lead": lead_detail_out(lead, url),
+        "absence_check": absence_check(lead, evidence),
         "transitions": [{"from_state": str(t.from_state) if t.from_state is not None else None,
                          "to_state": str(t.to_state), "reason_code": t.reason_code, "detail": dict(t.detail or {}),
                          "at": t.at} for t in transitions],

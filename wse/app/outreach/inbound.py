@@ -512,8 +512,28 @@ async def unsubscribe(session: AsyncSession, token: str, settings: Settings) -> 
     return UnsubscribeResult(status="unsubscribed", lead_id=message.lead_id)
 
 
+async def remove_preview(session: AsyncSession, lead: BusinessLead) -> str:
+    """Honour a "remove this preview" request from the preview page: stop all outreach to the business and take its
+    preview down (the engine's copy at once, the public copy at the next scheduler tick). Idempotent; does not commit.
+
+    Returns "removed", "already", or "customer" (a paying customer's site is not removed from a public link: the
+    page tells them to get in touch). Anyone with the link can make this request; it only ever stops contact.
+    Regression: there was no way for a business to have its preview taken down."""
+    if lead.state == LeadState.CLOSED:
+        return "customer"
+    event = ConversionEvent(lead_id=lead.id, campaign_id=lead.campaign_id, kind=ConversionKind.OPT_OUT,
+                            source="preview_removal", external_id=f"remove_preview:{lead.id}",
+                            intent=ReplyIntent.OPT_OUT.value, payload={})
+    if not await _claim_event(session, event):
+        return "already"
+    await guards.suppress(session, SuppressionKind.LEAD, lead.id, "preview_removal")
+    await cancel_pending(session, lead.id, reason="opted_out")
+    await _disqualify(session, lead, ReasonCode.OPTED_OUT, {"event": event.external_id})
+    return "removed"
+
+
 __all__ = [
     "DSN_SENDER", "InboundReply", "ReplyResult", "SIGNATURE_HEADER", "UnsubscribeResult", "fetch_resend_received",
-    "handle_reply", "is_dsn_sender", "parse_reply_payload", "process_reply", "sign_generic", "unsubscribe",
-    "verify_reply_signature", "verify_svix",
+    "handle_reply", "is_dsn_sender", "parse_reply_payload", "process_reply", "remove_preview", "sign_generic",
+    "unsubscribe", "verify_reply_signature", "verify_svix",
 ]

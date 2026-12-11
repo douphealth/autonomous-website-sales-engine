@@ -247,8 +247,9 @@ def test_below_threshold_with_transient_failures_is_retried() -> None:
 def test_below_threshold_without_transients_is_disqualified() -> None:
     ambiguous = SiteProbe(target="c0.test", verdict=Verdict.AMBIGUOUS, via="candidate")
     decision = decide(listed(), scan(probes=[ambiguous]), None, facts=FACTS, has_profiles=False)
+    # A live site that may be theirs is not "no site": it stays unresolved, and is never pitched.
     assert (decision.status, decision.reason, decision.target) == (
-        WebsiteStatus.NO_SITE, ReasonCode.LOW_CONFIDENCE, Target.DISQUALIFY)
+        WebsiteStatus.UNRESOLVED, ReasonCode.LOW_CONFIDENCE, Target.DISQUALIFY)
 
 
 def test_threshold_is_respected() -> None:

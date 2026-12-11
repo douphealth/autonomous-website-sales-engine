@@ -50,6 +50,7 @@ from wse.app.models import (
 from wse.app.outreach.inbound import sign_generic
 from wse.app.outreach.orchestrator import DELIVERY_UNKNOWN
 from wse.app.outreach.tokens import make_unsubscribe_token
+from wse.app.previews.cloudflare import PREVIEW_TTL_DAYS
 from wse.app.settings import Settings, normalize_origin
 from wse.app.states import LeadState, ReasonCode
 
@@ -58,7 +59,8 @@ LOOPBACK = ("127.0.0.1", 50000)
 REMOTE = ("203.0.113.7", 50000)
 BASE = "http://127.0.0.1:8000"
 UI_ORIGIN = "https://fixture-ui.pages.dev"
-PREVIEW_HTML = ("<!doctype html><html lang=\"en\"><head><title>Example Plumbing 1</title></head><body>"
+PREVIEW_HTML = ("<!doctype html><html lang=\"en\"><head><title>Unofficial preview: Example Plumbing 1</title></head>"
+                "<body>"
                 "<a href=\"http://localhost:8000/claim/x\">Claim this website</a><h1>Example Plumbing 1</h1>"
                 "</body></html>")
 CAMPAIGN_KEYS = {"id", "name", "region_query", "region_label", "bbox", "profession", "profession_label", "status",
@@ -364,6 +366,7 @@ async def test_without_cors_origins_nothing_is_allowed(api: Api) -> None:
 
 
 # ------------------------------------------------------------------------------------------------ system
+@pytest.mark.sqlite_only
 async def test_health_and_config(settings: Settings, session_factory: async_sessionmaker[AsyncSession],
                                  tmp_path: Path) -> None:
     async with serve(settings, session_factory, tmp_path) as api:
@@ -724,7 +727,7 @@ async def test_lead_detail_and_rebuild(api: Api) -> None:
                                     source="reply_webhook", intent="QUESTIONS", payload={"text": "hidden"}))
         await session.commit()
     detail = (await api.client.get(f"/api/leads/{lead.id}")).json()
-    assert set(detail) == {"lead", "transitions", "evidence", "previews", "messages", "conversions"}
+    assert set(detail) == {"lead", "absence_check", "transitions", "evidence", "previews", "messages", "conversions"}
     assert set(detail["lead"]) == LEAD_KEYS | {"street", "country", "lat", "lon", "socials", "operating_status",
                                                "sources", "website_audit"}
     assert detail["lead"]["socials"] == ["https://www.facebook.com/exampleplumbing1"]
@@ -1223,3 +1226,88 @@ async def test_the_app_engine_never_puts_sql_parameters_in_errors(settings: Sett
     async with app.router.lifespan_context(app):
         bind = app.state.wse.session_factory.kw["bind"]
         assert bind.sync_engine.hide_parameters is True
+
+
+async def test_old_previews_stop_being_served_unless_the_business_is_a_customer(
+        settings: Settings, session_factory: async_sessionmaker[AsyncSession], tmp_path: Path) -> None:
+    """Regression: a preview was served for ever; it now expires with its public copy (PREVIEW_TTL_DAYS)."""
+    async with serve(settings, session_factory, tmp_path) as api:
+        lead = await add_lead(api.sf, await add_campaign(api.sf), 1)
+        remote = api.as_client(REMOTE)
+        assert (await remote.get(f"/preview/{lead.slug}/")).status_code == 200
+        async with api.sf() as session:
+            await session.execute(update(PreviewSite).where(PreviewSite.lead_id == lead.id).values(
+                created_at=utcnow() - timedelta(days=PREVIEW_TTL_DAYS + 1)))
+            await session.commit()
+        assert (await remote.get(f"/preview/{lead.slug}/")).status_code == 404
+        async with api.sf() as session:
+            await session.execute(update(BusinessLead).where(BusinessLead.id == lead.id)
+                                  .values(state=LeadState.CLOSED))
+            await session.commit()
+        assert (await remote.get(f"/preview/{lead.slug}/")).status_code == 200  # a customer keeps theirs
+
+
+async def test_remove_this_preview_takes_it_down_and_stops_contact(
+        settings: Settings, session_factory: async_sessionmaker[AsyncSession], tmp_path: Path) -> None:
+    """Regression: a business had no way to have its preview taken down."""
+    async with serve(settings, session_factory, tmp_path) as api:
+        lead = await add_lead(api.sf, await add_campaign(api.sf), 1)
+        remote = api.as_client(REMOTE)
+        confirm = await remote.get(f"/remove/{lead.slug}")
+        assert confirm.status_code == 200 and "<form method=\"post\"" in confirm.text
+        assert (await remote.get(f"/preview/{lead.slug}/")).status_code == 200  # a GET removes nothing
+        assert (await remote.post(f"/remove/{lead.slug}")).status_code == 200
+        assert (await remote.get(f"/preview/{lead.slug}/")).status_code == 404
+        assert (await remote.post(f"/remove/{lead.slug}")).status_code == 200  # idempotent
+        async with api.sf() as session:
+            fresh = await session.get(BusinessLead, lead.id)
+            assert fresh is not None and fresh.state == LeadState.DISQUALIFIED
+            assert fresh.reason_code == ReasonCode.OPTED_OUT
+            kinds = list(await session.scalars(select(Suppression.kind).where(Suppression.value == lead.id)))
+            assert kinds == [SuppressionKind.LEAD]
+            events = list(await session.scalars(select(ConversionEvent.source).where(
+                ConversionEvent.lead_id == lead.id)))
+            assert events == ["preview_removal"]
+        assert (await remote.get("/remove/no-such-business")).status_code == 404
+
+        customer = await add_lead(api.sf, await add_campaign(api.sf), 2, state=LeadState.CLOSED)
+        assert "belongs to a customer" in (await remote.post(f"/remove/{customer.slug}")).text
+        assert (await remote.get(f"/preview/{customer.slug}/")).status_code == 200
+
+
+async def test_a_preview_built_before_the_unofficial_label_is_not_served(
+        settings: Settings, session_factory: async_sessionmaker[AsyncSession], tmp_path: Path) -> None:
+    """Regression: previews built before the unofficial label kept being served with the old wording after an update."""
+    async with serve(settings, session_factory, tmp_path) as api:
+        lead = await add_lead(api.sf, await add_campaign(api.sf), 1)
+        remote = api.as_client(REMOTE)
+        assert (await remote.get(f"/preview/{lead.slug}/")).status_code == 200
+        old = PREVIEW_HTML.replace("Unofficial preview: ", "")
+        async with api.sf() as session:
+            await session.execute(update(PreviewSite).where(PreviewSite.lead_id == lead.id)
+                                  .values(files={"index.html": old, "notes.txt": "fixture"}))
+            await session.commit()
+        for path in ("/", "/index.html", "/notes.txt"):
+            assert (await remote.get(f"/preview/{lead.slug}{path}")).status_code == 404
+
+
+async def test_lead_detail_says_whether_a_web_search_confirmed_no_website(api: Api) -> None:
+    """Regression: a lead qualified on the free checks alone looked as verified as one a web search confirmed."""
+    campaign = await add_campaign(api.sf)
+    lead = await add_lead(api.sf, campaign, 1, state=LeadState.PREVIEW_BUILT)
+    async with api.sf() as session:
+        await session.execute(update(BusinessLead).where(BusinessLead.id == lead.id)
+                              .values(website_status=WebsiteStatus.NO_SITE))
+        session.add(VerificationEvidence(lead_id=lead.id, kind="common_crawl", source="index", outcome="no_match"))
+        await session.commit()
+    detail = (await api.client.get(f"/api/leads/{lead.id}")).json()
+    assert detail["absence_check"] == "free_checks_only"
+    async with api.sf() as session:
+        session.add(VerificationEvidence(lead_id=lead.id, kind="search_query", source="serper", outcome="ok"))
+        await session.commit()
+    assert (await api.client.get(f"/api/leads/{lead.id}")).json()["absence_check"] == "web_search"
+    async with api.sf() as session:
+        await session.execute(update(BusinessLead).where(BusinessLead.id == lead.id)
+                              .values(website_status=WebsiteStatus.POOR_SITE))
+        await session.commit()
+    assert (await api.client.get(f"/api/leads/{lead.id}")).json()["absence_check"] == "not_applicable"

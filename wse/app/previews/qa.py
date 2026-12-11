@@ -20,7 +20,7 @@ import json
 import re
 from html import unescape
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from wse.sitegen.qa import contrast
 from wse.verify.page import parse
@@ -73,7 +73,8 @@ def contrast_pairs(palette: Palette) -> list[tuple[str, str, str]]:
 
 
 def run_qa(files: dict[str, str], facts: PreviewFacts, *, palette: Palette, claim_url: str,
-           canonical: str) -> dict[str, Any]:
+           canonical: str, maker: str = "") -> dict[str, Any]:
+    """``maker``: the operator named on the preview's notice, which is our name, never a claim about the business."""
     errors: list[str] = []
     warnings: list[str] = []
     for label, fg, bg in contrast_pairs(palette):
@@ -86,7 +87,7 @@ def run_qa(files: dict[str, str], facts: PreviewFacts, *, palette: Palette, clai
         return _report(errors, warnings)
     errors += _structure(html)
     errors += _external_requests(html, facts, claim_url)
-    errors += _claims(html, facts)
+    errors += _claims(html, facts, maker)
     nap_errors, nap_warnings = _nap(html, facts, canonical)
     errors += nap_errors
     warnings += nap_warnings
@@ -110,6 +111,8 @@ def _structure(html: str) -> list[str]:
         errors.append("missing lang")
     if not 10 <= len(pg.title) <= 70:
         errors.append(f"title length {len(pg.title)}")
+    if not pg.title.startswith("Unofficial preview: "):
+        errors.append("title must say the page is an unofficial preview")
     desc = str(pg.meta.get("description", ""))
     if not 50 <= len(desc) <= 160:
         errors.append(f"description length {len(desc)}")
@@ -136,6 +139,13 @@ def _structure(html: str) -> list[str]:
         if href != "main" and f'id="{href}"' not in html:
             errors.append(f"broken anchor #{href}")
     return errors
+
+
+def _is_remove_link(href: str, slug: str) -> bool:
+    """The operator's "Remove this preview" page for this preview (http(s), path exactly /remove/<slug>)."""
+    parts = urlsplit(href)
+    return parts.scheme in ("http", "https") and bool(parts.netloc) and not parts.query and \
+        parts.path.endswith(f"/remove/{quote(slug, safe='')}")
 
 
 def _external_requests(html: str, facts: PreviewFacts, claim_url: str) -> list[str]:
@@ -166,17 +176,17 @@ def _external_requests(html: str, facts: PreviewFacts, claim_url: str) -> list[s
         href = str(href)
         if href.startswith(("#", "tel:", "mailto:")):
             continue
-        if href not in allowed:
+        if href not in allowed and not _is_remove_link(href, facts.slug):
             errors.append(f"unexpected link {href[:60]}")
         elif urlsplit(href).scheme not in ("http", "https"):
             errors.append(f"link is not http(s): {href[:40]}")
     return errors
 
 
-def _claims(html: str, facts: PreviewFacts) -> list[str]:
+def _claims(html: str, facts: PreviewFacts, maker: str = "") -> list[str]:
     text = str(parse(html).text)
-    catalog_names = [s.name for s in service_catalog(facts.profession)]
-    return [f"unsupported {problem}" for problem in scan_text(text, facts, catalog_names)]
+    allowed = [s.name for s in service_catalog(facts.profession)] + ([maker] if maker else [])
+    return [f"unsupported {problem}" for problem in scan_text(text, facts, allowed)]
 
 
 def _nap(html: str, facts: PreviewFacts, canonical: str) -> tuple[list[str], list[str]]:
@@ -256,8 +266,10 @@ def _claim_bar(html: str, facts: PreviewFacts, claim_url: str) -> list[str]:
         errors.append("claim bar is not sticky")
     inner = parse(match.group(1))
     text = str(inner.text)
-    if f"Free preview made for {facts.name}" not in text:
-        errors.append("claim bar text missing")
+    # Regression: the bar said only "Free preview made for X", never that the page is unofficial or who made it.
+    if f"Unofficial free preview made for {facts.name}" not in text or \
+            f"Not created or endorsed by {facts.name}" not in text:
+        errors.append("claim bar must say the preview is unofficial and not from the business")
     if (claim_url, "Claim this website") not in [(str(h), str(t)) for h, t in inner.links]:
         errors.append("claim bar does not link to the claim URL")
     return errors

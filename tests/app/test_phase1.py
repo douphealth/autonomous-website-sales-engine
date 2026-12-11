@@ -103,6 +103,7 @@ def current(lead: BusinessLead) -> BusinessLead:
 # --------------------------------------------------------------------------------------------
 # settings
 # --------------------------------------------------------------------------------------------
+@pytest.mark.sqlite_only
 def test_settings_defaults(app_env: Path) -> None:
     s = get_settings()
     assert s.dry_run is True
@@ -336,6 +337,7 @@ def test_dotenv_quoted_values_may_carry_inline_comments() -> None:
 # --------------------------------------------------------------------------------------------
 # models
 # --------------------------------------------------------------------------------------------
+@pytest.mark.sqlite_only
 async def test_sqlite_connections_use_wal_foreign_keys_and_busy_timeout(engine: AsyncEngine) -> None:
     async with engine.connect() as conn:
         assert (await conn.execute(sa.text("PRAGMA journal_mode"))).scalar() == "wal"
@@ -1623,3 +1625,32 @@ def test_app_requirements_pin_their_direct_dependencies() -> None:
 def test_unittest_discovery_does_not_import_this_suite() -> None:
     suite = unittest.TestLoader().discover(str(ROOT / "tests" / "app"), pattern="test*.py", top_level_dir=str(ROOT))
     assert suite.countTestCases() == 0
+
+
+async def test_an_own_worker_job_runs_while_long_jobs_fill_every_slot(
+        settings: Settings, jobs: Callable[[str, q.JobFunc], None]) -> None:
+    """Regression: with as many campaign runs as worker slots, the scheduler tick (sends, follow-ups, backups,
+    take-downs) waited until a campaign finished. Jobs registered with own_worker=True have a worker of their own."""
+    release = asyncio.Event()
+    ticked = asyncio.Event()
+
+    async def long_run(ctx: q.JobContext) -> None:
+        await release.wait()
+
+    async def tick(ctx: q.JobContext) -> None:
+        ticked.set()
+
+    jobs("t.long", long_run)
+    q.job("t.tick", own_worker=True)(tick)
+    try:
+        async with q.InProcessQueue(settings, concurrency=2) as queue:
+            for n in range(4):
+                await queue.enqueue("t.long", job_id=f"long-{n}")
+            await asyncio.sleep(0.05)  # both slots are now busy with long runs
+            await queue.enqueue("t.tick")
+            await asyncio.wait_for(ticked.wait(), timeout=2)  # it ran without waiting for a slot
+            release.set()
+            await queue.join(timeout=5)
+            assert queue.stats()["done"] == 5
+    finally:
+        q.unregister("t.tick")

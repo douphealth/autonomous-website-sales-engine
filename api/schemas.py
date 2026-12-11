@@ -123,6 +123,10 @@ class MessagePage(BaseModel):
 
 class LeadDetail(BaseModel):
     lead: LeadDetailLead
+    #: How the "no website" verdict was reached: ``web_search`` (a completed search found none, every probe a definitive
+    #: negative), ``free_checks_only`` (the free checks alone: a review priority, never proof of absence) or
+    #: ``not_applicable`` (the lead is not a no-website lead).
+    absence_check: Literal["web_search", "free_checks_only", "not_applicable"] = "not_applicable"
     transitions: list[TransitionOut]
     evidence: list[EvidenceOut]
     previews: list[PreviewOut]

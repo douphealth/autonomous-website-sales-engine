@@ -41,6 +41,7 @@ from wse.app.queue import backoff_delay
 from wse.app.settings import Settings
 from wse.text import host_of, is_directory, is_social
 
+from .candidates import candidate_labels
 from .net import SafeHttpClient, redacted_logs
 from .sites import BusinessFacts, SiteProbe, is_parking_host, is_shared_site_host, probe_site, site_key, site_root
 
@@ -50,7 +51,9 @@ BRAVE_URL = "https://api.search.brave.com/res/v1/web/search"
 SERPER_COST_USD = 0.001
 BRAVE_COST_USD = 0.005
 #: Distinct sites from search results that get an identity probe.
-MAX_SEARCH_PROBES = 4
+# Regression: only the first 4 sites were probed, so a business's own site ranked fifth or lower was never
+# checked and the business could be pitched as having none. Probes are free page fetches.
+MAX_SEARCH_PROBES = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,14 +253,22 @@ class SearchCheck:
         return round(sum(r.cost_usd for r in self.responses), 6)
 
 
+def _names_business(host: str, labels: Sequence[str]) -> bool:
+    """Whether the host's own label matches one of the business-name domain labels (either contains the other)."""
+    parts = host.lower().removeprefix("www.").split(".")
+    own = "".join(ch for ch in parts[0] if ch.isalnum())
+    return bool(own) and any(len(label) >= 4 and (label in own or own in label) for label in labels)
+
+
 def candidate_sites(responses: Sequence[SearchResponse], *, exclude: Sequence[str] = (),
-                    limit: int = MAX_SEARCH_PROBES) -> tuple[list[tuple[str, str]], int]:
+                    limit: int = MAX_SEARCH_PROBES, labels: Sequence[str] = ()) -> tuple[list[tuple[str, str]], int]:
     """Distinct (host, url) pairs worth probing, best first, and how many hits were dropped
     (directories, social profiles, parking). Sites already checked (``exclude``: listed URL and
     candidate domains) are skipped by :func:`~wse.app.verify.sites.site_key`, the exact host, so a
-    dead listed subdomain never hides the live apex."""
+    dead listed subdomain never hides the live apex. Hosts named like the business (``labels``: its
+    candidate domain labels) go first, so the limit never drops the site most likely to be theirs."""
     seen = {site_key(d) for d in exclude if d}
-    picked: list[tuple[str, str]] = []
+    found: list[tuple[str, str]] = []
     dropped = 0
     for response in responses:
         for hit in response.hits:
@@ -270,9 +281,9 @@ def candidate_sites(responses: Sequence[SearchResponse], *, exclude: Sequence[st
             if key in seen:
                 continue
             seen.add(key)
-            if len(picked) < limit:
-                picked.append((host, hit.url))
-    return picked, dropped
+            found.append((host, hit.url))
+    found.sort(key=lambda site: not _names_business(site[0], labels))  # stable: rank order otherwise
+    return found[:limit], dropped
 
 
 def _probe_hit(http: SafeHttpClient, facts: BusinessFacts, host: str, url: str) -> Awaitable[SiteProbe]:
@@ -289,7 +300,8 @@ async def search_check(http: SafeHttpClient, provider: SearchProvider, facts: Bu
     check = SearchCheck(provider=provider.name)
     queries = search_queries(facts)
     check.responses = list(await asyncio.gather(*(provider.search(q, kind=k) for k, q in queries)))
-    sites, check.skipped_hosts = candidate_sites(check.responses, exclude=exclude)
+    labels = [label for label, _ in candidate_labels(facts)]
+    sites, check.skipped_hosts = candidate_sites(check.responses, exclude=exclude, labels=labels)
     if sites:
         check.probes = list(await asyncio.gather(*(_probe_hit(http, facts, host, url) for host, url in sites)))
     return check

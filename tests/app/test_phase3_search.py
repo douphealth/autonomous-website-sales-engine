@@ -221,3 +221,16 @@ async def test_third_party_listing_page_is_not_the_business_site(settings: Setti
         check = await search_check(client, SerperSearch(FAKE_KEY, client=api), ACME)
     assert [(p.target, p.verdict) for p in check.probes] == [("phonelookup.test", Verdict.UNRELATED)]
     assert ("phonelookup.test", "/614-555-0101") not in web.requests  # the deep page alone proves nothing
+
+
+def test_candidate_sites_probe_the_business_named_host_first() -> None:
+    """Regression: only the first 4 sites were probed, so the business's own site ranked sixth was never checked."""
+    others = [SearchHit(f"https://news{i}.test/story", "", i) for i in range(1, 10)]
+    own = SearchHit("https://www.acmeplumbingco.test/", "", 10)
+    responses = [SearchResponse("serper", "name_city", "q", hits=[*others[:5], own, *others[5:]])]
+    sites, _ = candidate_sites(responses, labels=["acmeplumbing", "acme"])
+    assert sites[0] == ("acmeplumbingco.test", "https://www.acmeplumbingco.test/")
+    assert len(sites) == 8 and [h for h, _ in sites[1:]] == [f"news{i}.test" for i in range(1, 8)]
+    # Without labels the rank order stands (first 8).
+    plain, _ = candidate_sites(responses)
+    assert [h for h, _ in plain][:5] == [f"news{i}.test" for i in range(1, 6)] and len(plain) == 8

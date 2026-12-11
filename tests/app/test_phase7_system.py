@@ -13,8 +13,9 @@ from typing import Any
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from tests.app.test_phase5_support import LIVE_NOW, REPLY_SECRET
 from tests.app.test_phase6_api import REMOTE, TOKEN, RecordingQueue, add_campaign, add_lead, add_message, serve
@@ -63,6 +64,7 @@ async def test_config_json_is_public(settings: Settings, session_factory: async_
 
 
 # ------------------------------------------------------------------------------------------------ GET /api/system
+@pytest.mark.sqlite_only
 async def test_system_reports_health(settings: Settings, session_factory: async_sessionmaker[AsyncSession],
                                      tmp_path: Path, app_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     configured = dataclasses.replace(settings, brave_api_key="brave-fixture-secret-123")
@@ -326,6 +328,7 @@ async def test_reply_and_failure_alerts(settings: Settings, session_factory: asy
 
 
 # ------------------------------------------------------------------------------------------------ backups
+@pytest.mark.sqlite_only
 async def test_backup_now_and_retention(settings: Settings, session_factory: async_sessionmaker[AsyncSession],
                                         tmp_path: Path) -> None:
     async with serve(settings, session_factory, tmp_path) as api:
@@ -350,6 +353,7 @@ async def test_backup_now_and_retention(settings: Settings, session_factory: asy
     assert len(files) == backups.KEEP and files[-1].name.startswith(newest)
 
 
+@pytest.mark.sqlite_only
 async def test_daily_backup_is_claimed_once_a_day(settings: Settings,
                                                   session_factory: async_sessionmaker[AsyncSession],
                                                   tmp_path: Path) -> None:
@@ -362,6 +366,7 @@ async def test_daily_backup_is_claimed_once_a_day(settings: Settings,
     assert later is not None and later.ok and len(backups.list_backups(tmp_path)) == 2
 
 
+@pytest.mark.sqlite_only
 async def test_backup_failures_alert_and_postgres_is_skipped(settings: Settings,
                                                              session_factory: async_sessionmaker[AsyncSession],
                                                              tmp_path: Path, sink: Sink,
@@ -383,3 +388,70 @@ async def test_backup_failures_alert_and_postgres_is_skipped(settings: Settings,
     skipped = await backups.backup_now(postgres, data_dir=tmp_path)
     assert skipped.ok is False and skipped.error == backups.POSTGRES_NOTE
     assert await backups.maybe_daily_backup(postgres, session_factory, data_dir=tmp_path) is None
+
+
+@pytest.mark.sqlite_only
+async def test_restore_drill(settings: Settings, session_factory: async_sessionmaker[AsyncSession],
+                             engine: AsyncEngine, tmp_path: Path) -> None:
+    """Regression: daily backups were made but nothing could restore one. Back up, change the data, stop, restore:
+    the backup's data is back, and the replaced database is kept so the restore can itself be undone."""
+    target = backups.sqlite_path(settings)
+    assert target is not None
+    async with session_factory() as session:  # as on a migrated database (the fixture uses create_all)
+        await session.execute(sa.text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
+        await session.commit()
+    await add_campaign(session_factory)
+    made = await backups.backup_now(settings, data_dir=tmp_path)
+    assert made.ok and made.file
+    await add_campaign(session_factory)  # a change made after the backup
+    await engine.dispose()  # the engine is stopped before a restore
+
+    def campaigns(path: Path) -> int:
+        conn = sqlite3.connect(path)
+        try:
+            return int(conn.execute("SELECT count(*) FROM campaigns").fetchone()[0])
+        finally:
+            conn.close()
+
+    assert campaigns(target) == 2
+    safety = backups.restore_backup(made.file, target, data_dir=tmp_path)
+    assert campaigns(target) == 1 and campaigns(safety) == 2
+    assert safety.name.startswith("pre-restore-") and safety not in backups.list_backups(tmp_path)
+
+    for bad in ("../wse.sqlite3", "app-20261211-000000-zzzzzz.sqlite3", "pre-restore-x.sqlite3"):
+        with pytest.raises(backups.RestoreError):
+            backups.restore_backup(bad, target, data_dir=tmp_path)
+    corrupt = tmp_path / "backups" / "app-20261211-000000-abcdef.sqlite3"
+    corrupt.write_bytes(b"SQLite format 3\x00" + b"\xff" * 4096)
+    foreign = tmp_path / "backups" / "app-20261211-000001-abcdef.sqlite3"
+    conn = sqlite3.connect(foreign)
+    conn.execute("CREATE TABLE notes (x)")
+    conn.commit()
+    conn.close()
+    for name, why in ((corrupt.name, "cannot be|integrity"), (foreign.name, "not a sales engine database")):
+        with pytest.raises(backups.RestoreError, match=why):
+            backups.restore_backup(name, target, data_dir=tmp_path)
+    assert campaigns(target) == 1  # a refused restore never touches the live database
+    undo = backups.restore_backup(safety.name, target, data_dir=tmp_path)  # the restore itself is undone
+    assert campaigns(target) == 2 and campaigns(undo) == 1
+
+
+@pytest.mark.sqlite_only
+def test_backup_command_lists_and_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                          capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.setenv("WSE_DATA_DIR", str(tmp_path))
+    assert backups._cli(["list"]) == 0 and "No backups yet." in capsys.readouterr().out
+    folder = tmp_path / "backups"
+    folder.mkdir()
+    (folder / "app-20261211-000000-abcdef.sqlite3").write_bytes(b"x")
+    (folder / "pre-restore-20261211-000001-abcdef.sqlite3").write_bytes(b"x")
+    (folder / "notes.txt").write_text("x")
+    assert backups._cli(["list"]) == 0
+    listed = capsys.readouterr().out
+    assert "app-20261211-000000-abcdef.sqlite3" in listed and "pre-restore-20261211" in listed
+    assert "notes.txt" not in listed
+    code = backups._cli(["restore", "../../etc/passwd"])
+    out = capsys.readouterr().out
+    assert (code == 1 and out.startswith("Restore refused: name one of the backups")) or \
+        (code == 2 and "SQLite database only" in out)  # PostgreSQL CI: nothing to restore
+    assert backups._cli(["bogus"]) == 2
