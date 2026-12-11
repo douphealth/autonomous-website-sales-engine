@@ -57,7 +57,7 @@ import re
 import sys
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -232,7 +232,7 @@ def kv_entries(previews: Sequence[PreviewExport]) -> list[dict[str, Any]]:
     return out
 
 
-def changed_entries(entries: Sequence[dict[str, Any]], stored: dict[str, tuple[str | None, int | None]], *,
+def changed_entries(entries: Sequence[dict[str, Any]], stored: Mapping[str, tuple[str | None, int | None]], *,
                     now: float | None = None) -> list[dict[str, Any]]:
     """The entries Cloudflare does not hold yet: a key whose stored hash matches is skipped while it has more than
     half its lifetime left (a rewrite is what renews the 60-day expiry). Free plans allow 1,000 KV writes a day,
@@ -367,7 +367,8 @@ class CloudflareClient:
             result = data.get("result") or []
             for k in result:
                 if isinstance(k, dict) and "name" in k:
-                    meta = k.get("metadata") if isinstance(k.get("metadata"), dict) else {}
+                    raw = k.get("metadata")
+                    meta: dict[str, Any] = raw if isinstance(raw, dict) else {}
                     sha = meta.get("sha256") if isinstance(meta.get("sha256"), str) else None
                     expires = k.get("expiration") if isinstance(k.get("expiration"), int) else None
                     keys[str(k["name"])] = (sha, expires)
