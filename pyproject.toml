@@ -8,6 +8,8 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 markers = [
     "poor_sites: run with the outdated-website (POOR_SITE) path on; app tests default it off",
+    "sqlite_only: exercises the SQLite file itself; skipped when WSE_TEST_POSTGRES_URL is set",
+    "redis: needs a real Redis (WSE_TEST_REDIS_URL); skipped without it",
 ]
 # Keep collection away from private data, build output and vendored trees.
 norecursedirs = [".*", "*.egg", "build", "dist", "node_modules", "venv", "__pycache__",
