@@ -259,12 +259,11 @@ def phone_checked(facts: BusinessFacts, probes: Iterable[SiteProbe], search: Sea
 
 
 def independent_check(scan: CandidateScan, probes: Iterable[SiteProbe], search: SearchCheck | None) -> bool:
-    """True when a web search query completed: the only check that looks for the business's site wherever it is.
-
-    Regression: having the local Common Crawl index file, or reading any guessed domain's page, counted as the
-    independent check, so a business whose every guessed domain was dead (or one with only a Facebook page) was
-    pitched as having no website without any search at all."""
-    return bool(search is not None and search.completed)
+    """True when a check that could have found a site the records missed completed: a search query, the local
+    Common Crawl index (free), or a probe that read and judged a page (free). The engine qualifies leads without a
+    paid search provider; the pitch only says "no website" when a search also found none
+    (``outreach.guards.has_independent_absence_check``), so a lead found by the free checks gets neutral wording."""
+    return bool((search is not None and search.completed) or scan.index_used or any(p.page_judged for p in probes))
 
 
 def certainly_theirs(probe: SiteProbe) -> bool:
@@ -347,9 +346,9 @@ def decide(listed: ListedCheck, scan: CandidateScan, search: SearchCheck | None,
         unverifiable_sites=sum(1 for p in others if p.verdict is Verdict.UNVERIFIABLE), source_count=sources,
         listed_live_unattributed=listed_unattributed, independent_check=independent)
     any_transient = bool(listed_transient or scan.transient_dns or transient_sites or searches_transient)
-    # Missing records and dead guesses never make an absence claim (no site, social only, broken or parked),
-    # whatever the campaign threshold.
-    records_only = claim in ABSENCE_CLAIMS and not independent
+    # Missing records and dead guesses alone never make a NO_SITE claim, whatever the campaign threshold. (Social
+    # only, broken and parked rest on observing the listed URL; a possible live site still blocks them below.)
+    records_only = claim is WebsiteStatus.NO_SITE and not independent
     # Regression: a live site that may be theirs (bot-blocked, unreadable, or naming the business without its
     # phone) only cost 10-15 points, so the business was still pitched as having no website.
     unruled = sorted({p.target for p in others if p.verdict in (Verdict.UNVERIFIABLE, Verdict.AMBIGUOUS)})

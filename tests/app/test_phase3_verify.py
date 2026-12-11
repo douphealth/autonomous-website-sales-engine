@@ -160,16 +160,14 @@ async def test_broken_listed_site(session: AsyncSession, settings: Settings) -> 
 @pytest.mark.parametrize("over", [{"listed_website": "https://gone-plumbing.test/"},
                                   {"listed_website": "https://www.facebook.com/exampleplumbing1"},
                                   {"socials": ["https://www.instagram.com/exampleplumbing1"]}])
-async def test_no_absence_claim_without_a_web_search(session: AsyncSession, settings: Settings,
-                                                     over: dict[str, Any]) -> None:
-    """Regression: a dead listed site or a social profile alone made the business a lead (broken / social only)
-    with no web search, so a business with a working site elsewhere could be pitched."""
+async def test_free_checks_qualify_without_a_paid_search(session: AsyncSession, settings: Settings,
+                                                         over: dict[str, Any]) -> None:
+    """The engine runs without a paid search provider: a dead listed site or a social-only listing still makes a
+    lead (the pitch then never says "no website": that needs a completed search, see the outreach guards)."""
     lead = await add_lead(session, **over)
     async with make_client(settings, None, FakeResolver()) as client:
         outcome = await run(session, lead, settings, client, search=None)
-    assert (outcome.state, outcome.reason) == (LeadState.DISQUALIFIED, ReasonCode.LOW_CONFIDENCE)
-    decision = next(r for r in await evidence(session, lead.id) if r.kind == "decision").detail
-    assert decision["notes"][-1] == "no independent check completed"
+    assert outcome.state is LeadState.ACTIVE_NO_SITE
 
 
 async def test_parked_listed_site(session: AsyncSession, settings: Settings, web: LocalWeb) -> None:
