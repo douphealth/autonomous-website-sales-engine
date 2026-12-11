@@ -53,6 +53,14 @@ function qaSummary(summary) {
       }))))));
 }
 
+/** How a "no website" verdict was reached (GET /api/leads/{id} absence_check). Free checks are a review priority. */
+const ABSENCE_PILL = {
+  web_search: { class: 'pill', text: 'No site: confirmed by web search',
+    title: 'A completed web search found no website and every candidate site was ruled out.' },
+  free_checks_only: { class: 'pill pill--warn', text: 'No site: free checks only, review first',
+    title: 'Only the free checks (web index, guessed domains) found nothing. That is not proof of no website: check before you pitch. The pitch wording stays neutral.' },
+};
+
 export class LeadDialog {
   constructor(app) {
     this.app = app;
@@ -128,7 +136,8 @@ export class LeadDialog {
     byId('ld-title').textContent = lead.name || 'Lead';
     byId('ld-sub').textContent = [lead.city, lead.region].filter(Boolean).join(', ');
     append(clear(byId('ld-pills')), pill(lead.state), pill(lead.website_status),
-      lead.reason_code ? h('span', { class: 'pill pill--outline', title: lead.reason_code, text: humanize(lead.reason_code) }) : null);
+      lead.reason_code ? h('span', { class: 'pill pill--outline', title: lead.reason_code, text: humanize(lead.reason_code) }) : null,
+      ABSENCE_PILL[data.absence_check] ? h('span', ABSENCE_PILL[data.absence_check]) : null);
 
     const previews = Array.isArray(data.previews) ? data.previews : [];
     const main = h('div', { class: 'ld-main' },

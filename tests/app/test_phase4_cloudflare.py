@@ -550,3 +550,14 @@ def test_worker_routes_and_headers(tmp_path: Path) -> None:
     assert res[("POST", "/acme-1/")]["status"] == 405
     assert data["route"] == {"slug": "a", "key": "a/b/index.html"}
 
+
+
+def test_a_preview_without_the_unofficial_label_is_never_published() -> None:
+    """Regression: a preview built before the unofficial label could still be uploaded to the public host."""
+    page = (f'<!doctype html><html><head><title>Example</title><link rel="canonical" href="https://{HOST}/ex/">'
+            '</head><body><a href="https://claims.example.com/claim/ex">Claim</a></body></html>')
+    export = cf.PreviewExport(preview_id="p", lead_id="l", slug="ex", version=1, files={"index.html": page})
+    assert cf.publish_problem(export, HOST) == "old_label_rebuild_needed"
+    labelled = cf.PreviewExport(preview_id="p", lead_id="l", slug="ex", version=1,
+                                files={"index.html": page.replace("<title>", "<title>Unofficial preview: ")})
+    assert cf.publish_problem(labelled, HOST) != "old_label_rebuild_needed"

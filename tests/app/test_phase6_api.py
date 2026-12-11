@@ -59,7 +59,8 @@ LOOPBACK = ("127.0.0.1", 50000)
 REMOTE = ("203.0.113.7", 50000)
 BASE = "http://127.0.0.1:8000"
 UI_ORIGIN = "https://fixture-ui.pages.dev"
-PREVIEW_HTML = ("<!doctype html><html lang=\"en\"><head><title>Example Plumbing 1</title></head><body>"
+PREVIEW_HTML = ("<!doctype html><html lang=\"en\"><head><title>Unofficial preview: Example Plumbing 1</title></head>"
+                "<body>"
                 "<a href=\"http://localhost:8000/claim/x\">Claim this website</a><h1>Example Plumbing 1</h1>"
                 "</body></html>")
 CAMPAIGN_KEYS = {"id", "name", "region_query", "region_label", "bbox", "profession", "profession_label", "status",
@@ -726,7 +727,7 @@ async def test_lead_detail_and_rebuild(api: Api) -> None:
                                     source="reply_webhook", intent="QUESTIONS", payload={"text": "hidden"}))
         await session.commit()
     detail = (await api.client.get(f"/api/leads/{lead.id}")).json()
-    assert set(detail) == {"lead", "transitions", "evidence", "previews", "messages", "conversions"}
+    assert set(detail) == {"lead", "absence_check", "transitions", "evidence", "previews", "messages", "conversions"}
     assert set(detail["lead"]) == LEAD_KEYS | {"street", "country", "lat", "lon", "socials", "operating_status",
                                                "sources", "website_audit"}
     assert detail["lead"]["socials"] == ["https://www.facebook.com/exampleplumbing1"]
@@ -1272,3 +1273,41 @@ async def test_remove_this_preview_takes_it_down_and_stops_contact(
         customer = await add_lead(api.sf, await add_campaign(api.sf), 2, state=LeadState.CLOSED)
         assert "belongs to a customer" in (await remote.post(f"/remove/{customer.slug}")).text
         assert (await remote.get(f"/preview/{customer.slug}/")).status_code == 200
+
+
+async def test_a_preview_built_before_the_unofficial_label_is_not_served(
+        settings: Settings, session_factory: async_sessionmaker[AsyncSession], tmp_path: Path) -> None:
+    """Regression: previews built before the unofficial label kept being served with the old wording after an update."""
+    async with serve(settings, session_factory, tmp_path) as api:
+        lead = await add_lead(api.sf, await add_campaign(api.sf), 1)
+        remote = api.as_client(REMOTE)
+        assert (await remote.get(f"/preview/{lead.slug}/")).status_code == 200
+        old = PREVIEW_HTML.replace("Unofficial preview: ", "")
+        async with api.sf() as session:
+            await session.execute(update(PreviewSite).where(PreviewSite.lead_id == lead.id)
+                                  .values(files={"index.html": old, "notes.txt": "fixture"}))
+            await session.commit()
+        for path in ("/", "/index.html", "/notes.txt"):
+            assert (await remote.get(f"/preview/{lead.slug}{path}")).status_code == 404
+
+
+async def test_lead_detail_says_whether_a_web_search_confirmed_no_website(api: Api) -> None:
+    """Regression: a lead qualified on the free checks alone looked as verified as one a web search confirmed."""
+    campaign = await add_campaign(api.sf)
+    lead = await add_lead(api.sf, campaign, 1, state=LeadState.PREVIEW_BUILT)
+    async with api.sf() as session:
+        await session.execute(update(BusinessLead).where(BusinessLead.id == lead.id)
+                              .values(website_status=WebsiteStatus.NO_SITE))
+        session.add(VerificationEvidence(lead_id=lead.id, kind="common_crawl", source="index", outcome="no_match"))
+        await session.commit()
+    detail = (await api.client.get(f"/api/leads/{lead.id}")).json()
+    assert detail["absence_check"] == "free_checks_only"
+    async with api.sf() as session:
+        session.add(VerificationEvidence(lead_id=lead.id, kind="search_query", source="serper", outcome="ok"))
+        await session.commit()
+    assert (await api.client.get(f"/api/leads/{lead.id}")).json()["absence_check"] == "web_search"
+    async with api.sf() as session:
+        await session.execute(update(BusinessLead).where(BusinessLead.id == lead.id)
+                              .values(website_status=WebsiteStatus.POOR_SITE))
+        await session.commit()
+    assert (await api.client.get(f"/api/leads/{lead.id}")).json()["absence_check"] == "not_applicable"

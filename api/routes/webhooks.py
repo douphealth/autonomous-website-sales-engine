@@ -50,7 +50,7 @@ async def reply_webhook(request: Request, state: StateDep) -> JSONResponse:
 
 
 #: Payment results after which the business gets no more pitches.
-STOP_PITCHES = frozenset({"paid", "awaiting_payment", "already_refunded"})
+STOP_PITCHES = frozenset({"paid", "awaiting_payment", "already_refunded", "duplicate_charge"})
 
 
 @router.post("/stripe")

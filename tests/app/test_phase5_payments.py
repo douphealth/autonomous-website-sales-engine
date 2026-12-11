@@ -141,7 +141,8 @@ async def test_checkout_session_via_stripe_api(session: AsyncSession, settings: 
     recorder = Recorder(lambda request: httpx.Response(200, json={
         "id": "cs_test_fixture", "object": "checkout.session",
         "url": "https://checkout.stripe.com/c/pay/cs_test_fixture"}))
-    result = await create_checkout(session, lead, s, http=recorder.client())
+    now = 1_800_000_123  # 2027-01-15 08:02:03 UTC
+    result = await create_checkout(session, lead, s, http=recorder.client(), now_ts=now)
     assert (result.provider, result.session_id, result.mode) == ("stripe", "cs_test_fixture", "test")
     assert result.url == "https://checkout.stripe.com/c/pay/cs_test_fixture"
     (request,) = recorder.requests
@@ -155,9 +156,12 @@ async def test_checkout_session_via_stripe_api(session: AsyncSession, settings: 
     assert form["line_items[0][price_data][currency]"] == ["usd"]
     assert form["success_url"] == ["http://localhost:8000/checkout/success"]
     assert form["cancel_url"] == [f"http://localhost:8000/preview/{lead.slug}"]
+    # Regression: sessions never expired, so one opened before the business paid stayed payable for 24 h.
+    assert form["expires_at"] == [str(1_800_000_000 - 1_800_000_000 % 3600 + 2 * 3600)]
+    assert 3600 <= int(form["expires_at"][0]) - now <= 7200
     first_key = request.headers["Idempotency-Key"]
 
-    again = await create_checkout(session, lead, s, http=recorder.client())
+    again = await create_checkout(session, lead, s, http=recorder.client(), now_ts=now + 600)
     assert again.session_id == "cs_test_fixture" and recorder.requests[-1].headers["Idempotency-Key"] == first_key
     assert await _count(session, ConversionKind.CHECKOUT_STARTED) == 1
 

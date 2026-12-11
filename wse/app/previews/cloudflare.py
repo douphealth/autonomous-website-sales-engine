@@ -185,11 +185,22 @@ def normalize_hostname(hostname: str) -> str:
     return host
 
 
+UNOFFICIAL_TITLE = "<title>Unofficial preview: "
+
+
+def has_unofficial_label(html: object) -> bool:
+    """True when a stored page carries the current unofficial-preview labelling. Regression: previews built before the
+    label existed said only "Free preview made for X" and kept being served (and published) until rebuilt."""
+    return isinstance(html, str) and UNOFFICIAL_TITLE in html
+
+
 def publish_problem(export: PreviewExport, hostname: str | None) -> str | None:
     """Why ``export`` would be broken on the public host (a short code), or None when it can be published."""
     html = export.files.get("index.html")
     if not isinstance(html, str):
         return "no_index_html"
+    if not has_unofficial_label(html):
+        return "old_label_rebuild_needed"
     canonical, claim = page_urls(html)
     if claim is None or not is_public_https(claim):
         return "claim_url_not_public"

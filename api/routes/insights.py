@@ -28,7 +28,8 @@ ActivityKind = Literal["campaign_started", "campaign_completed", "campaign_faile
                        "email_sent", "email_sent_dry_run", "reply", "payment", "opt_out", "call_outcome", "autopilot",
                        # Stripe billing after the sale (wse.app.outreach.billing).
                        "renewal", "renewal_failed", "subscription_ended", "refund", "chargeback"]
-AttentionKind = Literal["reply", "new_customer", "approval", "call", "delivery_unknown", "campaign_failed", "setup"]
+AttentionKind = Literal["reply", "new_customer", "duplicate_charge", "approval",
+                         "call", "delivery_unknown", "campaign_failed", "setup"]
 AttentionAction = Literal["open_lead", "open_campaign", "approve", "open_calls", "resolve_message", "open_setup",
                           "mark_delivered"]
 

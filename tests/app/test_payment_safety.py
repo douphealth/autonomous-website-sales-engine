@@ -22,6 +22,7 @@ from wse.app.models import (
     OutreachMessage,
     OutreachStatus,
     SuppressionKind,
+    utcnow,
 )
 from wse.app.outreach import billing, guards, handle_stripe_event, payments
 from wse.app.outreach.orchestrator import has_stop_event
@@ -101,17 +102,48 @@ async def test_a_refund_delivered_before_its_payment_does_not_start_the_sale(
     assert not any(item["kind"] == "new_customer" for item in attention["items"])
 
 
-async def test_a_second_payment_for_the_same_business_is_flagged(session: AsyncSession, settings: Settings,
-                                                                 alerts: list[Alert]) -> None:
+async def test_a_second_payment_is_reconciled_until_the_extra_money_is_refunded(
+        session: AsyncSession, settings: Settings, alerts: list[Alert]) -> None:
+    """Regression: a second completed checkout re-ran the sale ("Build their website") and was only flagged, with
+    nothing to show the extra money was still held. It now changes nothing but the record, and stays on the attention
+    list until the duplicate is refunded."""
     lead = await seed_lead(session, state=LeadState.PITCHED)
     await session.commit()
     first = await _deliver(session, settings, "evt_a", "checkout.session.completed", _checkout(lead, "cs_a"))
     assert first.status == "paid" and not first.review
-    second = await _deliver(session, settings, "evt_b", "checkout.session.completed", _checkout(lead, "cs_b"))
-    assert second.status == "paid"
-    assert any("already paid" in note and "duplicate" in note for note in second.review)
-    assert alerts[-1].title == "Payment needs a check"
     assert "confirm the payer runs this business" in alerts[0].message  # ownership check before hand-over
+    welcome = await _welcome(session, lead)
+    second = await _deliver(session, settings, "evt_b", "checkout.session.completed", _checkout(lead, "cs_b"))
+    assert second.status == "duplicate_charge"
+    assert any("already paid" in note and "duplicate" in note for note in second.review)
+    assert alerts[-1].title == "Possible duplicate payment" and "refund the extra payment" in alerts[-1].message
+    assert (await _welcome(session, lead)) is welcome  # no second welcome
+    assert (await insights.revenue(session))["total_cents"] == 2 * STARTER  # the money did arrive
+
+    async def duplicate_items() -> list[dict[str, Any]]:
+        found = (await insights.attention(session, settings))["items"]
+        return [item for item in found if item["kind"] == "duplicate_charge"]
+
+    (item,) = await duplicate_items()
+    assert item["lead_id"] == lead.id and item["priority"] == "high"
+    await _deliver(session, settings, "evt_r", "charge.refunded",
+                   _refund("ch_b", "pi_cs_b", metadata={"lead_id": lead.id}))
+    assert await duplicate_items() == []  # reconciled
+    assert (await insights.revenue(session))["total_cents"] == STARTER
+    attention = await insights.attention(session, settings)
+    assert any(i["kind"] == "new_customer" for i in attention["items"])  # the first sale still stands
+
+
+def test_renewals_never_count_as_duplicate_charges() -> None:
+    at = utcnow()
+    moves = [insights.MoneyMove(at, "lead", 49900, "usd", False, "payment"),
+             insights.MoneyMove(at, "lead", 4900, "usd", False, "renewal"),
+             insights.MoneyMove(at, "lead", 4900, "usd", False, "renewal"),
+             insights.MoneyMove(at, "test", 49900, "usd", True, "payment"),
+             insights.MoneyMove(at, "test", 49900, "usd", True, "payment")]
+    assert insights.over_collected(moves) == {}
+    twice = [*moves, insights.MoneyMove(at, "lead", 49900, "usd", False, "payment")]
+    assert insights.over_collected(twice) == {"lead": (49900, "usd")}
 
 
 async def test_a_bank_payment_that_settles_later_stops_the_pitches_and_one_that_fails_is_reported(

@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -63,8 +64,8 @@ class CheckoutResult:
 
 @dataclass(frozen=True, slots=True)
 class PaymentResult:
-    """``status`` is paid | duplicate | ignored | awaiting_payment | payment_failed | already_refunded | unmatched |
-    test_payment, or a billing status
+    """``status`` is paid | duplicate_charge (a second payment by a customer) | duplicate | ignored |
+    awaiting_payment | payment_failed | already_refunded | unmatched | test_payment, or a billing status
     after the sale (:class:`.billing.BillingResult`: renewal, refunded, dispute, ...). ``review`` lists what
     did not match the order (a paid result with problems: the owner is alerted to check it before building)."""
 
@@ -155,13 +156,23 @@ def _line_items(offer: str) -> tuple[str, list[tuple[str, str]]]:
     return ("subscription" if monthly else "payment"), params
 
 
+CHECKOUT_TTL_S = 2 * 3600
+
+
+def checkout_expiry(now_ts: int) -> int:
+    """When a Checkout Session expires: the start of the current hour + 2 h (always 1-2 h ahead, inside Stripe's
+    30 min - 24 h window)."""
+    return now_ts - now_ts % 3600 + CHECKOUT_TTL_S
+
+
 async def create_checkout(session: AsyncSession, lead: BusinessLead, settings: Settings, *,
                           offer: str = DEFAULT_OFFER, http: httpx.AsyncClient | None = None,
                           success_url: str | None = None,
-                          cancel_url: str | None = None) -> CheckoutResult:
+                          cancel_url: str | None = None, now_ts: int | None = None) -> CheckoutResult:
     """A checkout URL for ``lead``: a Stripe Checkout Session when STRIPE_SECRET_KEY is set, else the payment
     link. A created session is recorded as a CHECKOUT_STARTED event (idempotent). Does not commit."""
     reference = client_reference(lead)
+    now_ts = int(time.time()) if now_ts is None else now_ts
     key = settings.stripe_secret_key
     if not key:
         if settings.stripe_payment_link:
@@ -178,6 +189,10 @@ async def create_checkout(session: AsyncSession, lead: BusinessLead, settings: S
         ("client_reference_id", reference),
         ("metadata[lead_id]", lead.id),
         ("metadata[offer]", offer),
+        # Regression: a session never expired (Stripe's default is 24 h), so one opened before the business paid stayed
+        # payable and caused duplicate charges. It expires 1-2 h after creation; the time is rounded to the hour so a
+        # retry within the hour keeps the same parameters and idempotency key.
+        ("expires_at", str(checkout_expiry(now_ts))),
         # The same tags on the payment (one-time) or subscription (monthly), so a later refund, renewal, failed
         # renewal, cancellation or chargeback names its business (wse.app.outreach.billing).
         (f"{'subscription_data' if checkout_mode == 'subscription' else 'payment_intent_data'}[metadata][lead_id]",
@@ -317,13 +332,12 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
         return await _record_unsettled(session, settings, obj, lead, external_id, event_id, event_type, source,
                                        livemode=livemode, test_payment=test_payment)
     review = [] if lead is None or test_payment else await _review(session, obj, lead)
-    if lead is not None and not test_payment:
-        earlier = await _earlier_payment(session, lead.id)
-        if earlier is not None:
-            # Regression: a second completed checkout for a business that had already paid was recorded as an
-            # ordinary sale; it is usually a duplicate charge to refund.
-            review.append(f"this business had already paid on {earlier:%Y-%m-%d}, so this may be a duplicate charge "
-                          "to refund")
+    earlier = None if lead is None or test_payment else await _earlier_payment(session, lead.id)
+    if earlier is not None:
+        # Regression: a second completed checkout for a business that had already paid was recorded as an
+        # ordinary sale; it is usually a duplicate charge to refund.
+        review.append(f"this business had already paid on {earlier:%Y-%m-%d}, so this may be a duplicate charge "
+                      "to refund")
     payload: dict[str, Any] = {"type": event_type, "session_id": obj.get("id"), "amount_total": obj.get("amount_total"),
                                "currency": obj.get("currency"), "livemode": livemode,
                                "payment_status": obj.get("payment_status"), "offer": _metadata(obj).get("offer")}
@@ -376,6 +390,16 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
             f"already {taken_back}. Nothing was queued for them: don't build their website unless you agree "
             "otherwise."))
         return PaymentResult(status="already_refunded", event_id=event_id, lead_id=lead.id, review=tuple(review))
+    if earlier is not None:
+        # Regression: a duplicate charge re-ran the sale (welcome, "Build their website") and was only flagged. It is
+        # recorded (the money moved), changes nothing else, and stays on the owner's attention list until the extra
+        # money is refunded (insights.over_collected).
+        log.warning("second stripe payment for an existing customer: recorded as a possible duplicate charge")
+        notify_after_commit(session, settings, Alert(
+            "payment", "Possible duplicate payment",
+            f"{lead.name} paid{amount} again; they had already paid on {earlier:%Y-%m-%d}. Unless they meant to buy "
+            "twice, refund the extra payment in Stripe. It stays on your attention list until the refund arrives."))
+        return PaymentResult(status="duplicate_charge", event_id=event_id, lead_id=lead.id, review=tuple(review))
     moved = False
     try:
         moved = await transition(session, lead, LeadState.CLOSED, ReasonCode.PAID, detail={"event": external_id})

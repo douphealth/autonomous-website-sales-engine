@@ -22,7 +22,7 @@ from wse.app.outreach.payments import (
     payment_link_url,
 )
 from wse.app.outreach.tokens import verify_unsubscribe_token
-from wse.app.previews.cloudflare import PREVIEW_TTL_DAYS
+from wse.app.previews.cloudflare import PREVIEW_TTL_DAYS, has_unofficial_label
 from wse.app.previews.suppression import suppression_kind
 from wse.app.settings import Settings
 from wse.app.states import LeadState
@@ -82,6 +82,8 @@ async def _serve_preview(state: Any, session: Any, slug: str, path: str) -> Resp
     preview = (await latest_previews(session, [lead.id])).get(lead.id)
     if preview is None or await suppression_kind(session, lead) is not None or preview_expired(preview, lead):
         return pages.not_found()
+    if not has_unofficial_label((preview.files or {}).get("index.html")):
+        return pages.not_found()  # built before the unofficial label: hidden until rebuilt
     headers = preview_headers(state.settings)
     name = path.strip("/") or "index.html"
     if name in SCREENSHOT_NAMES.values():
