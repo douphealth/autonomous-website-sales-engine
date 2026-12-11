@@ -66,6 +66,17 @@ there). Details: [docs/CLOUDFLARE_PAGES.md](docs/CLOUDFLARE_PAGES.md).
 * Every device gets its own key, kept only in that browser and never shown on screen. **System > Devices** lists
   them; **Revoke** disconnects one (a lost phone, say) without touching the others.
 
+### Backups
+
+* The engine backs its database up every day on the server's own disk (the newest 14 are kept).
+  `sudo sales-engine restore` lists them; `sudo sales-engine restore <name>` puts one back (the replaced database
+  is kept, so a restore can be undone the same way).
+* A lost server loses those too, so keep a copy elsewhere: `sudo sales-engine export-backup` writes an encrypted
+  copy and prints the `scp` command that downloads it to your computer. `sudo sales-engine backup-passphrase`
+  shows the passphrase: save it in your password manager, since nothing else can open the copy. To open one:
+  `python -m wse.app.backup_crypto decrypt latest.wsebk restored.sqlite3` with the passphrase in
+  `BACKUP_PASSPHRASE`.
+
 ### Manual setup (developers; Linux, macOS, Git Bash)
 
 Python 3.12. From the repository root:
