@@ -166,6 +166,10 @@ case "$*" in
     echo "Pairing code: TEST-CODE (valid ${*: -1} minutes, works once)" ;;
   *"wse.app.backups restore "*)
     [ -z "${STUB_RESTORE_FAIL:-}" ] || { echo "Restore refused: the integrity check failed"; exit 1; } ;;
+  *"wse.app.backup_crypto export -")
+    [ -z "${STUB_EXPORT_FAIL:-}" ] || { echo "Refused: disk full" >&2; exit 1; }
+    [ -n "${BACKUP_PASSPHRASE:-}" ] || { echo "no passphrase in the environment" >&2; exit 3; }
+    printf 'WSEBK1-encrypted-bytes' ;;
 esac
 """
 FAKE_KEY = "feedface" * 8
@@ -586,3 +590,32 @@ def test_helper_restore_refuses_other_names(tmp_path: Path, name: str) -> None:
     result = run_helper(tmp_path, "restore", name)
     assert result.returncode == 2 and "not a backup name" in result.stderr
     assert compose_calls(tmp_path) == []
+
+
+def test_helper_export_backup_writes_a_private_encrypted_copy(tmp_path: Path) -> None:
+    """Daily backups stay on the server's own disk: export-backup makes an encrypted copy to download elsewhere."""
+    exports = tmp_path / "exports"
+    result = run_helper(tmp_path, "export-backup", EXPORT_DIR=exports.as_posix())
+    assert result.returncode == 0, result.stderr
+    files = sorted(exports.glob("sales-engine-*.wsebk"))
+    assert len(files) == 1 and files[0].read_bytes() == b"WSEBK1-encrypted-bytes"
+    assert (exports / "latest.wsebk").read_bytes() == b"WSEBK1-encrypted-bytes"
+    assert "scp root@" in result.stdout and "latest.wsebk" in result.stdout
+    passphrase = (tmp_path / "app" / "backup-passphrase").read_text(encoding="ascii").strip()
+    assert len(passphrase) >= 40
+    calls = "\n".join(docker_calls(tmp_path))
+    assert "run --rm --no-deps -T -e BACKUP_PASSPHRASE engine python -m wse.app.backup_crypto export -" in calls
+    assert passphrase not in calls + result.stdout + result.stderr  # never on a command line or printed
+
+    shown = run_helper(tmp_path, "backup-passphrase")
+    assert shown.returncode == 0 and passphrase in shown.stdout
+    again = run_helper(tmp_path, "export-backup", EXPORT_DIR=exports.as_posix())
+    assert again.returncode == 0
+    assert (tmp_path / "app" / "backup-passphrase").read_text(encoding="ascii").strip() == passphrase  # kept
+
+
+def test_helper_export_backup_failure_leaves_no_partial_file(tmp_path: Path) -> None:
+    exports = tmp_path / "exports"
+    result = run_helper(tmp_path, "export-backup", EXPORT_DIR=exports.as_posix(), STUB_EXPORT_FAIL="1")
+    assert result.returncode != 0 and "export failed" in result.stderr
+    assert not list(exports.glob("*.wsebk*"))

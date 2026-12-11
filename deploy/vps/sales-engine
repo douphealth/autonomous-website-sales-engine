@@ -9,6 +9,7 @@
 #   sudo sales-engine update main     the same, switching to another branch
 #   sudo sales-engine restart         restart both containers (also applies changes made to .env)
 #   sudo sales-engine restore         list the database backups; restore <name> puts one back
+#   sudo sales-engine export-backup   an encrypted copy of the database to download to another computer
 #
 # Without sudo it asks for it itself. install.sh also links it as /usr/bin/sales-engine, where sudo finds it on
 # every distribution. Optional: APP_DIR (default /opt/sales-engine). It never prints the access key (API_TOKEN).
@@ -35,6 +36,12 @@ Usage: sudo sales-engine <command>
   restore [name]   Without a name, list the database backups (one is made every day). With a name, stop the
                    engine, put that backup back and start again. The database it replaces is kept as a
                    pre-restore backup, so a restore can be undone the same way.
+  export-backup    Write an encrypted copy of the database to /root/sales-engine-exports (the newest 7 are
+                   kept) and show the command that downloads it to your computer. Daily backups stay on this
+                   server's disk; keep a downloaded copy elsewhere so a lost server does not lose your data.
+  backup-passphrase
+                   Show the passphrase that decrypts exported backups. Save it in your password manager: without
+                   it an export cannot be opened.
   help             Show this help.
 EOF
 }
@@ -205,6 +212,50 @@ cmd_restore() {
   [ "$status" -eq 0 ] || die "the restore was refused (see above); the database was not changed"
 }
 
+EXPORT_DIR="${EXPORT_DIR:-/root/sales-engine-exports}"
+PASSPHRASE_FILE="$APP_DIR/backup-passphrase"
+
+ensure_passphrase() {
+  if [ ! -s "$PASSPHRASE_FILE" ]; then
+    (umask 077 && head -c 32 /dev/urandom | base64 | tr -d '\n=' > "$PASSPHRASE_FILE")
+    say "A new backup passphrase was created. Show it with: sudo sales-engine backup-passphrase" >&2
+  fi
+  chmod 600 "$PASSPHRASE_FILE"
+}
+
+cmd_backup_passphrase() {
+  need_admin backup-passphrase
+  ensure_passphrase
+  say "Backup passphrase (save it in your password manager; it decrypts every exported backup):"
+  cat "$PASSPHRASE_FILE"
+  say ""
+}
+
+cmd_export_backup() {
+  need_admin export-backup
+  ensure_passphrase
+  (umask 077 && mkdir -p "$EXPORT_DIR")
+  chmod 700 "$EXPORT_DIR"
+  local stamp file part
+  stamp="$(date -u +%Y%m%d-%H%M%S)"
+  file="$EXPORT_DIR/sales-engine-$stamp.wsebk"
+  part="$file.part"
+  # The passphrase goes to the container through the environment (never on a command line, never logged).
+  if ! (umask 077 && BACKUP_PASSPHRASE="$(cat "$PASSPHRASE_FILE")" \
+      compose run --rm --no-deps -T -e BACKUP_PASSPHRASE engine python -m wse.app.backup_crypto export - > "$part"); then
+    rm -f "$part"
+    die "the export failed (see above)"
+  fi
+  mv "$part" "$file"
+  ln -sfn "$file" "$EXPORT_DIR/latest.wsebk"
+  ls -1t "$EXPORT_DIR"/sales-engine-*.wsebk 2>/dev/null | tail -n +8 | xargs -r rm -f
+  say "Encrypted backup: $file"
+  say "Download it to your computer (run this there):"
+  say "  scp root@<this server's address>:$EXPORT_DIR/latest.wsebk ."
+  say "Decrypt it there with the passphrase (sudo sales-engine backup-passphrase):"
+  say "  python -m wse.app.backup_crypto decrypt latest.wsebk restored.sqlite3   (passphrase in BACKUP_PASSPHRASE)"
+}
+
 main() {
   ARGS=("$@")  # for the re-run through sudo
   local command="${1:-help}"
@@ -216,6 +267,8 @@ main() {
     update) [ "$#" -le 1 ] || { usage >&2; exit 2; }; cmd_update "$@" ;;
     restart) [ "$#" -eq 0 ] || { usage >&2; exit 2; }; cmd_restart ;;
     restore) [ "$#" -le 1 ] || { usage >&2; exit 2; }; cmd_restore "$@" ;;
+    export-backup) [ "$#" -eq 0 ] || { usage >&2; exit 2; }; cmd_export_backup ;;
+    backup-passphrase) [ "$#" -eq 0 ] || { usage >&2; exit 2; }; cmd_backup_passphrase ;;
     help | -h | --help) usage ;;
     *) say "sales-engine: unknown command '$command'" >&2; echo >&2; usage >&2; exit 2 ;;
   esac
