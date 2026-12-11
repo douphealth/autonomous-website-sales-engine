@@ -1167,7 +1167,8 @@ async def _customer_attention(session: AsyncSession) -> list[AttentionItem]:
     """Paying customers whose website is not marked delivered yet. A lead whose payments were all Stripe test-mode
     payments is listed as a test (no money arrived), so the owner can try the after-sale flow and clear it."""
     # A customer refunded in full (or who won a chargeback) has nothing left to deliver.
-    delivered = await delivered_ids(session) | refunded_leads(await money_moves(session))
+    moves = await money_moves(session)  # read once: refunds, and duplicate charges below
+    delivered = await delivered_ids(session) | refunded_leads(moves)
     paid = await payments(session)
     currency = main_currency(paid)
     newest: dict[str, Payment] = {}
@@ -1177,7 +1178,7 @@ async def _customer_attention(session: AsyncSession) -> list[AttentionItem]:
     ordered = sorted(newest.items(), key=lambda kv: (kv[1].at, kv[1].id), reverse=True)
     items: list[AttentionItem] = []
     latest = {p.lead_id: p for p in sorted(paid, key=lambda p: (p.at, p.id)) if p.lead_id and not p.test_mode}
-    for lead_id, (extra, cur) in sorted((await _over_collected(session)).items()):
+    for lead_id, (extra, cur) in sorted(over_collected(moves).items()):
         last = latest.get(lead_id)
         if last is None:
             continue
@@ -1203,10 +1204,6 @@ async def _customer_attention(session: AsyncSession) -> list[AttentionItem]:
     return items
 
 
-async def _over_collected(session: AsyncSession) -> dict[str, tuple[int, str | None]]:
-    return over_collected(await money_moves(session))
-
-
 async def _campaign_names(session: AsyncSession, ids: Iterable[str]) -> dict[str, str]:
     wanted = sorted(set(ids))
     if not wanted:
@@ -1223,16 +1220,15 @@ async def _approval_attention(session: AsyncSession) -> list[AttentionItem]:
         .where(*waiting).group_by(OutreachMessage.campaign_id))).all()
     if not groups:
         return []
+    shown = sorted(groups, key=lambda g: (-int(g[1]), g[0]))[:ATTENTION_PER_KIND]
     ids: dict[str, list[str]] = {}
-    for mid, cid in await session.execute(
-            select(OutreachMessage.id, OutreachMessage.campaign_id).where(*waiting)
-            .order_by(OutreachMessage.created_at, OutreachMessage.id)):
-        bucket = ids.setdefault(cid, [])
-        if len(bucket) < ATTENTION_MESSAGE_IDS:
-            bucket.append(mid)
-    names = await _campaign_names(session, (g[0] for g in groups))
+    for cid, *_ in shown:  # the oldest few of each listed campaign only, not every queued email
+        ids[cid] = list(await session.scalars(
+            select(OutreachMessage.id).where(*waiting, OutreachMessage.campaign_id == cid)
+            .order_by(OutreachMessage.created_at, OutreachMessage.id).limit(ATTENTION_MESSAGE_IDS)))
+    names = await _campaign_names(session, (g[0] for g in shown))
     items: list[AttentionItem] = []
-    for cid, count, oldest, dry in sorted(groups, key=lambda g: (-int(g[1]), g[0]))[:ATTENTION_PER_KIND]:
+    for cid, count, oldest, dry in shown:
         total = int(count)
         practice = int(dry or 0) == total
         verb = "is" if total == 1 else "are"
@@ -1255,16 +1251,15 @@ async def _call_attention(session: AsyncSession, now: datetime) -> list[Attentio
         .where(*due).group_by(OutreachMessage.campaign_id))).all()
     if not groups:
         return []
+    shown = sorted(groups, key=lambda g: (-int(g[1]), g[0]))[:ATTENTION_PER_KIND]
     ids: dict[str, list[str]] = {}
-    for mid, cid in await session.execute(
-            open_call_tasks().with_only_columns(OutreachMessage.id, OutreachMessage.campaign_id).where(*due)
-            .order_by(OutreachMessage.created_at, OutreachMessage.id)):
-        bucket = ids.setdefault(cid, [])
-        if len(bucket) < ATTENTION_MESSAGE_IDS:
-            bucket.append(mid)
-    names = await _campaign_names(session, (g[0] for g in groups))
+    for cid, *_ in shown:  # the oldest few of each listed campaign only, not every open task
+        ids[cid] = list(await session.scalars(
+            open_call_tasks().with_only_columns(OutreachMessage.id).where(*due, OutreachMessage.campaign_id == cid)
+            .order_by(OutreachMessage.created_at, OutreachMessage.id).limit(ATTENTION_MESSAGE_IDS)))
+    names = await _campaign_names(session, (g[0] for g in shown))
     items: list[AttentionItem] = []
-    for cid, count, oldest in sorted(groups, key=lambda g: (-int(g[1]), g[0]))[:ATTENTION_PER_KIND]:
+    for cid, count, oldest in shown:
         total = int(count)
         title = f"{_count(total, 'business', 'businesses')} to call"
         detail = (f"{_name(names.get(cid), 'a campaign')}. They have a phone number but no email: call them, "
