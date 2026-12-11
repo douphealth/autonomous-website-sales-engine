@@ -35,6 +35,7 @@ from ..models import BusinessLead, ConversionEvent, ConversionKind, OutreachMess
 from ..settings import Settings
 from . import guards
 from .aftersale import WELCOME_VARIANT
+from .fulfilment import cancel_order
 
 log = logging.getLogger("wse.app.outreach")
 
@@ -243,8 +244,9 @@ async def apply_billing_event(session: AsyncSession, event: dict[str, Any], sett
     full = kind == ConversionKind.REFUND and bool(payload.get("full")) or (
         kind == ConversionKind.DISPUTE and payload.get("closed") and payload.get("status") == "lost")
     if full:
-        await _cancel_welcome(session, lead.id, "payment refunded" if kind == ConversionKind.REFUND
-                              else "chargeback lost")
+        reason = "payment refunded" if kind == ConversionKind.REFUND else "chargeback lost"
+        await _cancel_welcome(session, lead.id, reason)
+        await cancel_order(session, lead.id, reason)
     notify_after_commit(session, settings, _alert(kind, payload, lead.name or "A customer"))
     status = {ConversionKind.RENEWAL: "renewal", ConversionKind.RENEWAL_FAILED: "renewal_failed",
               ConversionKind.SUBSCRIPTION_ENDED: "subscription_ended", ConversionKind.REFUND: "refunded",

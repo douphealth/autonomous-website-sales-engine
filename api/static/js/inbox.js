@@ -105,30 +105,11 @@ export function attentionItem(app, item, { onDone = null } = {}) {
       actions.push(h('a', { class: 'btn btn--sm btn--primary', href: '#/setup' }, 'Open setup'));
       break;
     case 'mark_delivered':
+      // Delivery is recorded by the order's live-site check, not by a click: open the customer's order.
       if (isId(item.lead_id)) {
-        actions.push(h('button', {
-          class: 'btn btn--sm btn--primary', type: 'button',
-          onclick: async (e) => {
-            const button = e.currentTarget;
-            const ok = await confirmDialog({
-              title: 'Mark the website as delivered?',
-              body: 'Do this once the customer’s website is live. The reminder then leaves your inbox.',
-              confirmLabel: 'Mark delivered',
-            });
-            if (!ok) return;
-            await withBusy(button, async () => {
-              try {
-                await app.api.markDelivered(item.lead_id);
-                toast('Marked as delivered. Nice work!', 'ok');
-                done();
-              } catch (err) {
-                toast(err.message, 'danger');
-              }
-            });
-          },
-        }, icon('check'), 'Mark delivered'));
+        actions.push(h('button', { class: 'btn btn--sm btn--primary', type: 'button', onclick: () => app.openLead(item.lead_id) },
+          icon('package'), 'Open their order'));
       }
-      if (openLead) actions.push(openLead);
       break;
     default:
       if (openLead) actions.push(openLead);

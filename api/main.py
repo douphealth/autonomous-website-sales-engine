@@ -63,7 +63,7 @@ from .middleware import (
     install_access_log_redaction,
 )
 from .routes import autopilot as autopilot_routes
-from .routes import campaigns, devices, leads, messages, public, selftest, system, webhooks
+from .routes import campaigns, devices, leads, messages, orders, public, selftest, system, webhooks
 from .routes import settings as settings_routes
 
 try:  # the insights routes (overview, activity, attention, cross-campaign leads and messages, revenue)
@@ -271,6 +271,7 @@ def create_app(
     app.include_router(webhooks.router)
     app.include_router(campaigns.router)
     app.include_router(leads.router)
+    app.include_router(orders.router)
     app.include_router(messages.router)
     app.include_router(settings_routes.router)
     app.include_router(autopilot_routes.router)

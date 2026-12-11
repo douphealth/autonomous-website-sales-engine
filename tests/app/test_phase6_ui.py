@@ -74,7 +74,13 @@ CONTRACT_SELF_TEST = {
     ("POST", "/api/self-test/send-pitch"), ("POST", "/api/self-test/reply"), ("POST", "/api/self-test/pay"),
     ("POST", "/api/self-test/send-welcome"), ("POST", "/api/self-test/deliver"),
 }
-CONTRACT = CONTRACT_PHASE6 | CONTRACT_PHASE7 | CONTRACT_PHASE8 | CONTRACT_SELF_TEST
+#: Orders (wse/app/outreach/fulfilment.py, api/routes/orders.py): steps with evidence, final site, live check.
+CONTRACT_ORDERS = {
+    ("GET", "/api/leads/{id}/order"), ("POST", "/api/leads/{id}/order/steps"),
+    ("POST", "/api/leads/{id}/order/final-site"), ("POST", "/api/leads/{id}/order/verify-delivery"),
+    ("GET", "/api/leads/{id}/order/package"),
+}
+CONTRACT = CONTRACT_PHASE6 | CONTRACT_PHASE7 | CONTRACT_PHASE8 | CONTRACT_SELF_TEST | CONTRACT_ORDERS
 
 SVG_NAMESPACE = "http://www.w3.org/2000/svg"
 LOOPBACK_HOST = re.compile(r"^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?$", re.I)
