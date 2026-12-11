@@ -141,6 +141,7 @@ async def test_the_welcome_email_uses_the_checkout_address_when_the_listed_one_i
     """Regression: with the lead's own address suppressed, the welcome email was dropped although the customer gave
     another address at checkout, and the owner was told there was no email for them."""
     lead = await seed_lead(session, state=LeadState.PITCHED)
+    assert lead.email is not None
     await guards.suppress(session, SuppressionKind.EMAIL, lead.email, "opt_out")
     await session.commit()
     paid = await _deliver(session, settings, "evt_w", "checkout.session.completed",
