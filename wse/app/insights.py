@@ -509,11 +509,26 @@ def series_discovered_stmt(start: datetime) -> Any:
     return select(day, func.count()).where(BusinessLead.created_at >= start, real_leads()).group_by(day)
 
 
+def real_pitch() -> ColumnElement[bool]:
+    """Excludes practice pitches: a DRY_RUN send moves the lead to PITCHED (SENT_DRY_RUN) but nothing was sent,
+    so it never counts as pitched in the funnel, the series or the rates (``pitched_dry_run`` counts them)."""
+    return or_(LeadTransition.to_state != LeadState.PITCHED, LeadTransition.reason_code.is_(None),
+               LeadTransition.reason_code != ReasonCode.SENT_DRY_RUN)
+
+
+def practice_pitches_stmt() -> Any:
+    """Leads that were ever practice-pitched (DRY_RUN)."""
+    return select(func.count(func.distinct(LeadTransition.lead_id))).where(
+        LeadTransition.to_state == LeadState.PITCHED, LeadTransition.reason_code == ReasonCode.SENT_DRY_RUN,
+        LeadTransition.lead_id.not_in(test_lead_ids()))
+
+
 def series_stages_stmt(start: datetime) -> Any:
     """Leads that reached a series stage for the first time, per UTC day and stage."""
     first = (select(LeadTransition.lead_id, LeadTransition.to_state,
                     func.min(LeadTransition.at).label("first_at"))
-             .where(LeadTransition.to_state.in_(list(SERIES_STAGES)), LeadTransition.lead_id.not_in(test_lead_ids()))
+             .where(LeadTransition.to_state.in_(list(SERIES_STAGES)), LeadTransition.lead_id.not_in(test_lead_ids()),
+                    real_pitch())
              .group_by(LeadTransition.lead_id, LeadTransition.to_state).subquery())
     day = utc_day(first.c.first_at)
     return (select(day, first.c.to_state, func.count()).where(first.c.first_at >= start)
@@ -529,7 +544,7 @@ def series_cost_stmt(start: datetime) -> Any:
 def funnel_stmt() -> Any:
     return (select(LeadTransition.to_state, func.count(func.distinct(LeadTransition.lead_id)))
             .where(LeadTransition.to_state.in_(list(FUNNEL_STAGES.values())),
-                   LeadTransition.lead_id.not_in(test_lead_ids()))
+                   LeadTransition.lead_id.not_in(test_lead_ids()), real_pitch())
             .group_by(LeadTransition.to_state))
 
 
@@ -547,7 +562,7 @@ def grouped_stages_stmt(key: Any, stages: Iterable[LeadState]) -> Any:
             .select_from(LeadTransition)
             .join(BusinessLead, BusinessLead.id == LeadTransition.lead_id)
             .join(Campaign, Campaign.id == BusinessLead.campaign_id)
-            .where(LeadTransition.to_state.in_(list(stages)), real_leads())
+            .where(LeadTransition.to_state.in_(list(stages)), real_leads(), real_pitch())
             .group_by(key, LeadTransition.to_state))
 
 
@@ -631,6 +646,10 @@ async def overview(session: AsyncSession, *, days: int = 30, now: datetime | Non
             select(BusinessLead.state, func.count()).where(real_leads()).group_by(BusinessLead.state)):
         states[LeadState(state)] += int(count)
     leads = sum(states.values())
+    # Leads sitting at PITCHED only because of a practice send (nothing went out): not counted as pitched.
+    practice_now = int(await session.scalar(select(func.count()).select_from(BusinessLead).where(
+        real_leads(), BusinessLead.state == LeadState.PITCHED,
+        BusinessLead.reason_code == ReasonCode.SENT_DRY_RUN)) or 0)
 
     previews = int(await session.scalar(select(func.count(func.distinct(PreviewSite.lead_id))).where(
         PreviewSite.qa_passed.is_(True), PreviewSite.lead_id.not_in(test_lead_ids()))) or 0)
@@ -650,6 +669,7 @@ async def overview(session: AsyncSession, *, days: int = 30, now: datetime | Non
     stage_names = {state: name for name, state in FUNNEL_STAGES.items()}
     for to_state, count in await session.execute(funnel_stmt()):
         funnel[stage_names[LeadState(to_state)]] = int(count)
+    funnel["pitched_dry_run"] = int(await session.scalar(practice_pitches_stmt()) or 0)
 
     for day, count in await session.execute(series_discovered_stmt(start)):
         _add(series, day, "discovered", int(count))
@@ -674,7 +694,8 @@ async def overview(session: AsyncSession, *, days: int = 30, now: datetime | Non
         "generated_at": now,
         "totals": {
             "campaigns": campaigns, "campaigns_running": running, "leads": leads,
-            "active_no_site": states[_S.ACTIVE_NO_SITE], "previews": previews, "pitched": states[_S.PITCHED],
+            "active_no_site": states[_S.ACTIVE_NO_SITE], "previews": previews,
+            "pitched": states[_S.PITCHED] - practice_now, "pitched_dry_run": practice_now,
             "replied": states[_S.REPLIED], "closed": states[_S.CLOSED], "disqualified": states[_S.DISQUALIFIED],
             "emails_sent": emails[OutreachStatus.SENT], "emails_sent_dry_run": emails[OutreachStatus.SENT_DRY_RUN],
             "call_tasks_open": call_tasks,
