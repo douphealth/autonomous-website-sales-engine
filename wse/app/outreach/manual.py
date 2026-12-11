@@ -89,10 +89,9 @@ async def _move(session: AsyncSession, lead: BusinessLead, to: LeadState, reason
         return False
 
 
-async def record_opt_out(session: AsyncSession, lead: BusinessLead, *, note: str | None = None) -> ManualResult:
-    """Record an unsubscribe request received by hand (see the module docstring). Does not commit."""
-    reason = "opt_out"
-    detail = _detail("opted_out", note)
+async def _suppress_business(session: AsyncSession, lead: BusinessLead, reason: str) -> int:
+    """Suppress the lead, its email (and business domain), its phone and every address it was written to, so the
+    same business found again in another campaign (a new lead id) is never contacted."""
     suppressed = await guards.suppress_contact(session, lead=lead, address=lead.email, channel=Channel.EMAIL,
                                                reason=reason)
     if lead.phone:
@@ -101,6 +100,14 @@ async def record_opt_out(session: AsyncSession, lead: BusinessLead, *, note: str
         OutreachMessage.lead_id == lead.id, OutreachMessage.channel == Channel.EMAIL).distinct()))
     for address in sorted(a for a in written if a and a.lower() != (lead.email or "").lower()):
         suppressed += await guards.suppress(session, SuppressionKind.EMAIL, address, reason)
+    return suppressed
+
+
+async def record_opt_out(session: AsyncSession, lead: BusinessLead, *, note: str | None = None) -> ManualResult:
+    """Record an unsubscribe request received by hand (see the module docstring). Does not commit."""
+    reason = "opt_out"
+    detail = _detail("opted_out", note)
+    suppressed = await _suppress_business(session, lead, reason)
     recorded = await _event(session, ConversionEvent(
         lead_id=lead.id, campaign_id=lead.campaign_id, kind=ConversionKind.OPT_OUT, source=SOURCE,
         external_id=f"manual-opt-out:{lead.id}", intent="OPT_OUT", payload=detail))
@@ -134,7 +141,9 @@ async def record_reply_outcome(session: AsyncSession, lead: BusinessLead, outcom
             external_id=f"manual-win:{lead.id}", payload={**detail, "manual": True}))
         cancelled = await cancel_pending(session, lead.id, reason="paid")
     elif outcome == "not_interested":
-        suppressed = int(await guards.suppress(session, SuppressionKind.LEAD, lead.id, "not_interested"))
+        # Regression: only the lead id was suppressed, so the same business found again by another campaign was
+        # pitched again after saying no.
+        suppressed = await _suppress_business(session, lead, "not_interested")
         cancelled = await cancel_pending(session, lead.id, reason="not interested")
     moved = await _move(session, lead, target, ReasonCode.MANUAL, detail)
     await session.refresh(lead)

@@ -40,6 +40,8 @@ from wse.app.models import (
     OutreachMessage,
     OutreachStatus,
     PreviewSite,
+    Suppression,
+    SuppressionKind,
     SystemState,
 )
 from wse.app.outreach import guards, orchestrator, pitch
@@ -761,7 +763,11 @@ async def test_replies_can_be_read_and_closed_from_the_dashboard(
         assert (await outcome(answered, "handled")).json()["changed"] is False  # idempotent
         assert (await outcome(won, "won")).json()["state"] == "CLOSED"
         refused = await outcome(declined, "not_interested")
-        assert refused.json()["state"] == "DISQUALIFIED" and refused.json()["suppressed"] == 1
+        assert refused.json()["state"] == "DISQUALIFIED" and refused.json()["suppressed"] >= 2
+        async with api.sf() as session:  # the business itself, not just this lead id (regression)
+            kinds = {s.kind for s in await session.scalars(select(Suppression).where(
+                Suppression.reason == "not_interested"))}
+        assert {SuppressionKind.LEAD, SuppressionKind.EMAIL} <= kinds
         fresh = await add_lead(api.sf, campaign, 4, state=LeadState.ENRICHED)
         assert (await outcome(fresh, "handled")).status_code == 409
         assert (await outcome(fresh, "maybe")).status_code == 422
