@@ -761,3 +761,36 @@ async def test_live_send_rechecks_the_jurisdiction(session: AsyncSession, settin
     report = await send_due(session, s, channel=refusing, now=LIVE_NOW)
     assert report.blocked == 1 and report.sent == 0
     assert "outside the US (CA)" in ((await _fresh(session, message)).error or "")
+
+
+@pytest.mark.parametrize("status", [500, 502, 503, 504])
+async def test_twilio_gateway_error_is_never_resent(session: AsyncSession, settings: Settings, deliverable: None,
+                                                     status: int) -> None:
+    """Regression: a Twilio 5xx was retried, but the message may already exist and Twilio takes no idempotency key,
+    so the business could get the same text twice. It now waits for the operator's check (delivery unknown)."""
+    s = live_settings(settings, twilio_account_sid=TWILIO_SID, twilio_auth_token="fixture-token",
+                      twilio_from_number="+16145550100")
+    lead = await seed_lead(session, email=None, phone="(614) 555-0177")
+    await record_sms_consent(session, lead, source="operator")
+    message = await queue_outreach(session, lead, s)
+    await session.commit()
+    recorder = Recorder(lambda request: httpx.Response(status, json={"code": 20500}))
+    twilio = TwilioSmsChannel(TWILIO_SID, "fixture-token", "+16145550100", http=recorder.client())
+    await send_due(session, s, channel=twilio, now=LIVE_NOW)
+    await send_due(session, s, channel=twilio, now=LIVE_NOW + timedelta(hours=1))
+    assert len(recorder.requests) == 1  # one POST, never repeated
+    fresh = await _fresh(session, message)
+    # FAILED with the "delivery unknown" prefix: the Messages page asks the operator whether it arrived.
+    assert fresh.status == OutreachStatus.FAILED and (fresh.error or "").startswith("delivery unknown")
+
+
+async def test_twilio_rate_limit_is_retried(session: AsyncSession, settings: Settings, deliverable: None) -> None:
+    """A 429 means Twilio refused the request, so a retry cannot duplicate the text."""
+    try:
+        await TwilioSmsChannel(TWILIO_SID, "t", "+16145550100", http=Recorder(
+            lambda request: httpx.Response(429, json={"code": 20429})).client()).send(
+            OutboundMessage(message_id="m", channel=Channel.SMS, to="+16145550177", body="hi"))
+    except ChannelError as exc:
+        assert exc.transient and not exc.delivery_unknown
+    else:
+        raise AssertionError("a 429 must raise")
