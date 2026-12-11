@@ -409,6 +409,16 @@ def _lease(limits: Mapping[str, Any] | None) -> tuple[str | None, datetime | Non
     return owner, until
 
 
+def lease_expired(limits: Mapping[str, Any] | None, now: datetime) -> bool:
+    """True when a run took this campaign's lease and stopped renewing it: the process running it died."""
+    holder, until = _lease(limits)
+    if holder is None or until is None:
+        return False
+    if until.tzinfo is None:
+        until = until.replace(tzinfo=UTC)
+    return until < now
+
+
 async def _update_lease(session_factory: async_sessionmaker[AsyncSession], campaign_id: str, owner: str, *,
                         take: bool, ttl_s: float, now: datetime | None) -> bool:
     """Compare-and-set the lease (optimistic: the row must still have the ``updated_at`` that was read)."""
@@ -1337,6 +1347,7 @@ async def ensure_schema(settings: Settings, *, engine: Any = None) -> str:
 __all__ = [
     "CAMPAIGN_RUN_JOB", "CANCELLABLE", "JOB_TIMEOUTS", "LIMITS", "PREVIEW_REBUILD_JOB", "RUN_KEY", "CampaignStats",
     "LeadRow", "PipelineDeps", "RunReport", "Screenshotter", "acquire_run_lease", "campaign_job_id", "campaign_run",
+    "lease_expired",
     "campaign_settings", "campaign_snapshot", "campaign_snapshots", "campaign_stats", "cancel_campaign",
     "capture_screenshots", "claim_url_for_slug", "create_campaign", "default_deps", "deps_for", "enqueue_campaign",
     "enqueue_rebuild", "ensure_schema", "get_deps", "lead_rows", "needs_reverify", "parse_region", "preview_rebuild",

@@ -50,7 +50,7 @@ from .backups import maybe_daily_backup
 from .models import Campaign, CampaignStatus, Channel, OutreachMessage, OutreachStatus, SystemState, utcnow
 from .outreach.orchestrator import release_stale_claims, schedule_followups, send_due
 from .outreach.templates import VARIANT_WELCOME
-from .pipeline import campaign_settings, enqueue_campaign
+from .pipeline import campaign_job_id, campaign_settings, enqueue_campaign, lease_expired
 from .previews.cloudflare import unpublish_removed
 from .queue import JobContext, JobQueue, job
 from .settings import Settings
@@ -73,6 +73,7 @@ class TickReport:
     blocked: int = 0
     failed: int = 0
     stale_claims: int = 0
+    stale_runs: int = 0
     autopilot_started: int = 0
     autopilot_pitched: int = 0
     backups: int = 0
@@ -91,9 +92,15 @@ async def run_tick(settings: Settings, session_factory: async_sessionmaker[Async
     problems: list[str] = []
     try:
         async with session_factory() as session:
-            active = list(await session.scalars(select(Campaign.id).where(
-                Campaign.status.in_([CampaignStatus.CREATED, CampaignStatus.RUNNING])).order_by(Campaign.created_at)))
-        for campaign_id in active:
+            active = list((await session.execute(select(Campaign.id, Campaign.limits).where(
+                Campaign.status.in_([CampaignStatus.CREATED, CampaignStatus.RUNNING]))
+                .order_by(Campaign.created_at))).all())
+        release_stale = getattr(queue, "release_stale", None)  # Redis (ARQ) only
+        for campaign_id, limits in active:
+            if release_stale is not None and lease_expired(limits, now) \
+                    and await release_stale(campaign_job_id(campaign_id)):
+                report.stale_runs += 1
+                log.warning("scheduler: campaign %s: its worker stopped mid-run; resuming it now", campaign_id)
             if await enqueue_campaign(queue, campaign_id):
                 report.campaigns_enqueued += 1
     except Exception as exc:

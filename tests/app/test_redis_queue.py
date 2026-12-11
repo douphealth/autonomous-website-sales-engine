@@ -109,3 +109,34 @@ async def test_a_failing_job_is_retried_a_bounded_number_of_times(
             await pool.aclose()
     finally:
         await producer.stop()
+
+
+async def test_a_job_left_by_a_killed_worker_runs_once_it_is_released(
+        redis_settings: Settings, jobs: Callable[[str, q.JobFunc], None]) -> None:
+    """Regression: a worker killed mid-run left ARQ's in-progress marker for the longest job timeout (6 h), so the
+    campaign stalled. ``release_stale`` (called once the campaign's lease has expired) lets a live worker resume."""
+    from arq.constants import in_progress_key_prefix
+
+    ran: list[str] = []
+
+    async def run(ctx: q.JobContext, **kwargs: Any) -> None:
+        ran.append(kwargs["campaign"])
+
+    name, queue_name = f"t.redis.{uuid.uuid4().hex[:8]}", f"arq:test:{uuid.uuid4().hex[:8]}"
+    jobs(name, run)
+    producer = q.ArqQueue(redis_settings, queue_name=queue_name)
+    job_id = f"campaign_run:{uuid.uuid4().hex[:8]}"
+    pool = await create_pool(RedisSettings.from_dsn(REDIS_URL))
+    try:
+        assert await producer.enqueue(name, job_id=job_id, campaign="c1")
+        # What a worker killed mid-run leaves behind: the job still queued, marked in progress for 6 h.
+        await pool.psetex(in_progress_key_prefix + job_id, 6 * 3600 * 1000, b"1")
+        assert await producer.enqueue(name, job_id=job_id, campaign="c1") is False  # still blocked
+        assert await producer.release_stale(job_id) is True
+        assert int(await pool.exists(in_progress_key_prefix + job_id)) == 0
+        await _drain(redis_settings, queue_name, {name})
+        assert ran == ["c1"]  # resumed, and only once
+        assert await producer.release_stale(job_id) is False  # nothing left to clear
+    finally:
+        await pool.aclose()
+        await producer.stop()

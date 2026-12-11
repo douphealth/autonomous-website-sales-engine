@@ -445,6 +445,17 @@ class ArqQueue:
         self._enqueued += 1
         return True
 
+    async def release_stale(self, job_id: str) -> bool:
+        """Clear the in-progress marker a killed worker left on ``job_id``, so a live worker picks the job up now.
+
+        ARQ keeps that marker for its longest job timeout plus 10 s (6 h, from the campaign run), so a worker killed
+        mid-run stalled the campaign for hours. Call only when nothing runs the job: the scheduler calls it for a
+        campaign whose run lease has expired (a live run renews it every 30 s). True when a marker was cleared."""
+        from arq.constants import in_progress_key_prefix
+
+        await self.start()
+        return bool(await self._pool.delete(in_progress_key_prefix + job_id))
+
     async def _release_finished(self, job_id: str) -> bool:
         """Delete the stored result of a finished ``job_id`` so the id can be queued again.
 

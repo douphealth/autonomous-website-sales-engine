@@ -968,3 +968,36 @@ async def test_previews_get_screenshots_that_the_pitch_links(rig: Rig, tmp_path:
     plain = dataclasses.replace(rig.deps, screenshots=no_browser, screenshot_root=tmp_path / "other")
     assert (await run_campaign(rig.settings, rig.sf, other, deps=plain)).status == "COMPLETED"  # never required
     assert pipeline.default_deps().screenshots == "auto" and PipelineDeps().screenshots is False
+
+
+class StaleAwareQueue(RecordingQueue):
+    """A Redis-like queue: records which job ids the scheduler releases as left behind by a killed worker."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.released: list[str] = []
+
+    async def release_stale(self, job_id: str) -> bool:
+        self.released.append(job_id)
+        return True
+
+
+async def test_scheduler_resumes_a_campaign_whose_worker_died(
+        settings: Settings, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    """Regression: ARQ kept a killed worker's in-progress marker for 6 h, so the campaign stalled. The scheduler now
+    clears it, but only for a campaign whose run lease expired (a live run renews it every 30 s)."""
+    dead = await seeded_campaign(session_factory)
+    alive = await seeded_campaign(session_factory)
+    idle = await seeded_campaign(session_factory)
+    async with session_factory() as session:
+        for campaign, until in ((dead, LIVE_NOW - timedelta(minutes=5)), (alive, LIVE_NOW + timedelta(seconds=90))):
+            row = await session.get(Campaign, campaign.id)
+            assert row is not None
+            row.limits = {**(row.limits or {}), "_run": {"lease": {"owner": "w1", "until": until.isoformat()}}}
+        await session.commit()
+    queue = StaleAwareQueue()
+    report = await run_tick(settings, session_factory, queue, now=LIVE_NOW)
+    assert queue.released == [campaign_job_id(dead.id)] and report.stale_runs == 1
+    assert {job_id for _, job_id, _ in queue.jobs} >= {campaign_job_id(c.id) for c in (dead, alive, idle)}
+    # The in-process queue has no such marker: nothing to release, nothing breaks.
+    assert (await run_tick(settings, session_factory, RecordingQueue(), now=LIVE_NOW)).stale_runs == 0
