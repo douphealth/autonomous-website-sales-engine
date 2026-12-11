@@ -246,7 +246,7 @@ async def _send(settings: Settings, session_factory: async_sessionmaker[AsyncSes
         report.failed += sent.failed
 
 
-@job(SCHEDULER_JOB)
+@job(SCHEDULER_JOB, own_worker=True)
 async def scheduler_tick(ctx: JobContext) -> dict[str, int]:
     return asdict(await run_tick(ctx.settings, ctx.session_factory, ctx.queue))
 
