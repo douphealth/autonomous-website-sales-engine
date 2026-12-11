@@ -63,7 +63,7 @@ STOP_EVENT_KINDS = (ConversionKind.REPLY, ConversionKind.OPT_OUT, ConversionKind
                     ConversionKind.PAYMENT_PENDING)
 #: Prefix of ``OutreachMessage.error`` for a message whose provider call may have been accepted (FAILED, never
 #: retried automatically; an operator decides).
-DELIVERY_UNKNOWN = "delivery unknown"
+DELIVERY_UNKNOWN = guards.DELIVERY_UNKNOWN
 #: PostgreSQL transaction-level advisory lock key that serializes send claims (cap reservation).
 SEND_CLAIM_LOCK_KEY = 0x57534553454E44  # "WSESEND"
 #: Idempotency-key suffix of a live message whose plain key is already held by a dry-run rehearsal of the same

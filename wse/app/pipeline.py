@@ -76,6 +76,7 @@ from .previews import Copywriter, SuppressedLeadError, build_preview
 from .queue import JobContext, JobQueue, backoff_delay, job
 from .settings import SECRET_FIELDS, Settings, mask_url_password
 from .settings_store import effective_settings
+from .spend import SpendScope, spend_scope
 from .states import LeadState, ReasonCode, transition
 from .taxonomy import SOURCES
 from .verify.candidates import CandidateScan, DomainIndexLookup, default_domain_index, scan_candidates
@@ -1062,8 +1063,30 @@ async def run_campaign(settings: Settings, session_factory: async_sessionmaker[A
             await release_run_lease(session_factory, campaign_id, owner)
 
 
+async def _spend_scope_for(settings: Settings, session_factory: async_sessionmaker[AsyncSession],
+                           campaign_id: str | None) -> SpendScope:
+    """The caps paid calls of this campaign reserve against (wse.app.spend)."""
+    autopilot, cap = False, None
+    if campaign_id is not None:
+        async with session_factory() as session:
+            campaign = await session.get(Campaign, campaign_id)
+            if campaign is not None and isinstance((campaign.limits or {}).get(AUTOPILOT_MARKER), Mapping):
+                from .autopilot import load_config
+
+                autopilot, cap = True, (await load_config(session)).paid_budget_usd_per_day
+    return SpendScope(session_factory, campaign_id=campaign_id, autopilot=autopilot, autopilot_cap_usd=cap,
+                      global_cap_usd=settings.paid_spend_cap_usd_per_day)
+
+
 async def _run_leased(settings: Settings, session_factory: async_sessionmaker[AsyncSession], campaign_id: str,
                       deps: PipelineDeps, report: RunReport, lost: asyncio.Event) -> RunReport:
+    async with spend_scope(await _spend_scope_for(settings, session_factory, campaign_id)):
+        return await _run_leased_scoped(settings, session_factory, campaign_id, deps, report, lost)
+
+
+async def _run_leased_scoped(settings: Settings, session_factory: async_sessionmaker[AsyncSession],
+                             campaign_id: str, deps: PipelineDeps, report: RunReport, lost: asyncio.Event
+                             ) -> RunReport:
     async with session_factory() as session:
         campaign = await session.get(Campaign, campaign_id, populate_existing=True)
         if campaign is None or campaign.status in TERMINAL_CAMPAIGN:  # finished while we waited for the lease
@@ -1157,6 +1180,15 @@ async def rebuild_preview(settings: Settings, session_factory: async_sessionmake
                           deps: PipelineDeps | None = None) -> str:
     """Build a new preview version; when it passes QA, continue the lead's pipeline. Returns an outcome label."""
     deps = deps or _DEPS
+    async with session_factory() as session:
+        lead = await session.get(BusinessLead, lead_id)
+        campaign_id = lead.campaign_id if lead is not None else None
+    async with spend_scope(await _spend_scope_for(settings, session_factory, campaign_id)):
+        return await _rebuild_preview_scoped(settings, session_factory, lead_id, deps)
+
+
+async def _rebuild_preview_scoped(settings: Settings, session_factory: async_sessionmaker[AsyncSession],
+                                  lead_id: str, deps: PipelineDeps) -> str:
     async with session_factory() as session:
         lead = await session.get(BusinessLead, lead_id)
         if lead is None:

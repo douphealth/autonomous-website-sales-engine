@@ -24,6 +24,11 @@ export const ROUTES = Object.freeze({
   lead: 'GET /api/leads/{id}',
   rebuildPreview: 'POST /api/leads/{id}/rebuild-preview',
   markDelivered: 'POST /api/leads/{id}/delivered',
+  order: 'GET /api/leads/{id}/order',
+  orderStep: 'POST /api/leads/{id}/order/steps',
+  orderFinalSite: 'POST /api/leads/{id}/order/final-site',
+  orderVerifyDelivery: 'POST /api/leads/{id}/order/verify-delivery',
+  orderPackage: 'GET /api/leads/{id}/order/package',
   replyOutcome: 'POST /api/leads/{id}/reply-outcome',
   optOut: 'POST /api/leads/{id}/opt-out',
   allLeads: 'GET /api/leads',
@@ -345,6 +350,15 @@ export class ApiClient {
   rebuildPreview(id) { return this.request('rebuildPreview', { id, body: {} }); }
 
   markDelivered(id, note) { return this.request('markDelivered', { id, body: note ? { note } : {} }); }
+  order(id) { return this.request('order', { id }); }
+  orderStep(id, body) { return this.request('orderStep', { id, body }); }
+  orderFinalSite(id) { return this.request('orderFinalSite', { id, body: {} }); }
+  orderVerifyDelivery(id, url) { return this.request('orderVerifyDelivery', { id, body: { url } }); }
+  /** The final site's files as a Blob (zip). */
+  async orderPackage(id) {
+    const res = await this.request('orderPackage', { id, raw: true, accept: 'application/zip' });
+    return res.blob();
+  }
 
   /** What came of a reply: handled | won | not_interested | opted_out. Closes its inbox item. */
   replyOutcome(id, outcome, note) { return this.request('replyOutcome', { id, body: note ? { outcome, note } : { outcome } }); }

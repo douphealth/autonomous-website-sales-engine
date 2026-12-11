@@ -648,7 +648,9 @@ async def test_events_stream_snapshots_and_closes(settings: Settings, session_fa
 
         running = await add_campaign(api.sf, status=CampaignStatus.RUNNING)
         stream = asyncio.create_task(api.client.get(f"/api/campaigns/{running.id}/events"))
-        await asyncio.sleep(0.3)
+        # Long enough past sse_keepalive_s for a keepalive even when a slow runner (PostgreSQL in CI) starts the
+        # stream late or takes a while per poll; 0.3 s missed it there.
+        await asyncio.sleep(1.0)
         async with api.sf() as session:
             await session.execute(update(Campaign).where(Campaign.id == running.id)
                                   .values(status=CampaignStatus.COMPLETED))

@@ -39,6 +39,7 @@ from ..states import InvalidTransition, LeadState, ReasonCode, transition
 from .aftersale import queue_welcome
 from .billing import BILLING_EVENTS, apply_billing_event
 from .errors import ChannelError, ConfigError, WebhookAuthError
+from .fulfilment import open_order
 from .orchestrator import latest_preview
 from .templates import preview_url_for
 
@@ -412,6 +413,11 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
     if not isinstance(customer_email, str):
         customer_email = obj.get("customer_email") if isinstance(obj.get("customer_email"), str) else None
     welcome = await queue_welcome(session, lead, settings, customer_email=customer_email)
+    # The order that tracks delivery, step by step with evidence (wse.app.outreach.fulfilment).
+    amount_total = obj.get("amount_total")
+    await open_order(session, lead, payment_ref=external_id,
+                     amount_cents=amount_total if isinstance(amount_total, int) else None,
+                     currency=obj.get("currency") if isinstance(obj.get("currency"), str) else None)
     owner_check = (" Before you hand it over, confirm the payer runs this business (call the phone number on its "
                    "listing): anyone with the preview link can pay.")
     next_step = ("A welcome email is waiting for your approval." if welcome is not None

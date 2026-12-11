@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from wse.app.autopilot import AutopilotValidationError, describe, run_now, update_config
 from wse.app.models import AppEvent, BusinessLead
 from wse.app.outreach.aftersale import mark_delivered
+from wse.app.outreach.fulfilment import get_order, stage_index
 
 from ..auth import require_api
 from ..schemas import AutopilotOut, AutopilotPatch, DeliveredIn, OkOut, RunNowOut
@@ -52,6 +53,11 @@ async def lead_delivered(lead_id: str, session: SessionDep, body: DeliveredIn | 
     lead = await session.get(BusinessLead, lead_id)
     if lead is None:
         raise HTTPException(404, "lead not found")
+    # Delivery needs evidence, not a click: the order's live-site check (wse.app.outreach.fulfilment) records it.
+    order = await get_order(session, lead.id)
+    if order is None or stage_index(order.stage) < stage_index("DELIVERED"):
+        raise HTTPException(409, "Check the customer's live site first (Orders: verify delivery); a website "
+                                 "counts as delivered only once the engine has found it live.")
     if await mark_delivered(session, lead, note=body.note if body is not None else None):
         session.add(AppEvent(source="audit", kind="delivered", keys=["delivered"], campaign_id=lead.campaign_id,
                              message="A customer's website was marked delivered (by dashboard)"))

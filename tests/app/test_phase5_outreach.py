@@ -298,6 +298,20 @@ async def test_one_active_sequence_per_address_and_domain(session: AsyncSession,
     await queue_outreach(session, free_b, s)
 
 
+async def test_possibly_delivered_message_still_blocks_another_lead(session: AsyncSession,
+                                                                    settings: Settings) -> None:
+    """A live message whose delivery is unknown may have reached the inbox: it counts as contact."""
+    live = live_settings(settings)
+    first = await seed_lead(session, i=1, email="owner@unknown-plumbing.invalid")
+    message = await queue_outreach(session, first, live)
+    message.status, message.error = OutreachStatus.FAILED, "delivery unknown: provider timed out after sending"
+    await session.commit()
+    other = await seed_lead(session, i=2, email="owner@unknown-plumbing.invalid")
+    with pytest.raises(OutreachNotEligible) as err:
+        await queue_outreach(session, other, live)
+    assert err.value.reason == "duplicate_sequence"
+
+
 async def test_live_dedupe_ignores_dry_run_history(session: AsyncSession, settings: Settings) -> None:
     dry = dry_settings(settings)
     old = await seed_lead(session, i=1, email="owner@rerun-plumbing.invalid")

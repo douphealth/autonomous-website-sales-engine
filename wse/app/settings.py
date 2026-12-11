@@ -101,6 +101,8 @@ class Settings:
     backoff_base_s: float = 0.5
     worker_concurrency: int = 8
     daily_send_cap: int = 25
+    #: Engine-wide cap on paid provider calls per UTC day (wse.app.spend); None = no engine-wide cap.
+    paid_spend_cap_usd_per_day: float | None = None
     public_base_url: str = "http://localhost:8000"
     preview_base_url: str = "http://localhost:8000/preview/"
     nominatim_url: str = "https://nominatim.openstreetmap.org"
@@ -188,6 +190,8 @@ class Settings:
             backoff_base_s=r.number("BACKOFF_BASE_S", 0.5, minimum=0.0),
             worker_concurrency=r.integer("WORKER_CONCURRENCY", 8, minimum=1),
             daily_send_cap=r.integer("DAILY_SEND_CAP", 25, minimum=0),
+            paid_spend_cap_usd_per_day=(r.number("PAID_SPEND_CAP_USD_PER_DAY", 0.0, minimum=0.0)
+                                        if r.opt("PAID_SPEND_CAP_USD_PER_DAY") is not None else None),
             public_base_url=public_base_url,
             preview_base_url=r.url("PREVIEW_BASE_URL", public_base_url + "/preview/"),
             nominatim_url=r.url("NOMINATIM_URL", "https://nominatim.openstreetmap.org").rstrip("/"),

@@ -1,0 +1,162 @@
+"""Paid-call budget: a reservation in the spend ledger before every paid provider call.
+
+Every paid call (web search, Google Places discovery, AI copywriting) first calls :func:`reserve` with its expected
+cost. The reservation is written and checked against the caps in one transaction, so concurrent calls, in this
+process or another worker, can never together go over a cap:
+
+* ``autopilot_cap_usd`` (the autopilot's ``paid_budget_usd_per_day``) bounds today's paid calls of autopilot
+  campaigns, AI copywriting included;
+* ``global_cap_usd`` (``PAID_SPEND_CAP_USD_PER_DAY``, unset = no engine-wide cap) bounds every paid call today.
+
+A cap of 0 means no paid call at all. After the call, :meth:`Reservation.settle` records the billed amount,
+:meth:`Reservation.release` frees it when the provider certainly did not bill, and :meth:`Reservation.unknown`
+keeps the reserved amount when the outcome is unknown (timeout, lost connection), so a cap is never under-counted.
+
+The caps and the database come from the running campaign's :func:`spend_scope`. A paid call made with no scope
+(for example a one-off command-line check) is not recorded and not capped.
+"""
+from __future__ import annotations
+
+import contextvars
+import hashlib
+import logging
+from collections.abc import AsyncIterator, Iterable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime
+
+from sqlalchemy import func, select, text, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from .models import SpendEntry, utcnow
+
+log = logging.getLogger(__name__)
+
+#: Statuses that count against a cap (``released`` does not).
+COUNTED = ("reserved", "settled", "unknown")
+
+
+class BudgetExceeded(Exception):
+    """The paid call would go over a daily cap: it must not be made."""
+
+
+@dataclass(frozen=True)
+class SpendScope:
+    session_factory: async_sessionmaker[AsyncSession]
+    campaign_id: str | None = None
+    autopilot: bool = False
+    autopilot_cap_usd: float | None = None
+    global_cap_usd: float | None = None
+
+
+_SCOPE: contextvars.ContextVar[SpendScope | None] = contextvars.ContextVar("wse_spend_scope", default=None)
+
+
+@asynccontextmanager
+async def spend_scope(scope: SpendScope) -> AsyncIterator[SpendScope]:
+    """Paid calls made inside (tasks started inside included) reserve against ``scope``."""
+    token = _SCOPE.set(scope)
+    try:
+        yield scope
+    finally:
+        _SCOPE.reset(token)
+
+
+def current_scope() -> SpendScope | None:
+    return _SCOPE.get()
+
+
+def day_of(now: datetime) -> str:
+    return now.date().isoformat()
+
+
+@dataclass
+class Reservation:
+    scope: SpendScope
+    entry_id: str
+    amount_usd: float
+    done: bool = False
+
+    async def _finish(self, status: str, amount: float) -> None:
+        if self.done:
+            return
+        self.done = True
+        try:
+            async with self.scope.session_factory() as session:
+                await session.execute(update(SpendEntry).where(SpendEntry.id == self.entry_id).values(
+                    status=status, amount_usd=round(max(0.0, amount), 6), settled_at=utcnow()))
+                await session.commit()
+        except Exception:  # the reserved amount stays counted: safe
+            log.warning("spend ledger: could not record %s for %s", status, self.entry_id, exc_info=True)
+
+    async def settle(self, amount_usd: float | None = None) -> None:
+        """The provider billed ``amount_usd`` (default: the reserved amount)."""
+        await self._finish("settled", self.amount_usd if amount_usd is None else amount_usd)
+
+    async def release(self) -> None:
+        """The provider certainly did not bill (an error answer it does not charge for)."""
+        await self._finish("released", 0.0)
+
+    async def unknown(self) -> None:
+        """No answer (timeout, lost connection): keep the reserved amount counted."""
+        await self._finish("unknown", self.amount_usd)
+
+
+def _lock_key(day: str) -> int:
+    return int.from_bytes(hashlib.sha256(f"wse-spend:{day}".encode()).digest()[:8], "big", signed=True)
+
+
+async def _sum(session: AsyncSession, day: str, *, autopilot_only: bool) -> float:
+    query = select(func.coalesce(func.sum(SpendEntry.amount_usd), 0.0)).where(
+        SpendEntry.day == day, SpendEntry.status.in_(COUNTED))
+    if autopilot_only:
+        query = query.where(SpendEntry.autopilot.is_(True))
+    return float(await session.scalar(query) or 0.0)
+
+
+async def reserve(provider: str, purpose: str, amount_usd: float, *, now: datetime | None = None
+                  ) -> Reservation | None:
+    """Reserve ``amount_usd`` for one paid call; :class:`BudgetExceeded` when a cap would be passed.
+
+    None when there is no :func:`spend_scope` (nothing recorded) or the call is free.
+    """
+    scope = _SCOPE.get()
+    if scope is None or amount_usd <= 0:
+        return None
+    caps: list[tuple[float, bool]] = []
+    if scope.global_cap_usd is not None:
+        caps.append((scope.global_cap_usd, False))
+    if scope.autopilot and scope.autopilot_cap_usd is not None:
+        caps.append((scope.autopilot_cap_usd, True))
+    day = day_of(now or utcnow())
+    async with scope.session_factory() as session:
+        if session.bind is not None and session.bind.dialect.name == "postgresql":
+            # Serialise reservations of the same day across workers (held until this transaction ends).
+            await session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _lock_key(day)})
+        entry = SpendEntry(day=day, provider=provider[:32], purpose=purpose[:32], campaign_id=scope.campaign_id,
+                           autopilot=scope.autopilot, amount_usd=round(amount_usd, 6), status="reserved")
+        session.add(entry)
+        # On SQLite this write takes the database's write lock, so the sums below see every other reservation.
+        await session.flush()
+        for cap, autopilot_only in caps:
+            if await _sum(session, day, autopilot_only=autopilot_only) > cap + 1e-9:
+                await session.rollback()
+                raise BudgetExceeded(f"today's paid budget (${cap:.2f}) would be exceeded by {provider}")
+        await session.commit()
+        return Reservation(scope, entry.id, round(amount_usd, 6))
+
+
+async def spent_today(session: AsyncSession, *, now: datetime | None = None, autopilot_only: bool = False) -> float:
+    """Today's counted spend (reserved, settled and unknown) from the ledger."""
+    return round(await _sum(session, day_of(now or utcnow()), autopilot_only=autopilot_only), 4)
+
+
+async def by_provider(session: AsyncSession, *, days: Iterable[str]) -> dict[str, float]:
+    rows = await session.execute(
+        select(SpendEntry.provider, func.coalesce(func.sum(SpendEntry.amount_usd), 0.0))
+        .where(SpendEntry.day.in_(list(days)), SpendEntry.status.in_(COUNTED)).group_by(SpendEntry.provider))
+    return {str(p): round(float(v or 0.0), 4) for p, v in rows}
+
+
+__all__ = ["COUNTED", "BudgetExceeded", "Reservation", "SpendScope", "by_provider", "current_scope", "day_of",
+           "reserve", "spend_scope", "spent_today"]

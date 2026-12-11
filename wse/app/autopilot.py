@@ -1062,8 +1062,8 @@ def _state(config: AutopilotConfig, settings: Settings, running: Sequence[str], 
     else:
         mode = " Live: approvals, the daily limit and the send window still apply."
     if search_key_unused(config, settings):
-        mode += (" Your web-search key is not used while the daily budget for paid lookups is $0, so most "
-                 "businesses cannot be confirmed: set a small budget.")
+        mode += (" Your web-search key is not used while the daily budget for paid lookups is $0: businesses "
+                 "are checked with the free checks only.")
     interval = timedelta(seconds=max(1.0, settings.scheduler_interval_s))
     last_tick = _parse(runtime.get("last_tick_at"))
     next_tick = max(now, last_tick + interval) if last_tick is not None else now

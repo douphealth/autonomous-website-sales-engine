@@ -14,6 +14,17 @@ const REPLY_OUTCOMES = [
   ['opted_out', 'They asked to stop', 'btn btn--danger-ghost'],
 ];
 
+/** Order stages (wse.app.outreach.fulfilment) and how the dashboard names them. */
+const ORDER_STAGES = [
+  ['PAID', 'Paid'],
+  ['OWNERSHIP_VERIFIED', 'Ownership confirmed'],
+  ['FACTS_APPROVED', 'Details approved'],
+  ['SITE_BUILT', 'Final site built'],
+  ['DELIVERED', 'Verified live'],
+  ['ACCEPTED', 'Accepted by the customer'],
+  ['CANCELLED', 'Cancelled'],
+];
+
 function section(title, ...children) {
   return h('section', { class: 'ld-section' }, h('h3', { class: 'ld-section__title', text: title }), ...children);
 }
@@ -364,11 +375,7 @@ export class LeadDialog {
         h('div', { class: 'ld-actions' }, REPLY_OUTCOMES.map(([outcome, label, cls]) => h('button', {
           class: `${cls} btn--sm`, type: 'button', onclick: (e) => this.recordReply(lead, outcome, label, e.currentTarget),
         }, label))))) : null;
-    const deliver = paid ? h('div', { class: 'alert alert--ok' }, icon('package'),
-      h('div', null, h('p', { class: 'alert__title', text: 'This business paid: deliver their website' }),
-        h('p', { text: 'When their site is live, mark it delivered so it leaves your inbox.' }),
-        h('div', { class: 'ld-actions' }, h('button', { class: 'btn btn--sm', type: 'button', onclick: (e) => this.markDelivered(lead, e.currentTarget) },
-          icon('check'), 'Mark website delivered')))) : null;
+    const deliver = paid ? this.orderPanel(lead) : null;
     return section('Conversions', deliver, replied, h('ul', { class: 'mini-log' }, conversions.map((c) => h('li', { class: 'mini-log__item' },
       h('div', { class: 'mini-log__head' }, h('strong', { text: humanize(c.kind) }),
         c.intent ? pill(c.intent, humanize(c.intent), 'info') : null,
@@ -421,18 +428,100 @@ export class LeadDialog {
     });
   }
 
-  async markDelivered(lead, button) {
-    const ok = await confirmDialog({
-      title: 'Mark the website as delivered?',
-      body: `This closes the “deliver their website” reminder for ${lead.name || 'this business'}.`,
-      confirmLabel: 'Mark delivered',
+  /** The paying customer's order: each step with its evidence, then the next step's form. */
+  orderPanel(lead) {
+    const box = h('div', { class: 'alert alert--ok' }, icon('package'),
+      h('div', null, h('p', { class: 'alert__title', text: 'This business paid: deliver their website' }),
+        h('p', { class: 'muted', text: 'Loading their order…' })));
+    this.api.order(lead.id).then((order) => {
+      if (this.leadId === lead.id) box.replaceWith(this.renderOrder(lead, order));
+    }).catch((err) => {
+      clear(box.lastChild);
+      append(box.lastChild, h('p', { class: 'alert__title', text: 'This business paid: deliver their website' }),
+        h('p', { text: err.message }));
     });
-    if (!ok) return;
+    return box;
+  }
+
+  renderOrder(lead, order) {
+    const done = ORDER_STAGES.filter(([stage]) => order.steps && order.steps[stage]);
+    const log = h('ol', { class: 'mini-log' }, done.map(([stage, label]) => {
+      const step = order.steps[stage];
+      const ev = step.evidence || {};
+      const detail = [ev.method ? (order.ownership_methods || {})[ev.method] || ev.method : null, ev.reference, ev.note,
+        ev.url ? `Found live at ${ev.url}` : null, ev.reason].filter(Boolean).join(' · ');
+      return h('li', { class: 'mini-log__item' }, h('div', { class: 'mini-log__head' }, h('strong', { text: label }),
+        h('span', { class: 'muted', text: `${humanize(step.by || '')} · ${formatDateTime(step.at)}` })),
+        detail ? h('p', { text: detail }) : null);
+    }));
+    const title = order.stage === 'CANCELLED' ? 'Order cancelled'
+      : order.stage === 'ACCEPTED' ? 'Website delivered and accepted' : 'This business paid: deliver their website';
+    const tone = order.stage === 'CANCELLED' ? 'alert--warning' : 'alert--ok';
+    const download = order.has_final_site ? h('button', { class: 'btn btn--sm btn--ghost', type: 'button',
+      onclick: (e) => this.downloadSite(lead, order, e.currentTarget) }, icon('package'), 'Download site files') : null;
+    return h('div', { class: `alert ${tone}` }, icon('package'),
+      h('div', null, h('p', { class: 'alert__title', text: title }), log, this.orderNext(lead, order),
+        download ? h('div', { class: 'ld-actions' }, download) : null));
+  }
+
+  orderNext(lead, order) {
+    const next = order.next;
+    if (!next) return null;
+    const id = `order-${lead.id}`;
+    const note = h('textarea', { id: `${id}-note`, class: 'input', rows: '2', maxlength: '2000',
+      placeholder: 'What you checked, in a sentence' });
+    const field = (label, control) => h('p', null, h('label', { for: control.id, text: label }), control);
+    const submit = (label, run) => h('div', { class: 'ld-actions' }, h('button', { class: 'btn btn--sm btn--primary', type: 'button',
+      onclick: (e) => this.orderAction(lead, e.currentTarget, run) }, label));
+    if (next === 'OWNERSHIP_VERIFIED') {
+      const method = h('select', { id: `${id}-method` }, h('option', { value: '', text: 'Choose how you confirmed it' }),
+        Object.entries(order.ownership_methods || {}).map(([value, text]) => h('option', { value, text })));
+      return h('div', null, h('p', { text: 'Anyone with the preview link can pay. Before you build anything, confirm the payer runs this business.' }),
+        field('How you confirmed it', method), field('Note', note),
+        submit('Record ownership check', () => this.api.orderStep(lead.id, { stage: next, method: method.value, note: note.value })));
+    }
+    if (next === 'FACTS_APPROVED' || next === 'ACCEPTED') {
+      const reference = h('input', { id: `${id}-ref`, class: 'input', type: 'text', maxlength: '300',
+        placeholder: 'For example: their reply of 12 Dec, subject “Re: your website”' });
+      const intro = next === 'FACTS_APPROVED'
+        ? 'Ask them to confirm the name, phone, address, hours and services the site shows. Record their answer here.'
+        : 'Ask them to confirm they accept the live website. Record their answer here.';
+      return h('div', null, h('p', { text: intro }), field('Their message', reference), field('Note', note),
+        submit(next === 'FACTS_APPROVED' ? 'Record approved details' : 'Record acceptance',
+          () => this.api.orderStep(lead.id, { stage: next, reference: reference.value, note: note.value })));
+    }
+    if (next === 'SITE_BUILT') {
+      return h('div', null, h('p', { text: 'Build their own site: the preview without the “unofficial” notice, claim button or removal link, checked before you can download it.' }),
+        submit('Build final site', () => this.api.orderFinalSite(lead.id)));
+    }
+    const url = h('input', { id: `${id}-url`, class: 'input', type: 'url', maxlength: '2048', placeholder: 'Their web address, starting with https' });
+    return h('div', null, h('p', { text: 'Install the downloaded files on their domain. The engine then loads the address over HTTPS and looks for this order’s site there; only that counts as delivered.' }),
+      field('Their live address', url), submit('Check live site', () => this.api.orderVerifyDelivery(lead.id, url.value.trim())));
+  }
+
+  async orderAction(lead, button, run) {
     await withBusy(button, async () => {
       try {
-        await this.api.markDelivered(lead.id);
-        toast('Marked as delivered.', 'ok');
+        await run();
+        toast('Saved.', 'ok');
         this.app.refreshAttention();
+        this.load();
+      } catch (err) {
+        toast(err.message, 'danger');
+      }
+    });
+  }
+
+  async downloadSite(lead, order, button) {
+    await withBusy(button, async () => {
+      try {
+        const blob = await this.api.orderPackage(lead.id);
+        const link = h('a', { download: `website-${order.id.slice(0, 8)}.zip` });
+        link.href = URL.createObjectURL(blob);
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 10000);
       } catch (err) {
         toast(err.message, 'danger');
       }

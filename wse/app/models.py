@@ -499,10 +499,59 @@ class PairingCode(Base):
     used_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
 
+class SpendEntry(Base):
+    """One paid provider call, reserved before it is made (wse.app.spend).
+
+    ``status``: ``reserved`` while the call runs; ``settled`` with the provider's billed amount; ``released`` when
+    the provider certainly did not bill (refused before sending, or a 4xx it does not charge); ``unknown`` when the
+    outcome is unknown (timeout, lost connection): it keeps the reserved amount, so caps err on the safe side.
+    ``day`` is the UTC date the caps are counted by."""
+
+    __tablename__ = "spend_ledger"
+    __table_args__ = (Index("ix_spend_ledger_day_status", "day", "status"),)
+
+    id: Mapped[str] = _id_column()
+    day: Mapped[str] = mapped_column(String(10), nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    purpose: Mapped[str] = mapped_column(String(32), nullable=False)
+    campaign_id: Mapped[str | None] = mapped_column(ForeignKey("campaigns.id", ondelete="SET NULL"), index=True)
+    autopilot: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    amount_usd: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="reserved")
+    created_at: Mapped[datetime] = _created_at()
+    settled_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class Order(Base):
+    """A paying customer's order and its fulfilment, one per lead (wse.app.outreach.fulfilment).
+
+    ``stage`` moves forward only, each step with recorded evidence in ``steps`` (stage -> {at, by, evidence}):
+    PAID -> OWNERSHIP_VERIFIED -> FACTS_APPROVED -> SITE_BUILT -> DELIVERED -> ACCEPTED, or CANCELLED. ``DELIVERED``
+    needs the engine's own check of the customer's live site (HTTPS, and this order's build marker on the page)."""
+
+    __tablename__ = "orders"
+
+    id: Mapped[str] = _id_column()
+    lead_id: Mapped[str] = mapped_column(ForeignKey("business_leads.id", ondelete="CASCADE"), nullable=False,
+                                         unique=True)
+    campaign_id: Mapped[str | None] = mapped_column(ForeignKey("campaigns.id", ondelete="SET NULL"), index=True)
+    stage: Mapped[str] = mapped_column(String(24), nullable=False, default="PAID")
+    payment_ref: Mapped[str | None] = mapped_column(String(255))
+    amount_cents: Mapped[int | None] = mapped_column(Integer)
+    currency: Mapped[str | None] = mapped_column(String(3))
+    #: A secret-free marker placed in the final site's HTML; delivery is verified by finding it on the live site.
+    build_marker: Mapped[str] = mapped_column(String(32), nullable=False, default=new_id)
+    final_files: Mapped[dict[str, str]] = mapped_column(JSON, nullable=False, default=dict)
+    delivered_url: Mapped[str | None] = mapped_column(String(2048))
+    steps: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    created_at: Mapped[datetime] = _created_at()
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow, onupdate=utcnow)
+
+
 __all__ = [
     "AppEvent", "AppSetting", "AutopilotRun", "Base", "BusinessLead", "Campaign", "CampaignStatus", "Channel",
     "ConversionEvent", "ConversionKind", "Device", "GeocodeCache", "LeadState", "LeadTransition",
-    "NAMING_CONVENTION", "OutreachMessage", "OutreachStatus", "PairingCode", "PreviewSite", "StrEnumType",
-    "Suppression", "SuppressionKind", "SystemState", "UTCDateTime", "VerificationEvidence", "WebsiteStatus", "new_id",
-    "utcnow",
+    "NAMING_CONVENTION", "Order", "OutreachMessage", "OutreachStatus", "PairingCode", "PreviewSite", "SpendEntry",
+    "StrEnumType", "Suppression", "SuppressionKind", "SystemState", "UTCDateTime", "VerificationEvidence",
+    "WebsiteStatus", "new_id", "utcnow",
 ]

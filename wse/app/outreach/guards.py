@@ -46,6 +46,9 @@ RESERVED_DOMAINS = frozenset({"example.com", "example.net", "example.org"})
 ACTIVE_STATUSES = frozenset({OutreachStatus.QUEUED, OutreachStatus.APPROVED, OutreachStatus.SENT,
                              OutreachStatus.SENT_DRY_RUN})
 PENDING_STATUSES = (OutreachStatus.QUEUED, OutreachStatus.APPROVED)
+#: Error prefix of a FAILED message the provider may have delivered (wse.app.outreach.orchestrator): it counts as
+#: contact for deduplication, since the recipient may have it.
+DELIVERY_UNKNOWN = "delivery unknown"
 
 #: Evidence that counts as an *independent search check* for a "no website" claim (see
 #: :func:`has_independent_absence_check`); Phase 3 records ``kind="search_query", source="serper"|"brave",
@@ -294,7 +297,9 @@ async def active_sequence_conflict(session: AsyncSession, lead: BusinessLead, ad
     """
     base = select(OutreachMessage.id).where(
         OutreachMessage.lead_id != lead.id, OutreachMessage.channel == channel,
-        OutreachMessage.status.in_(sorted(ACTIVE_STATUSES)))
+        or_(OutreachMessage.status.in_(sorted(ACTIVE_STATUSES)),
+            and_(OutreachMessage.status == OutreachStatus.FAILED,
+                 OutreachMessage.error.like(DELIVERY_UNKNOWN + "%"))))
     if live_only:
         base = base.where(OutreachMessage.dry_run.is_(False))
     if channel != Channel.EMAIL:

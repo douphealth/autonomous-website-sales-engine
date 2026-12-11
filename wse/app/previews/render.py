@@ -127,10 +127,12 @@ def _http_url(url: str, what: str) -> str:
     return url
 
 
-def jsonld(facts: PreviewFacts, url: str) -> dict[str, Any]:
+def jsonld(facts: PreviewFacts, url: str | None) -> dict[str, Any]:
     """schema.org data for the business with only the fields the listing supports."""
     data: dict[str, Any] = {"@context": "https://schema.org", "@type": facts.profession.schema_type,
-                            "name": facts.name, "url": url}
+                            "name": facts.name}
+    if url:
+        data["url"] = url
     if facts.phone_e164:
         data["telephone"] = facts.phone_e164
     if facts.email:
@@ -178,6 +180,15 @@ def _title(facts: PreviewFacts) -> str:
     return title[:70].rstrip()
 
 
+def final_title(facts: PreviewFacts) -> str:
+    """The customer's own site: the business's name, with no preview prefix."""
+    where = f" in {facts.place}" if facts.place else ""
+    title = f"{facts.name} | {facts.label}{where}"
+    if len(title) > 70:
+        title = f"{facts.name} | {facts.label}"
+    return title[:70].rstrip()
+
+
 def _description(facts: PreviewFacts, copy: SiteCopy) -> str:
     text = copy.subheadline
     if facts.phone_display and facts.phone_display not in text:
@@ -216,11 +227,13 @@ def maker_name(settings: Settings) -> str:
 
 
 def render_preview(lead_or_facts: Any, settings: Settings, *, copy: SiteCopy | None = None,
-                   claim_url: str | None = None) -> dict[str, str]:
+                   claim_url: str | None = None, final_marker: str | None = None) -> dict[str, str]:
     """Render the preview files for a BusinessLead (or :class:`PreviewFacts`).
 
     ``copy`` defaults to the deterministic copy; ``claim_url`` follows :func:`claim_url_for`.
-    Returns ``{"index.html": html}``.
+    With ``final_marker`` it renders a paying customer's own site instead (wse.app.outreach.fulfilment): no
+    preview notice, no claim or removal link, indexable, and the marker in ``<meta name="wse-build">`` so the
+    live site can be checked. Returns ``{"index.html": html}``.
     """
     facts = lead_or_facts if isinstance(lead_or_facts, PreviewFacts) else facts_from_lead(lead_or_facts)
     if not facts.slug:
@@ -228,7 +241,7 @@ def render_preview(lead_or_facts: Any, settings: Settings, *, copy: SiteCopy | N
     copy = copy or deterministic_copy(facts)
     text = family_text(facts.family)
     palette: Palette = palette_for(facts.profession)
-    url = preview_url(facts.slug, settings)
+    url: str | None = preview_url(facts.slug, settings)
     fmt = {"name": facts.name, "city": facts.city or "your area", "plural": facts.profession.plural}
     secondary_href = text.secondary_href
     if secondary_href == "#services" and not copy.services:
@@ -239,8 +252,14 @@ def render_preview(lead_or_facts: Any, settings: Settings, *, copy: SiteCopy | N
         secondary_href, secondary = "#hours", "See opening hours"
     elif secondary_href == "#location" and not (facts.address_line or facts.map_url):
         secondary_href, secondary = "#contact", "Contact details"
+    final = final_marker is not None
+    if final:
+        url = None  # the customer's domain is not known when the site is built
     context = {
-        "page": {"title": _title(facts), "description": _description(facts, copy), "canonical": url},
+        "final": final,
+        "build_marker": final_marker,
+        "page": {"title": final_title(facts) if final else _title(facts), "description": _description(facts, copy),
+                 "canonical": url},
         "palette": palette,
         "css": Markup(compiled_css()),  # noqa: S704 - our own compiled stylesheet
         "jsonld": _script_json(jsonld(facts, url)),

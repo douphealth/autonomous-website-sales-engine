@@ -214,7 +214,9 @@ def test_inbox_handles_every_attention_action_and_celebrates_an_empty_inbox() ->
     inbox = read("js/inbox.js")
     for action in ATTENTION_ACTIONS:
         assert f"case '{action}':" in inbox, action
-    assert "app.api.markDelivered(item.lead_id)" in inbox and "approveIds(app.api, ids)" in inbox
+    # A new customer opens their order: delivery is recorded by the live-site check, never by a click here.
+    assert "app.api.markDelivered" not in inbox and "Open their order" in inbox
+    assert "approveIds(app.api, ids)" in inbox
     assert "resolveDelivery(app.api, ids[0]" in inbox
     assert "title: 'All caught up'" in inbox
 

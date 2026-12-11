@@ -8,7 +8,9 @@ like a worker would. Live channels are booby-trapped: building one fails the tes
 from __future__ import annotations
 
 import dataclasses
+import io
 import json
+import zipfile
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -20,7 +22,9 @@ import pytest
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from api.routes import orders as orders_routes
 from tests.app.factories import make_campaign, make_lead
+from tests.app.test_fulfilment import FakeHttp
 from tests.app.test_phase3_support import FakeResolver, LocalWeb, make_client
 from tests.app.test_phase5_support import LIVE_NOW, STRIPE_SECRET, live_settings, seed_lead
 from tests.app.test_phase6_api import RecordingQueue, add_lead, add_message, lead_state, serve
@@ -623,7 +627,7 @@ def checkout_event(slug: str, event_id: str = "evt_fixture_paid") -> dict[str, A
 
 
 async def test_after_a_sale(settings: Settings, session_factory: async_sessionmaker[AsyncSession], tmp_path: Path,
-                            sink: AlertSink, no_live_channels: None) -> None:
+                            sink: AlertSink, no_live_channels: None, monkeypatch: pytest.MonkeyPatch) -> None:
     configured = dataclasses.replace(settings, stripe_webhook_secret=STRIPE_SECRET, alert_webhook_url=ALERT_URL,
                                      operator_business_name="Fixture Web Studio")
     async with serve(configured, session_factory, tmp_path) as api:
@@ -679,6 +683,34 @@ async def test_after_a_sale(settings: Settings, session_factory: async_sessionma
         assert sent is not None and sent.status == OutreachStatus.SENT_DRY_RUN
         assert await lead_state(api.sf, lead.id) == (LeadState.CLOSED, ReasonCode.PAID)
 
+        # "Delivered" is never just a click: the order's steps, the final site and a check of the live site come first.
+        refused = await api.client.post(f"/api/leads/{lead.id}/delivered")
+        assert refused.status_code == 409 and "live site" in refused.json()["detail"]
+        order = (await api.client.get(f"/api/leads/{lead.id}/order")).json()
+        assert (order["stage"], order["next"], order["amount_cents"]) == ("PAID", "OWNERSHIP_VERIFIED", 49900)
+        early = await api.client.post(f"/api/leads/{lead.id}/order/final-site")
+        assert early.status_code == 409
+        for step in ({"stage": "OWNERSHIP_VERIFIED", "method": "listed_phone_call",
+                      "note": "Called the listed number and spoke to the owner"},
+                     {"stage": "FACTS_APPROVED", "reference": "their reply of 12 Dec",
+                      "note": "Hours and services confirmed"}):
+            stepped = await api.client.post(f"/api/leads/{lead.id}/order/steps", json=step)
+            assert stepped.status_code == 200, stepped.text
+        built = await api.client.post(f"/api/leads/{lead.id}/order/final-site")
+        assert built.status_code == 200 and built.json()["stage"] == "SITE_BUILT"
+        package = await api.client.get(f"/api/leads/{lead.id}/order/package")
+        assert package.status_code == 200 and package.headers["content-type"] == "application/zip"
+        with zipfile.ZipFile(io.BytesIO(package.content)) as archive:
+            final_html = archive.read("index.html").decode()
+        assert "unofficial" not in final_html.lower()
+        monkeypatch.setattr(orders_routes, "delivery_http", lambda _settings: FakeHttp("<html>parked domain</html>"))
+        missing = await api.client.post(f"/api/leads/{lead.id}/order/verify-delivery",
+                                        json={"url": "https://customer-plumbing.com/"})
+        assert missing.status_code == 422 and "Not delivered yet" in missing.json()["detail"]
+        monkeypatch.setattr(orders_routes, "delivery_http", lambda _settings: FakeHttp(final_html))
+        verified = await api.client.post(f"/api/leads/{lead.id}/order/verify-delivery",
+                                         json={"url": "https://customer-plumbing.com/"})
+        assert verified.status_code == 200 and verified.json()["stage"] == "DELIVERED"
         for _ in range(2):  # idempotent
             done = await api.client.post(f"/api/leads/{lead.id}/delivered", json={"note": "Live on their domain"})
             assert done.status_code == 200 and done.json() == {"ok": True}
