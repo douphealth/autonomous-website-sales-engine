@@ -37,6 +37,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -44,7 +45,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from . import db, professions
+from . import calibration, db, professions
 from .devices import DEFAULT_TTL, MAX_TTL, MIN_TTL, create_pairing_code
 from .models import Campaign, CampaignStatus
 from .outreach.pitch import pitch_campaign
@@ -106,6 +107,16 @@ def build_parser() -> argparse.ArgumentParser:
     pair.add_argument("--minutes", type=_pair_minutes, default=int(DEFAULT_TTL.total_seconds() // 60),
                       help="how long the code stays valid (1 to 60 minutes, default 15)")
     pair.add_argument("--json", action="store_true", help="print JSON: code, expires_at, links")
+    export = sub.add_parser("audit-export", help="write a blinded, stratified lead-accuracy worksheet")
+    export.add_argument("--out", required=True, type=Path, help="folder for worksheet.csv and mapping.private.json")
+    export.add_argument("--n", type=_positive_int, default=100, help="sample size (default 100)")
+    export.add_argument("--seed", type=int, default=1, help="random seed (default 1)")
+    export.add_argument("--campaign", action="append", default=[], help="limit to this campaign id (repeatable)")
+    scored = sub.add_parser("audit-score", help="score a filled-in audit worksheet against its private mapping")
+    scored.add_argument("--worksheet", required=True, type=Path)
+    scored.add_argument("--mapping", required=True, type=Path)
+    scored.add_argument("--max-false-absence", type=float, default=0.10,
+                        help="owner's pilot threshold for the false-absence rate (default 0.10)")
     return parser
 
 
@@ -363,6 +374,12 @@ async def run_cli(argv: Sequence[str] | None = None, *, out: Out = emit, setting
             if p.key in SOURCES:
                 out(f"{p.key:<20} {p.label:<22} {p.family.value}")
         return 0
+    if args.command == "audit-score":
+        mapping = json.loads(args.mapping.read_text(encoding="utf-8"))
+        report = calibration.score(calibration.read_worksheet(args.worksheet), mapping,
+                                   max_false_absence=args.max_false_absence)
+        out(json.dumps(report, indent=1))
+        return 0 if report["status"] == "ok" else 1
     s = settings or get_settings()
     autodiscover()
     # hide_parameters: a database error never carries row values (business names, contacts) into a message or log.
@@ -372,6 +389,13 @@ async def run_cli(argv: Sequence[str] | None = None, *, out: Out = emit, setting
         await ensure_schema(s, engine=engine)
         if args.command == "pair":
             return await _pair(args, s, factory, out)
+        if args.command == "audit-export":
+            async with factory() as session:
+                pool = await calibration.candidates(session, args.campaign)
+            summary = calibration.write_audit(calibration.draw(pool, args.n, args.seed), args.out,
+                                              seed=args.seed, n=args.n)
+            out(json.dumps({**summary, "available": len(pool)}, indent=1))
+            return 0
         if args.command == "status":
             snapshot = await _snapshot(factory, args.campaign_id)
             if snapshot is None:
