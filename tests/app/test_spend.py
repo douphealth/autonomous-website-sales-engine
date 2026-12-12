@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -250,3 +250,27 @@ async def test_hunter_lookup_respects_the_cap(settings: Settings, session: Async
                                    hunter=HunterClient("fixture-hunter-key", http=rec.client()))
     assert rec.requests == [] and not result.hunter_used
     assert any("paid budget" in e for e in result.errors)
+
+
+async def test_ledger_summary_separates_uncertain_costs_and_bounds_utc_window(session: AsyncSession) -> None:
+    now = datetime(2026, 12, 12, 1, tzinfo=timezone(timedelta(hours=2)))
+    assert spend.day_of(now) == "2026-12-11"
+    rows = [("2026-12-11", "a", "settled", 0.20), ("2026-12-11", "a", "unknown", 0.05),
+            ("2026-12-11", "b", "reserved", 0.04), ("2026-12-11", "b", "released", 0.01),
+            ("2026-12-10", "b", "settled", 0.10), ("2026-12-09", "a", "settled", 99.0),
+            ("2026-12-12", "a", "settled", 99.0)]
+    session.add_all([SpendEntry(day=day, provider=provider, purpose="test", status=status, amount_usd=amount)
+                     for day, provider, status, amount in rows])
+    await session.commit()
+    summary = await spend.ledger_summary(session, days=2, now=now)
+    assert summary["start_date"] == "2026-12-10" and summary["end_date"] == "2026-12-11"
+    assert summary["days_with_entries"] == 2
+    assert summary["today"] == {"ledger_entries": 4, "released_entries": 1, "settled_usd": 0.2,
+                                "unknown_usd": 0.05, "reserved_usd": 0.04, "counted_usd": 0.29}
+    assert summary["period"] == {"ledger_entries": 5, "released_entries": 1, "settled_usd": 0.3,
+                                 "unknown_usd": 0.05, "reserved_usd": 0.04, "counted_usd": 0.39}
+    assert await spend.spent_today(session, now=now) == 0.29
+    empty = await spend.ledger_summary(session, days=1, now=datetime(2026, 12, 13, tzinfo=UTC))
+    assert empty["days_with_entries"] == 0 and empty["by_provider"] == []
+    with pytest.raises(ValueError):
+        await spend.ledger_summary(session, days=366)

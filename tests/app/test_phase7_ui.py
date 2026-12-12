@@ -190,7 +190,8 @@ def test_overview_has_kpis_chart_funnel_attention_autopilot_feed_and_top_lists()
     for call in ("api.overview(this.days)", "api.activity({ limit: 25 })", "activityChart(series", "funnelViz(",
                  "kpiCard(", "barList(", "summarizeSince(this.feed, since)", "switchControl(", "runAutopilot()"):
         assert call in overview, call
-    for label in ("Businesses found", "Worth pitching", "Previews built", "Pitched", "Replies", "Revenue", "Spend"):
+    for label in ("Businesses found", "Worth pitching", "Previews built", "Pitched", "Replies", "Revenue",
+                  "Discovery & verification", "Tracked API budget today", "Tracked API budget · selected period"):
         assert f"label: '{label}'" in overview, label
 
 
@@ -1398,5 +1399,7 @@ def test_lead_panel_shows_the_reply_and_records_its_outcome() -> None:
 
 def test_average_sale_ignores_stripe_test_payments() -> None:
     revenue = read("js/revenue.js")
-    assert "items.filter((i) => !i.test_mode" in revenue
+    assert "d.average_sale_cents" in revenue and "d.average_sale_count" in revenue
+    assert "items.filter((i) => !i.test_mode" not in revenue
     assert "d.test_paid_count" in revenue
+    assert "formatRate(paid / started)" not in revenue

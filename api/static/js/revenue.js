@@ -1,7 +1,7 @@
 // Revenue page: totals and the list of payments.
 
 import { byId, clear, emptyBlock, errorState, h, skeleton } from './dom.js';
-import { formatCount, formatDateTime, formatMoney, formatRate, humanize, isId, relativeTime } from './helpers.js';
+import { formatCount, formatDateTime, formatMoney, humanize, isId, relativeTime } from './helpers.js';
 import { kpiCard } from './widgets.js';
 
 export class RevenueView {
@@ -51,9 +51,9 @@ export class RevenueView {
     const items = Array.isArray(d.items) ? d.items : [];
     const paid = Number(d.paid_count) || 0;
     const started = Number(d.checkouts_started) || 0;
-    // Stripe test-mode payments are not real money: they never count towards the average sale.
-    const known = items.filter((i) => !i.test_mode && i.amount_cents !== null && Number.isFinite(Number(i.amount_cents)));
-    const average = known.length ? known.reduce((s, i) => s + Number(i.amount_cents), 0) / known.length : null;
+    // The server aggregates all live payments in the reporting currency, not the 200-row display list.
+    const average = typeof d.average_sale_cents === 'number' && Number.isFinite(d.average_sale_cents) ? d.average_sale_cents : null;
+    const averageCount = Number(d.average_sale_count) || 0;
     const testCount = Number(d.test_paid_count) || 0;
     const backOut = (Number(d.refunded_cents) || 0) + (Number(d.chargeback_cents) || 0);
     const subs = Number(d.active_subscriptions) || 0;
@@ -61,10 +61,13 @@ export class RevenueView {
     clear(byId('rev-kpis')).append(
       kpiCard({ label: 'Net revenue', iconName: 'dollar', tone: 'money', value: formatMoney(d.total_cents || 0, d.currency), index: 0,
         delta: backOut ? { direction: 'down', text: `${formatMoney(backOut, d.currency)} refunded`, title: 'Refunds and lost chargebacks, already taken off' } : null }),
-      kpiCard({ label: 'Paying customers', iconName: 'users', value: formatCount(paid), index: 1 }),
+      kpiCard({ label: 'Live payment records', iconName: 'users', value: formatCount(paid), index: 1,
+        title: 'Payment records, not unique customers; excludes Stripe test mode.' }),
       kpiCard({ label: 'Checkouts started', iconName: 'eye', value: formatCount(started), index: 2,
-        delta: { direction: 'flat', text: started ? `${formatRate(paid / started)} paid` : 'No clicks yet', title: 'Share of businesses that opened checkout and then paid' } }),
-      kpiCard({ label: 'Average sale', iconName: 'wallet', value: average === null ? '–' : formatMoney(average, d.currency), index: 3 }),
+        title: 'Checkout records. Not a matched conversion cohort.' }),
+      kpiCard({ label: 'Average sale', iconName: 'wallet', value: average === null ? '–' : formatMoney(average, d.currency), index: 3,
+        delta: { direction: 'flat', text: average === null ? 'No comparable payments' : `${formatCount(averageCount)} ${d.currency} payments`,
+          title: 'All live checkout payments with a known amount in this currency, before refunds.' } }),
       kpiCard({ label: 'Monthly recurring', iconName: 'bolt', tone: 'money', value: formatMoney(Number(d.mrr_cents) || 0, d.currency), index: 4,
         delta: { direction: 'flat', text: `${formatCount(subs)} active plan${subs === 1 ? '' : 's'}`, title: 'Monthly plans Stripe has not reported as ended' } }));
     if (renewals) {
