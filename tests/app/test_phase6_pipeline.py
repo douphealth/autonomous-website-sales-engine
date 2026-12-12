@@ -1001,3 +1001,26 @@ async def test_scheduler_resumes_a_campaign_whose_worker_died(
     assert {job_id for _, job_id, _ in queue.jobs} >= {campaign_job_id(c.id) for c in (dead, alive, idle)}
     # The in-process queue has no such marker: nothing to release, nothing breaks.
     assert (await run_tick(settings, session_factory, RecordingQueue(), now=LIVE_NOW)).stale_runs == 0
+
+
+async def test_lead_rows_read_only_the_provenance_work_picking_needs(
+        session_factory: async_sessionmaker[AsyncSession]) -> None:
+    """Every scheduler tick reads a running campaign's lead rows: they carry the retry bookkeeping and the
+    re-check flag, not the whole evidence trail (which made each tick re-read about 1.5 KB per lead)."""
+    campaign = make_campaign()
+    async with session_factory() as session:
+        session.add(campaign)
+        await session.flush()
+        session.add(make_lead(campaign, 1, state=LeadState.PITCHED, provenance={
+            "reverify": True, "pipeline": {"failures": 1, "retry_at": "2026-01-01T00:00:00+00:00"},
+            "evidence": ["x" * 2000]}))
+        session.add(make_lead(campaign, 2, state=LeadState.PITCHED, provenance={"evidence": ["y" * 2000]}))
+        await session.commit()
+        rows = {row.provenance.get("pipeline", {}).get("failures"): row
+                for row in await pipeline.lead_rows(session, campaign.id)}
+    flagged, plain = rows[1], rows[None]
+    assert set(flagged.provenance) == {"reverify", "pipeline"} and bool(flagged.provenance["reverify"])
+    assert flagged.pipeline["retry_at"] == "2026-01-01T00:00:00+00:00"
+    assert plain.provenance == {}
+    assert pipeline.needs_reverify(flagged.state, flagged.website_status, flagged.provenance)
+    assert not pipeline.needs_reverify(plain.state, plain.website_status, plain.provenance)

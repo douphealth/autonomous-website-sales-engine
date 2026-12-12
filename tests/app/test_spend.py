@@ -3,18 +3,24 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+from datetime import timedelta
 
 import httpx
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from tests.app.test_phase4_copywriter import ANTHROPIC_KEY, Recorder, anthropic_reply, good_copy, plumber_facts
+from tests.app.test_phase5_inbound import _anthropic
+from tests.app.test_phase5_support import dry_settings, refuse, seed_lead
 from wse.app import spend
-from wse.app.models import SpendEntry
+from wse.app.enrich import HunterClient, enrich_lead
+from wse.app.models import SpendEntry, WebsiteStatus, utcnow
+from wse.app.outreach.intent import LLM_CLASSIFY_RESERVE_USD, classify_reply_detailed
 from wse.app.previews.content import deterministic_copy
 from wse.app.previews.copywriter import LLM_CALL_RESERVE_USD, generate_copy
 from wse.app.settings import Settings
+from wse.app.states import LeadState, ReasonCode
 from wse.app.verify.search import SERPER_COST_USD, SerperSearch
 
 FAKE_KEY = "test-key-not-real-123"
@@ -146,3 +152,101 @@ async def test_copywriter_call_is_recorded_at_its_reserved_ceiling(
         copy = await generate_copy(facts, facts.profession, anthropic, client=client)
     assert copy.rejected == () and len(rec.requests) == 1
     assert await _rows(session_factory) == [("settled", LLM_CALL_RESERVE_USD)]
+
+
+# --- closing reservations by outcome, stale reservations, and the remaining paid calls (finalization) ---------
+
+
+async def test_stale_reservations_are_closed_but_stay_counted(session_factory: async_sessionmaker[AsyncSession]
+                                                              ) -> None:
+    now = utcnow()
+    async with spend.spend_scope(_scope(session_factory, global_cap_usd=1.0)):
+        crashed = await spend.reserve("serper", "search", 0.4, now=now)
+        fresh = await spend.reserve("serper", "search", 0.4, now=now)
+    assert crashed is not None and fresh is not None
+    async with session_factory() as s:  # the first one was reserved 20 minutes ago and never settled
+        await s.execute(update(SpendEntry).where(SpendEntry.id == crashed.entry_id).values(
+            created_at=now - timedelta(minutes=20)))
+        await s.commit()
+    assert await spend.sweep_stale_reservations(session_factory, now=now) == 1
+    assert sorted(await _rows(session_factory)) == [("reserved", 0.4), ("unknown", 0.4)]
+    async with session_factory() as s:
+        assert await spend.spent_today(s, now=now) == 0.8  # still counted: the cap stays safe
+    assert await spend.sweep_stale_reservations(session_factory, now=now) == 0
+
+
+@pytest.mark.parametrize(("failure", "status", "amount"), [
+    (None, "settled", 0.3),
+    (httpx.ConnectError("refused"), "released", 0.0),  # never left this machine: not billed
+    (httpx.ReadTimeout("slow"), "unknown", 0.3),  # sent, no answer: may be billed
+    (asyncio.CancelledError(), "unknown", 0.3),
+])
+async def test_finish_after_closes_by_outcome(session_factory: async_sessionmaker[AsyncSession],
+                                              failure: BaseException | None, status: str, amount: float) -> None:
+    async with spend.spend_scope(_scope(session_factory, global_cap_usd=1.0)):
+        reservation = await spend.reserve("anthropic", "copywriting", 0.3)
+    assert reservation is not None
+    await reservation.finish_after(failure)
+    assert await _rows(session_factory) == [(status, amount)]
+
+
+async def test_cancelled_search_keeps_its_cost_counted(session_factory: async_sessionmaker[AsyncSession]) -> None:
+    started = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.sleep(30)
+        return httpx.Response(200, json={"organic": []})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = SerperSearch(FAKE_KEY, client=client, sleep=_no_sleep)
+        async with spend.spend_scope(_scope(session_factory, global_cap_usd=1.0)):
+            task = asyncio.create_task(provider.search("q"))
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    assert await _rows(session_factory) == [("unknown", SERPER_COST_USD)]
+
+
+async def test_copywriter_releases_a_request_that_never_left(
+        settings: Settings, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    facts = plumber_facts()
+    anthropic = replace(settings, anthropic_api_key=ANTHROPIC_KEY)
+
+    def refused(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    rec = Recorder(refused)
+    async with rec.client() as client, spend.spend_scope(_scope(session_factory, global_cap_usd=5.0)):
+        copy = await generate_copy(facts, facts.profession, anthropic, client=client)
+    assert copy.rejected  # the template copy
+    assert await _rows(session_factory) == [("released", 0.0)]
+
+
+async def test_reply_classifier_uses_rules_when_budget_is_spent(
+        settings: Settings, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    s = replace(settings, anthropic_api_key="fixture-anthropic-key")
+    rec = _anthropic("QUESTIONS")
+    async with spend.spend_scope(_scope(session_factory, global_cap_usd=0.0)):
+        result = await classify_reply_detailed("Hello there, how does this work?", s, http=rec.client())
+    assert rec.requests == [] and result.source == "rules"
+    async with spend.spend_scope(_scope(session_factory, global_cap_usd=1.0)):
+        result = await classify_reply_detailed("Hello there, how does this work?", s, http=rec.client())
+    assert len(rec.requests) == 1 and result.source == "llm:anthropic"
+    assert await _rows(session_factory) == [("settled", LLM_CLASSIFY_RESERVE_USD)]
+
+
+async def test_hunter_lookup_respects_the_cap(settings: Settings, session: AsyncSession,
+                                              session_factory: async_sessionmaker[AsyncSession]) -> None:
+    lead = await seed_lead(session, state=LeadState.PREVIEW_BUILT, reason=ReasonCode.PREVIEW_OK, email=None,
+                           phone=None, name="Acme Roofing", listed_website="http://www.acme-roofing.invalid/home",
+                           website_status=WebsiteStatus.PARKED)
+    await session.commit()
+    rec = Recorder(refuse)
+    with_key = dry_settings(settings, hunter_api_key="fixture-hunter-key")
+    async with spend.spend_scope(_scope(session_factory, global_cap_usd=0.0)):
+        result = await enrich_lead(session, lead, with_key,
+                                   hunter=HunterClient("fixture-hunter-key", http=rec.client()))
+    assert rec.requests == [] and not result.hunter_used
+    assert any("paid budget" in e for e in result.errors)

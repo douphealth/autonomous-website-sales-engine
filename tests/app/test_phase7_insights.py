@@ -50,7 +50,7 @@ from wse.app.models import (
 from wse.app.outreach.orchestrator import DELIVERY_UNKNOWN
 from wse.app.pipeline import safe_error
 from wse.app.settings import Settings
-from wse.app.states import LeadState
+from wse.app.states import LeadState, ReasonCode
 
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 TOKEN = "fixture-insights-token-0123456789"
@@ -356,11 +356,12 @@ async def test_overview_numbers_on_a_fixture_database(api: Running, world: World
     assert parse(body["generated_at"]) == NOW
     assert body["totals"] == {
         "campaigns": 4, "campaigns_running": 1, "leads": 15, "active_no_site": 1, "previews": 11, "pitched": 2,
+        "pitched_dry_run": 0,
         "replied": 2, "closed": 1, "disqualified": 2, "emails_sent": 5, "emails_sent_dry_run": 1,
         "call_tasks_open": 3, "revenue_cents": 49900, "currency": "USD", "cost_usd": 0.78,
         "test_payments": 1, "test_revenue_cents": 0}  # the test payment is in EUR: not added to the USD total
     assert body["funnel"] == {"discovered": 15, "active_no_site": 12, "preview_built": 11, "pitched": 6,
-                              "replied": 3, "closed": 1}
+                              "replied": 3, "closed": 1, "pitched_dry_run": 0}
     assert body["rates"] == {"no_site_rate": 0.8, "preview_rate": 0.9167, "reply_rate": 0.5, "close_rate": 0.1667}
 
     series = body["series"]
@@ -399,7 +400,7 @@ async def test_overview_on_an_empty_database_is_zero_filled_with_null_rates(api:
                for p in body["series"])
     assert body["rates"] == {"no_site_rate": None, "preview_rate": None, "reply_rate": None, "close_rate": None}
     assert body["funnel"] == dict.fromkeys(("discovered", "active_no_site", "preview_built", "pitched", "replied",
-                                            "closed"), 0)
+                                            "closed", "pitched_dry_run"), 0)
     totals = body["totals"]
     assert totals["currency"] == "USD" and totals["revenue_cents"] == 0 and totals["cost_usd"] == 0.0
     assert all(v == 0 for k, v in totals.items() if k not in ("currency", "cost_usd"))
@@ -419,6 +420,33 @@ async def test_overview_rates_are_null_only_where_the_denominator_is_zero(
     assert body["rates"] == {"no_site_rate": 0.5, "preview_rate": 0.0, "reply_rate": None, "close_rate": None}
     assert body["series"] == [{"date": iso_day(0), "discovered": 0, "previews": 0, "pitched": 0, "replied": 0,
                                "paid": 0, "revenue_cents": 0, "cost_usd": 0.0}]
+
+
+async def test_practice_pitches_are_not_counted_as_pitched(
+        api: Running, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    """A DRY_RUN send moves the lead to PITCHED (SENT_DRY_RUN) without sending anything: the funnel, the series,
+    the totals and the rates count real pitches only, and the practice ones apart."""
+    async with session_factory() as session:
+        campaign = make_campaign(profession="plumber")
+        session.add(campaign)
+        await session.flush()
+        for i, reason in ((1, ReasonCode.SENT_DRY_RUN), (2, ReasonCode.SENT_DRY_RUN), (3, "MANUAL")):
+            path = [(_S.DISCOVERED, day(1)), (_S.VERIFYING, day(1, m=1)), (_S.ACTIVE_NO_SITE, day(1, m=2)),
+                    (_S.PREVIEW_BUILT, day(1, m=3)), (_S.ENRICHED, day(1, m=4)), (_S.PITCHED, day(1, m=5))]
+            lead = make_lead(campaign, i, state=_S.PITCHED, reason_code=reason, created_at=day(1),
+                             state_changed_at=day(1, m=5))
+            session.add(lead)
+            previous: LeadState | None = None
+            for to_state, at in path:
+                session.add(LeadTransition(lead_id=lead.id, from_state=previous, to_state=to_state, at=at, detail={},
+                                           reason_code=reason if to_state == _S.PITCHED else "MANUAL"))
+                previous = to_state
+        await session.commit()
+    body = await api.get("/api/overview", days=7)
+    assert body["funnel"]["pitched"] == 1 and body["funnel"]["pitched_dry_run"] == 2
+    assert body["totals"]["pitched"] == 1 and body["totals"]["pitched_dry_run"] == 2
+    assert sum(p["pitched"] for p in body["series"]) == 1
+    assert body["rates"]["reply_rate"] == 0.0  # 0 replies of 1 real pitch, not of 3
 
 
 @pytest.mark.parametrize("days", ["0", "366", "-1", "abc"])

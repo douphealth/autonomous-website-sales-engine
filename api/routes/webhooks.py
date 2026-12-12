@@ -19,6 +19,7 @@ from wse.app.outreach.errors import WebhookAuthError
 from wse.app.outreach.inbound import handle_reply
 from wse.app.outreach.orchestrator import cancel_pending
 from wse.app.outreach.payments import handle_stripe_event
+from wse.app.spend import SpendScope, spend_scope
 
 from . import StateDep
 
@@ -34,7 +35,11 @@ async def reply_webhook(request: Request, state: StateDep) -> JSONResponse:
     raw = await request.body()
     async with state.session_factory() as session:
         try:
-            result = await handle_reply(session, raw, settings, headers=dict(request.headers), http=state.http)
+            # The reply classifier may call a paid LLM: it reserves against the engine-wide cap (wse.app.spend).
+            scope = SpendScope(state.session_factory, global_cap_usd=settings.paid_spend_cap_usd_per_day)
+            async with spend_scope(scope):
+                result = await handle_reply(session, raw, settings, headers=dict(request.headers),
+                                            http=state.http)
             await session.commit()
         except WebhookAuthError:
             await session.rollback()

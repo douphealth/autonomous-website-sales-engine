@@ -209,7 +209,8 @@ export class OverviewView {
         delta: { direction: 'flat', text: rates.no_site_rate === null || rates.no_site_rate === undefined ? 'Nothing checked yet' : `${formatRate(rates.no_site_rate)} of found`,
           title: 'Share of checked businesses with no working website or an outdated one' } },
       { label: 'Previews built', iconName: 'browser', value: formatCount(f.preview_built ?? t.previews), delta: deltaFor('previews', formatCount), spark: spark('previews') },
-      { label: 'Pitched', iconName: 'send', value: formatCount(f.pitched ?? t.pitched), delta: deltaFor('pitched', formatCount), spark: spark('pitched') },
+      { label: 'Pitched', iconName: 'send', value: formatCount(f.pitched ?? t.pitched), delta: deltaFor('pitched', formatCount), spark: spark('pitched'),
+        title: Number(f.pitched_dry_run) ? `Real pitches only. ${formatCount(f.pitched_dry_run)} practice pitches (nothing sent) are not counted.` : 'Real pitches only' },
       { label: 'Replies', iconName: 'reply', value: formatCount(f.replied ?? t.replied), delta: deltaFor('replied', formatCount), spark: spark('replied') },
       { label: 'Revenue', iconName: 'dollar', tone: 'money', value: money(t.revenue_cents || 0), delta: deltaFor('revenue_cents', money), spark: spark('revenue_cents') },
       { label: 'Spend', iconName: 'wallet', tone: 'spend', value: usd(t.cost_usd || 0), delta: deltaFor('cost_usd', usd),
@@ -245,7 +246,8 @@ export class OverviewView {
       { label: 'Replied', value: f.replied, from: 'pitched' },
       { label: 'Won', value: f.closed, from: 'replied' },
     ]), h('p', { class: 'chart__summary' },
-      `Reply rate ${formatRate(rates.reply_rate)} · close rate ${formatRate(rates.close_rate)} · preview rate ${formatRate(rates.preview_rate)}`));
+      `Reply rate ${formatRate(rates.reply_rate)} · close rate ${formatRate(rates.close_rate)} · preview rate ${formatRate(rates.preview_rate)}`
+      + (Number(f.pitched_dry_run) ? ` · ${formatCount(f.pitched_dry_run)} practice pitches (nothing sent) not counted` : '')));
   }
 
   renderTop() {

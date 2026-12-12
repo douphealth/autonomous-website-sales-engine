@@ -128,6 +128,7 @@ export class LiveFeed {
   startPolling() {
     if (this.pollTimer) return;
     const tick = async () => {
+      if (document.hidden) return;  // nobody is looking: no request until the tab is visible again
       try {
         const campaign = await this.api.campaign(this.id, { limit: 1 });
         if (campaign && typeof campaign === 'object') {

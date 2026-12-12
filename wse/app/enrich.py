@@ -51,6 +51,8 @@ from ..text import (
     phone_key,
     registrable,
 )
+from . import spend
+from .db import release_connection
 from .models import BusinessLead, WebsiteStatus, utcnow
 from .settings import Settings
 from .states import LeadState, ReasonCode, transition
@@ -58,6 +60,9 @@ from .states import LeadState, ReasonCode, transition
 log = logging.getLogger("wse.app.enrich")
 
 HUNTER_API = "https://api.hunter.io/v2"
+# Hunter bills credits, not dollars: one Domain Search is about $0.10 on its paid plans, reserved per lookup so a
+# daily cap (wse.app.spend) covers it too. A cap of 0 means no Hunter lookups.
+HUNTER_SEARCH_RESERVE_USD = 0.10
 HUNTER_MIN_CONFIDENCE = 70
 HUNTER_OK_STATUSES = frozenset({"valid", "accept_all"})
 MAX_CANDIDATES = 25
@@ -413,19 +418,33 @@ async def enrich_lead(session: AsyncSession, lead: BusinessLead, settings: Setti
     if settings.hunter_api_key:  # paid provider: only ever active when its key is configured
         client = hunter or HunterClient(settings.hunter_api_key, timeout=max(settings.http_timeout_s, 5.0))
     if not emails and client is not None and searched:
-        hunter_used = True
         found: tuple[HunterEmail, ...] = ()
-        try:
-            result = await client.domain_search(searched)
-        except HunterError as exc:
-            errors.append(str(exc))
+        await release_connection(session)  # a network wait: no pooled connection held meanwhile
+        try:  # a paid lookup: reserve its cost first (wse.app.spend)
+            reservation = await spend.reserve("hunter", "email_lookup", HUNTER_SEARCH_RESERVE_USD)
+        except spend.BudgetExceeded:
+            errors.append("hunter: today's paid budget is spent")
         else:
-            problem = hunter_owner_problem(result, lead, searched)
-            if problem is None:
-                found = result.emails
+            hunter_used = True
+            try:
+                result = await client.domain_search(searched)
+            except HunterError as exc:
+                errors.append(str(exc))
+                if reservation is not None:
+                    await reservation.unknown()  # it may have used a credit
+            except BaseException:
+                if reservation is not None:
+                    await reservation.unknown()
+                raise
             else:
-                errors.append(problem)
-                dropped += len(result.emails)
+                if reservation is not None:
+                    await reservation.settle()
+                problem = hunter_owner_problem(result, lead, searched)
+                if problem is None:
+                    found = result.emails
+                else:
+                    errors.append(problem)
+                    dropped += len(result.emails)
         for item in found:
             email = normalize_email(item.value)
             ok = item.verification_status in HUNTER_OK_STATUSES or (item.confidence or 0) >= HUNTER_MIN_CONFIDENCE

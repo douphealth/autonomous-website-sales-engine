@@ -25,6 +25,7 @@ from typing import Any
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..db import release_connection
 from ..models import BusinessLead, PreviewSite, SuppressionKind, utcnow
 from ..settings import Settings
 from ..states import LeadState, ReasonCode, transition
@@ -76,6 +77,7 @@ async def build_preview(session: AsyncSession, lead: BusinessLead, settings: Set
     seen_changed_at = lead.state_changed_at
     facts = facts_from_lead(lead)
     write = copywriter or generate_copy
+    await release_connection(session)  # AI copy may take seconds: no pooled connection held meanwhile
     copy = await write(facts, facts.profession, settings)
     claim = claim_url_for(facts.slug, settings, claim_url)
     canonical = preview_url(facts.slug, settings)

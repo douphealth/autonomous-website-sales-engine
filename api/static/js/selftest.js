@@ -76,7 +76,8 @@ export class SelfTestView {
   schedule() {
     clearTimeout(this.timer);
     if (this.data && this.data.active && this.data.next === 'working' && this.app.viewKey === 'self-test') {
-      this.timer = setTimeout(() => this.load(true), 2500);
+      // A hidden tab keeps only the timer (no request) and looks again once it is visible.
+      this.timer = setTimeout(() => (document.hidden ? this.schedule() : this.load(true)), 2500);
     }
   }
 

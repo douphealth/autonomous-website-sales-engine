@@ -191,10 +191,10 @@ def test_kv_entries_and_chunking() -> None:
     exports = [cf.PreviewExport("p1", "l1", "a-slug", 3, {"index.html": "<p>a</p>", "contact/index.html": "c"})]
     entries = cf.kv_entries(exports)
     assert entries == [
-        {"key": "a-slug/contact/index.html", "value": "c", "metadata": {"version": 3},
-         "expiration_ttl": cf.PREVIEW_TTL_S},
-        {"key": "a-slug/index.html", "value": "<p>a</p>", "metadata": {"version": 3},
-         "expiration_ttl": cf.PREVIEW_TTL_S},
+        {"key": "a-slug/contact/index.html", "value": "c",
+         "metadata": {"version": 3, "sha256": cf.content_hash("c")}, "expiration_ttl": cf.PREVIEW_TTL_S},
+        {"key": "a-slug/index.html", "value": "<p>a</p>",
+         "metadata": {"version": 3, "sha256": cf.content_hash("<p>a</p>")}, "expiration_ttl": cf.PREVIEW_TTL_S},
     ]
     many = [{"key": f"k{i}", "value": "v" * 10, "metadata": {}} for i in range(25)]
     assert [len(c) for c in cf.chunk_entries(many, max_keys=10)] == [10, 10, 5]
@@ -320,25 +320,27 @@ async def test_deploy_request_payloads(session: AsyncSession, session_factory: a
     assert fake.calls() == [
         ("GET", "/storage/kv/namespaces"),
         ("POST", "/storage/kv/namespaces"),
+        ("GET", f"/storage/kv/namespaces/{NAMESPACE_ID}/keys"),  # what is stored: skip unchanged files, prune
+        ("GET", f"/storage/kv/namespaces/{NAMESPACE_ID}/keys"),
         ("PUT", f"/storage/kv/namespaces/{NAMESPACE_ID}/bulk"),
         ("PUT", "/workers/scripts/wse-previews"),
         ("POST", "/workers/scripts/wse-previews/subdomain"),
         ("PUT", "/workers/domains"),
-        ("GET", f"/storage/kv/namespaces/{NAMESPACE_ID}/keys"),
-        ("GET", f"/storage/kv/namespaces/{NAMESPACE_ID}/keys"),
         ("POST", f"/storage/kv/namespaces/{NAMESPACE_ID}/bulk/delete"),
     ]
     for request in fake.requests:
         assert request.headers["authorization"] == f"Bearer {TOKEN}"
         assert str(request.url).startswith(API)
-    list_ns, create_ns, bulk, script, subdomain, domain, keys1, keys2, delete = fake.requests
+    list_ns, create_ns, keys1, keys2, bulk, script, subdomain, domain, delete = fake.requests
     assert dict(list_ns.url.params) == {"page": "1", "per_page": "100"}
     assert json.loads(create_ns.content) == {"title": "wse-previews"}
     expected: list[dict[str, Any]] = [
         {"key": f"{slugs['good']}/index.html", "value": SEEDED_FILES["good v1"]["index.html"],
-         "metadata": {"version": 1}, "expiration_ttl": cf.PREVIEW_TTL_S},
+         "metadata": {"version": 1, "sha256": cf.content_hash(SEEDED_FILES["good v1"]["index.html"])},
+         "expiration_ttl": cf.PREVIEW_TTL_S},
         {"key": f"{slugs['rebuilt']}/index.html", "value": SEEDED_FILES["rebuilt v2"]["index.html"],
-         "metadata": {"version": 2}, "expiration_ttl": cf.PREVIEW_TTL_S},
+         "metadata": {"version": 2, "sha256": cf.content_hash(SEEDED_FILES["rebuilt v2"]["index.html"])},
+         "expiration_ttl": cf.PREVIEW_TTL_S},
     ]
     sent: list[dict[str, Any]] = json.loads(bulk.content)
     assert sorted(sent, key=lambda e: str(e["key"])) == sorted(expected, key=lambda e: str(e["key"]))
@@ -382,8 +384,9 @@ async def test_deploy_reuses_namespace_and_prunes_only_selected_slugs(
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake)) as http:
         summary = await cf.deploy(session_factory, cf_settings(settings), opts, http=http)
     keys = f"/storage/kv/namespaces/{NAMESPACE_ID}/keys"
-    assert fake.calls() == [("GET", "/storage/kv/namespaces"), ("PUT", f"/storage/kv/namespaces/{NAMESPACE_ID}/bulk"),
-                            ("PUT", "/workers/scripts/wse-previews"), ("GET", keys), ("GET", keys),
+    assert fake.calls() == [("GET", "/storage/kv/namespaces"), ("GET", keys), ("GET", keys),
+                            ("PUT", f"/storage/kv/namespaces/{NAMESPACE_ID}/bulk"),
+                            ("PUT", "/workers/scripts/wse-previews"),
                             ("POST", f"/storage/kv/namespaces/{NAMESPACE_ID}/bulk/delete")]
     assert sorted(json.loads(fake.requests[-1].content)) == sorted(
         [f"{slugs['good']}/old.html", f"{slugs['suppressed']}/index.html"])  # never another slug's keys
@@ -561,3 +564,52 @@ def test_a_preview_without_the_unofficial_label_is_never_published() -> None:
     labelled = cf.PreviewExport(preview_id="p", lead_id="l", slug="ex", version=1,
                                 files={"index.html": page.replace("<title>", "<title>Unofficial preview: ")})
     assert cf.publish_problem(labelled, HOST) != "old_label_rebuild_needed"
+
+
+# --- incremental publishing and retries (finalization) -------------------------------------------------------
+
+
+def test_unchanged_files_are_not_rewritten_until_their_expiry_needs_renewing() -> None:
+    exports = [cf.PreviewExport("p1", "l1", "a-slug", 3, {"index.html": "<p>a</p>", "contact/index.html": "c"})]
+    entries = cf.kv_entries(exports)
+    now = 1_000_000.0
+    far, near = int(now + cf.PREVIEW_TTL_S * 0.9), int(now + cf.PREVIEW_TTL_S * 0.2)
+    same = {"a-slug/index.html": (cf.content_hash("<p>a</p>"), far),
+            "a-slug/contact/index.html": (cf.content_hash("c"), far)}
+    assert cf.changed_entries(entries, same, now=now) == []  # nothing to write: no KV write spent
+    edited = {**same, "a-slug/contact/index.html": (cf.content_hash("old"), far)}
+    assert [e["key"] for e in cf.changed_entries(entries, edited, now=now)] == ["a-slug/contact/index.html"]
+    expiring = {**same, "a-slug/index.html": (cf.content_hash("<p>a</p>"), near)}
+    assert [e["key"] for e in cf.changed_entries(entries, expiring, now=now)] == ["a-slug/index.html"]
+    assert len(cf.changed_entries(entries, {}, now=now)) == 2  # not stored yet (or stored before hashes)
+
+
+async def test_key_states_read_hash_and_expiry_from_the_listing() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return ok([{"name": "s/index.html", "expiration": 1234, "metadata": {"version": 1, "sha256": "ab"}},
+                   {"name": "s/old.html"}], result_info={"count": 2, "cursor": ""})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = cf.CloudflareClient(http, token=TOKEN, account_id=ACCOUNT)
+        assert await client.key_states(NAMESPACE_ID) == {"s/index.html": ("ab", 1234), "s/old.html": (None, None)}
+
+
+async def test_rate_limits_and_server_errors_are_retried_but_namespace_creation_is_not() -> None:
+    answers = [httpx.Response(429, headers={"retry-after": "7"}), httpx.Response(503, json={}), ok([])]
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(500, json={"success": False, "errors": [{"code": 10000, "message": "boom"}]})
+        return answers.pop(0)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = cf.CloudflareClient(http, token=TOKEN, account_id=ACCOUNT, sleep=sleep)
+        assert await client.find_namespace("wse-previews") is None  # third answer: success
+        assert slept == [7.0, 2.0]  # Cloudflare's Retry-After, then the backoff
+        with pytest.raises(cf.CloudflareError, match="HTTP 500"):
+            await client.create_namespace("wse-previews")
+    assert slept == [7.0, 2.0]  # the create was tried once: a lost answer may mean it exists

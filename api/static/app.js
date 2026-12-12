@@ -91,6 +91,7 @@ const app = {
   },
   loadCampaigns: () => loadCampaigns(),
   refreshAttention: () => refreshAttention(),
+  renderBadges: () => renderBadges(),
   refreshAutopilot: () => refreshAutopilot(),
   refreshSetup: () => refreshSetup(),
   loadSettings: () => loadSettings(),
@@ -257,12 +258,19 @@ async function retryNow(button) {
 }
 
 /** Live updates every 15 s while the tab is visible: the inbox count and whatever page is open. */
-async function tick() {
-  if (document.hidden || !app.started) return;
-  await refreshAttention();
-  const view = app.views[app.viewKey];
-  if (view && typeof view.poll === 'function') view.poll();
-  if (app.campaigns.some((c) => !isTerminalStatus(c.status))) loadCampaigns();
+let ticking = null;
+function tick() {
+  if (document.hidden || !app.started) return Promise.resolve();
+  // One refresh at a time: the interval, the tab becoming visible and a reconnect can all ask at once.
+  if (!ticking) {
+    ticking = (async () => {
+      await refreshAttention();
+      const view = app.views[app.viewKey];
+      if (view && typeof view.poll === 'function') view.poll();
+      if (app.campaigns.some((c) => !isTerminalStatus(c.status))) loadCampaigns();
+    })().finally(() => { ticking = null; });
+  }
+  return ticking;
 }
 
 // ---------------------------------------------------------------------------------------------

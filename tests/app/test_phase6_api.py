@@ -17,16 +17,17 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from api.main import APP_LOGGERS, chain_shutdown_signals, configure_app_logging, create_app
 from api.middleware import AccessLogRedactor, redact_path
+from api.routes.campaigns import event_stream
 from api.serialize import csv_safe
 from tests.app.factories import make_campaign, make_lead
 from tests.app.test_phase5_support import OPERATOR_ADDRESS, REPLY_SECRET, STRIPE_SECRET, live_settings
@@ -634,6 +635,13 @@ async def test_export_and_lists_never_link_a_preview_that_is_not_served(api: Api
 
 
 # ------------------------------------------------------------------------------------------------ live events
+class _Connected:
+    """The one thing event_stream asks of the request: whether the client went away."""
+
+    async def is_disconnected(self) -> bool:
+        return False
+
+
 async def test_events_stream_snapshots_and_closes(settings: Settings, session_factory: async_sessionmaker[AsyncSession],
                                                   tmp_path: Path) -> None:
     async with serve(settings, session_factory, tmp_path, sse_poll_s=0.02, sse_keepalive_s=0.05) as api:
@@ -646,17 +654,24 @@ async def test_events_stream_snapshots_and_closes(settings: Settings, session_fa
         snapshot = json.loads(event[1].removeprefix("data: "))
         assert set(snapshot) == CAMPAIGN_KEYS and snapshot["status"] == "COMPLETED"
 
+        # The running case drives the stream itself, so the order of events is fixed instead of timed: the first
+        # snapshot, then (with the campaign unchanged) a keepalive, and only then does the campaign finish.
         running = await add_campaign(api.sf, status=CampaignStatus.RUNNING)
-        stream = asyncio.create_task(api.client.get(f"/api/campaigns/{running.id}/events"))
-        # Long enough past sse_keepalive_s for a keepalive even when a slow runner (PostgreSQL in CI) starts the
-        # stream late or takes a while per poll; 0.3 s missed it there.
-        await asyncio.sleep(1.0)
+        stream = event_stream(api.app.state.wse, running.id, cast(Request, _Connected()))
+        chunks = [await asyncio.wait_for(anext(stream), 10)]
+        assert chunks[0].startswith("event: snapshot")
+        while chunks[-1] != ":keepalive\n\n":
+            chunks.append(await asyncio.wait_for(anext(stream), 10))
         async with api.sf() as session:
             await session.execute(update(Campaign).where(Campaign.id == running.id)
                                   .values(status=CampaignStatus.COMPLETED))
             await session.commit()
-        response = await asyncio.wait_for(stream, 10)
-        text = response.text
+        while True:  # the stream ends by itself once it has sent the finished snapshot
+            try:
+                chunks.append(await asyncio.wait_for(anext(stream), 10))
+            except StopAsyncIteration:
+                break
+        text = "".join(chunks)
         assert text.count("event: snapshot") == 2 and ":keepalive" in text
         statuses = [json.loads(line.removeprefix("data: "))["status"] for line in text.splitlines()
                     if line.startswith("data: ")]

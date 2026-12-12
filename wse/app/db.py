@@ -15,6 +15,7 @@ from typing import Any
 from sqlalchemy import event
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from .settings import Settings, get_settings
@@ -91,6 +92,33 @@ def session_factory(settings: Settings | None = None, *, engine: AsyncEngine | N
     (lazy loads are not possible under asyncio).
     """
     return async_sessionmaker(engine or get_engine(settings), expire_on_commit=False, autoflush=True)
+
+
+_WROTE = "wse_wrote"  # Session.info flag: this transaction has flushed writes
+
+
+@event.listens_for(Session, "after_flush")
+def _mark_written(session: Session, _context: Any) -> None:
+    session.info[_WROTE] = True
+
+
+@event.listens_for(Session, "after_commit")
+@event.listens_for(Session, "after_rollback")
+def _clear_written(session: Session) -> None:
+    session.info.pop(_WROTE, None)
+
+
+async def release_connection(session: AsyncSession) -> bool:
+    """End a transaction that has only read, so its pooled connection is free while the caller waits on the
+    network (a lead step's website checks, AI copy or email lookup). Objects stay loaded (expire_on_commit=False).
+
+    Does nothing when the transaction has written, flushed or pending, so a step's writes always commit together.
+    True when the connection was released."""
+    sync = session.sync_session
+    if not session.in_transaction() or sync.info.get(_WROTE) or sync.new or sync.dirty or sync.deleted:
+        return False
+    await session.commit()
+    return True
 
 
 @asynccontextmanager
