@@ -483,7 +483,7 @@ def publication_problem(preview: PreviewExport, hostname: str, fetched: FetchRes
     if not fetched.headers.get("content-type", "").lower().startswith("text/html"):
         return "unexpected_content_type"
     robots = fetched.headers.get("x-robots-tag", "").lower()
-    if not re.search(r"\\bnoindex\\b", robots):
+    if not re.search(r"\bnoindex\b", robots):
         return "missing_noindex"
     expected = preview.files["index.html"].encode("utf-8")
     if fetched.truncated or hashlib.sha256(fetched.body).digest() != hashlib.sha256(expected).digest():
