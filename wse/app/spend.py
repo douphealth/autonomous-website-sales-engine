@@ -23,7 +23,7 @@ import logging
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import httpx
 from sqlalchemy import func, select, text, update
@@ -68,7 +68,7 @@ def current_scope() -> SpendScope | None:
 
 
 def day_of(now: datetime) -> str:
-    return now.date().isoformat()
+    return (now.astimezone(UTC) if now.tzinfo is not None else now).date().isoformat()
 
 
 @dataclass
@@ -185,6 +185,72 @@ async def spent_today(session: AsyncSession, *, now: datetime | None = None, aut
     return round(await _sum(session, day_of(now or utcnow()), autopilot_only=autopilot_only), 4)
 
 
+@dataclass
+class _SpendTotals:
+    ledger_entries: int = 0
+    released_entries: int = 0
+    settled_usd: float = 0.0
+    reserved_usd: float = 0.0
+    unknown_usd: float = 0.0
+
+    def add(self, status: str, amount: float, count: int) -> None:
+        self.ledger_entries += count
+        if status == "settled":
+            self.settled_usd += amount
+        elif status == "reserved":
+            self.reserved_usd += amount
+        elif status == "unknown":
+            self.unknown_usd += amount
+        elif status == "released":
+            self.released_entries += count
+
+    def summary(self) -> dict[str, int | float]:
+        return {
+            "ledger_entries": self.ledger_entries,
+            "released_entries": self.released_entries,
+            "settled_usd": round(self.settled_usd, 6),
+            "reserved_usd": round(self.reserved_usd, 6),
+            "unknown_usd": round(self.unknown_usd, 6),
+            "counted_usd": round(self.settled_usd + self.reserved_usd + self.unknown_usd, 6),
+        }
+
+
+async def ledger_summary(session: AsyncSession, *, days: int = 30, now: datetime | None = None
+                         ) -> dict[str, object]:
+    """Read the recorded paid-call ledger, not the provider invoices.
+
+    One grouped query for today, the selected UTC window and provider breakdown. A
+    released reservation is not spending. Unknown outcomes and in-flight reservations
+    remain counted against budgets. Never add this to discovery/evidence costs: those
+    records can describe the same calls. Older/unscoped calls may not be recorded here.
+    """
+    if not 1 <= days <= 365:
+        raise ValueError("days must be between 1 and 365")
+    current = now or utcnow()
+    current = current.astimezone(UTC) if current.tzinfo is not None else current
+    end = current.date().isoformat()
+    start = (current.date() - timedelta(days=days - 1)).isoformat()
+    stmt = (select(SpendEntry.day, SpendEntry.provider, SpendEntry.status,
+                   func.coalesce(func.sum(SpendEntry.amount_usd), 0.0), func.count())
+            .where(SpendEntry.day >= start, SpendEntry.day <= end,
+                   SpendEntry.status.in_((*COUNTED, "released")))
+            .group_by(SpendEntry.day, SpendEntry.provider, SpendEntry.status))
+    today, period = _SpendTotals(), _SpendTotals()
+    providers: dict[str, _SpendTotals] = {}
+    observed_days: set[str] = set()
+    for day, provider, status, amount, count in await session.execute(stmt):
+        value, n = float(amount), int(count)
+        observed_days.add(day)
+        period.add(status, value, n)
+        if day == end:
+            today.add(status, value, n)
+        providers.setdefault(provider, _SpendTotals()).add(status, value, n)
+    breakdown = [{"provider": name, **totals.summary()} for name, totals in sorted(
+        providers.items(), key=lambda item: (-item[1].summary()["counted_usd"], item[0]))]
+    return {"start_date": start, "end_date": end, "days_with_entries": len(observed_days),
+            "today": today.summary(), "period": period.summary(), "by_provider": breakdown}
+
+
 async def by_provider(session: AsyncSession, *, days: Iterable[str]) -> dict[str, float]:
     rows = await session.execute(
         select(SpendEntry.provider, func.coalesce(func.sum(SpendEntry.amount_usd), 0.0))
@@ -193,5 +259,5 @@ async def by_provider(session: AsyncSession, *, days: Iterable[str]) -> dict[str
 
 
 __all__ = ["COUNTED", "NOT_SENT_ERRORS", "STALE_RESERVATION", "BudgetExceeded", "Reservation", "SpendScope",
-           "by_provider", "current_scope", "day_of", "reserve", "spend_scope", "spent_today",
+           "by_provider", "current_scope", "day_of", "ledger_summary", "reserve", "spend_scope", "spent_today",
            "sweep_stale_reservations"]

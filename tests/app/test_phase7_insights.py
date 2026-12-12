@@ -43,6 +43,7 @@ from wse.app.models import (
     OutreachMessage,
     OutreachStatus,
     PreviewSite,
+    SpendEntry,
     VerificationEvidence,
     WebsiteStatus,
     new_id,
@@ -352,7 +353,8 @@ async def world(session_factory: async_sessionmaker[AsyncSession]) -> World:
 # ------------------------------------------------------------------------------------------------ overview
 async def test_overview_numbers_on_a_fixture_database(api: Running, world: World) -> None:
     body = await api.get("/api/overview", days=7)
-    assert set(body) == {"generated_at", "totals", "funnel", "rates", "series", "by_profession", "by_region"}
+    assert set(body) == {"generated_at", "totals", "funnel", "rates", "series", "by_profession", "by_region",
+                         "provider_spend"}
     assert parse(body["generated_at"]) == NOW
     assert body["totals"] == {
         "campaigns": 4, "campaigns_running": 1, "leads": 15, "active_no_site": 1, "previews": 11, "pitched": 2,
@@ -818,6 +820,7 @@ async def test_revenue_from_fixture_stripe_payloads(api: Running, world: World) 
     body = await api.get("/api/revenue")
     assert {k: v for k, v in body.items() if k != "items"} == {
         "total_cents": 49900, "currency": "USD", "paid_count": 2, "checkouts_started": 2, "test_total_cents": 0,
+        "average_sale_cents": 49900, "average_sale_count": 1,
         "test_paid_count": 1, "test_checkouts_started": 0,
         "gross_cents": 49900, "refunded_cents": 0, "chargeback_cents": 0, "renewal_count": 0, "renewal_cents": 0,
         "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0}
@@ -829,9 +832,50 @@ async def test_revenue_from_fixture_stripe_payloads(api: Running, world: World) 
     assert all(i["source"] == "stripe" for i in items)
 
 
+async def test_average_sale_uses_all_comparable_live_payments_not_the_recent_list(
+        api: Running, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    async with session_factory() as session:
+        for i in range(201):
+            session.add(ConversionEvent(kind=ConversionKind.PAYMENT, source="stripe", external_id=f"avg:{i}",
+                                        created_at=NOW - timedelta(minutes=i),
+                                        payload={"livemode": True, "currency": "usd",
+                                                 "amount_total": 21100 if i == 200 else 1000}))
+        for i, payload in enumerate([
+                {"livemode": True, "currency": "eur", "amount_total": 90000},
+                {"livemode": True, "amount_total": 30000},
+                {"livemode": False, "currency": "usd", "amount_total": 80000},
+                {"livemode": True, "currency": "usd"}]):
+            session.add(ConversionEvent(kind=ConversionKind.PAYMENT, source="stripe", external_id=f"other:{i}",
+                                        created_at=NOW, payload=payload))
+        await session.commit()
+    body = await api.get("/api/revenue")
+    assert len(body["items"]) == 200
+    assert body["currency"] == "USD"
+    assert body["average_sale_cents"] == 1100 and body["average_sale_count"] == 201
+
+
+async def test_overview_exposes_tracked_provider_budget_separately_from_legacy_cost(
+        api: Running, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    async with session_factory() as session:
+        session.add_all([
+            SpendEntry(day=iso_day(0), provider="anthropic", purpose="copy", status="settled", amount_usd=0.1),
+            SpendEntry(day=iso_day(0), provider="serper", purpose="search", status="unknown", amount_usd=0.02),
+            SpendEntry(day=iso_day(1), provider="hunter", purpose="lookup", status="reserved", amount_usd=0.03),
+        ])
+        await session.commit()
+    body = await api.get("/api/overview", days=2)
+    ledger = body["provider_spend"]
+    assert body["totals"]["cost_usd"] == 0  # no discovery/evidence rows; do not silently combine overlapping costs
+    assert ledger["today"]["counted_usd"] == 0.12
+    assert ledger["today"]["unknown_usd"] == 0.02
+    assert ledger["period"]["counted_usd"] == 0.15
+    assert [row["provider"] for row in ledger["by_provider"]] == ["anthropic", "hunter", "serper"]
+
+
 async def test_revenue_on_an_empty_database(api: Running) -> None:
     assert await api.get("/api/revenue") == {
         "total_cents": 0, "currency": "USD", "paid_count": 0, "checkouts_started": 0, "test_total_cents": 0,
+        "average_sale_cents": None, "average_sale_count": 0,
         "test_paid_count": 0, "test_checkouts_started": 0,
         "gross_cents": 0, "refunded_cents": 0, "chargeback_cents": 0, "renewal_count": 0, "renewal_cents": 0,
         "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0, "items": []}
@@ -947,6 +991,7 @@ async def test_stripe_test_mode_payments_are_not_counted_as_revenue(
     revenue = await api.get("/api/revenue")
     assert {k: v for k, v in revenue.items() if k != "items"} == {
         "total_cents": 79800, "currency": "USD", "paid_count": 2, "checkouts_started": 2,
+        "average_sale_cents": 39900, "average_sale_count": 2,
         "test_total_cents": 51000, "test_paid_count": 3, "test_checkouts_started": 1,
         "gross_cents": 79800, "refunded_cents": 0, "chargeback_cents": 0, "renewal_count": 0,
         "renewal_cents": 0, "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0}
@@ -993,6 +1038,7 @@ async def test_only_test_mode_payments_leave_revenue_at_zero(
     revenue = await api.get("/api/revenue")
     assert {k: v for k, v in revenue.items() if k != "items"} == {
         "total_cents": 0, "currency": "EUR", "paid_count": 0, "checkouts_started": 2, "test_total_cents": 51000,
+        "average_sale_cents": None, "average_sale_count": 0,
         "test_paid_count": 3, "test_checkouts_started": 1,
         "gross_cents": 0, "refunded_cents": 0, "chargeback_cents": 0, "renewal_count": 0,
         "renewal_cents": 0, "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0}
