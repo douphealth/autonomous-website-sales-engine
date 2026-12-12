@@ -327,7 +327,8 @@ async def test_deploy_request_payloads(session: AsyncSession, session_factory: a
                                          f"{slugs['disqualified']}/index.html"))
     opts = cf.DeployOptions(hostname=HOST, zone_name=ZONE, workers_dev=True)
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake)) as http:
-        summary = await cf.deploy(session_factory, cf_settings(settings), opts, http=http, fetch_public=fake.fetch_public)
+        summary = await cf.deploy(session_factory, cf_settings(settings), opts, http=http,
+                                  fetch_public=fake.fetch_public)
 
     assert fake.calls() == [
         ("GET", "/storage/kv/namespaces"),

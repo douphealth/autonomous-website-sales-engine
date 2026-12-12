@@ -5,10 +5,9 @@ import dataclasses
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
-
-import httpx
 from typing import Any
 
+import httpx
 import pytest
 
 from tests.app.test_phase3_support import FakeResolver, LocalWeb, business_page, make_client
