@@ -190,7 +190,8 @@ def test_overview_has_kpis_chart_funnel_attention_autopilot_feed_and_top_lists()
     for call in ("api.overview(this.days)", "api.activity({ limit: 25 })", "activityChart(series", "funnelViz(",
                  "kpiCard(", "barList(", "summarizeSince(this.feed, since)", "switchControl(", "runAutopilot()"):
         assert call in overview, call
-    for label in ("Businesses found", "Worth pitching", "Previews built", "Pitched", "Replies", "Revenue", "Spend"):
+    for label in ("Businesses found", "Worth pitching", "Previews built", "Pitched", "Replies", "Revenue",
+                  "Discovery & verification", "Tracked API budget today", "Tracked API budget · selected period"):
         assert f"label: '{label}'" in overview, label
 
 
