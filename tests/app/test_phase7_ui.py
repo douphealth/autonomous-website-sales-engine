@@ -1398,5 +1398,7 @@ def test_lead_panel_shows_the_reply_and_records_its_outcome() -> None:
 
 def test_average_sale_ignores_stripe_test_payments() -> None:
     revenue = read("js/revenue.js")
-    assert "items.filter((i) => !i.test_mode" in revenue
+    assert "d.average_sale_cents" in revenue and "d.average_sale_count" in revenue
+    assert "items.filter((i) => !i.test_mode" not in revenue
     assert "d.test_paid_count" in revenue
+    assert "formatRate(paid / started)" not in revenue

@@ -213,9 +213,26 @@ export class OverviewView {
         title: Number(f.pitched_dry_run) ? `Real pitches only. ${formatCount(f.pitched_dry_run)} practice pitches (nothing sent) are not counted.` : 'Real pitches only' },
       { label: 'Replies', iconName: 'reply', value: formatCount(f.replied ?? t.replied), delta: deltaFor('replied', formatCount), spark: spark('replied') },
       { label: 'Revenue', iconName: 'dollar', tone: 'money', value: money(t.revenue_cents || 0), delta: deltaFor('revenue_cents', money), spark: spark('revenue_cents') },
-      { label: 'Spend', iconName: 'wallet', tone: 'spend', value: usd(t.cost_usd || 0), delta: deltaFor('cost_usd', usd),
-        title: 'Paid searches and AI copy. Free sources cost nothing.' },
+      { label: 'Discovery & verification', iconName: 'wallet', tone: 'spend', value: usd(t.cost_usd || 0), delta: deltaFor('cost_usd', usd),
+        title: 'Recorded discovery and verification costs. Not a complete provider bill; overlaps with tracked API costs.' },
     ];
+    const ledger = d.provider_spend;
+    if (ledger && ledger.today && ledger.period) {
+      const today = ledger.today;
+      const period = ledger.period;
+      const uncertain = Number(today.unknown_usd) + Number(today.reserved_usd);
+      cards.push({ label: 'Tracked API budget today', iconName: 'wallet', tone: 'spend',
+        value: today.ledger_entries ? usd(today.counted_usd) : '–',
+        delta: { direction: 'flat', text: today.ledger_entries ? `${usd(uncertain)} pending / uncertain` : 'No ledger entries today',
+          title: `UTC today · Settled ${usd(today.settled_usd)} · Reserved ${usd(today.reserved_usd)} · Unknown ${usd(today.unknown_usd)}` },
+        title: 'Budget accounting, not an invoice. Includes reservations and unknown outcomes; do not add to discovery costs.' });
+      const providers = Array.isArray(ledger.by_provider) ? ledger.by_provider : [];
+      cards.push({ label: 'Tracked API budget · selected period', iconName: 'wallet', tone: 'spend',
+        value: period.ledger_entries ? usd(period.counted_usd) : '–',
+        delta: { direction: 'flat', text: period.ledger_entries ? `${formatCount(period.ledger_entries)} ledger entries · ${ledger.days_with_entries} days observed` : 'No tracked provider costs',
+          title: providers.map((p) => `${p.provider}: ${usd(p.counted_usd)}`).join(' · ') || 'No provider entries' },
+        title: `${ledger.start_date} to ${ledger.end_date} UTC. Tracked calls only; can overlap with discovery and verification costs.` });
+    }
     clear(byId('ov-kpis')).append(...cards.map((c, i) => kpiCard({ ...c, index: i })));
   }
 

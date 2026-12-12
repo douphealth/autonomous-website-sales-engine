@@ -57,7 +57,7 @@ from sqlalchemy.sql.functions import FunctionElement
 
 from wse import config as engine_config
 
-from . import professions
+from . import professions, spend
 from .models import (
     BusinessLead,
     Campaign,
@@ -480,6 +480,9 @@ async def revenue(session: AsyncSession) -> dict[str, Any]:
     checkouts, test_checkouts = (int(row[0] or 0), int(row[1] or 0)) if row is not None else (0, 0)
     moves = [m for m in await money_moves(session) if not m.test_mode]
     active, mrr, mrr_currency = await subscriptions(session)
+    # The recent-items list is truncated for display. Average sale uses ALL live checkout
+    # payments with an explicit matching currency and known amount, never an FX guess.
+    amounts = [p.amount_cents for p in real if p.amount_cents is not None and p.currency == currency]
     return {
         # Net: payments and renewals, less refunds and lost chargebacks.
         "total_cents": net_in(moves, currency),
@@ -492,6 +495,8 @@ async def revenue(session: AsyncSession) -> dict[str, Any]:
         "mrr_cents": mrr if mrr_currency in (None, currency) else 0,
         "currency": currency,
         "paid_count": len(real),
+        "average_sale_cents": round(sum(amounts) / len(amounts)) if amounts else None,
+        "average_sale_count": len(amounts),
         "refunded_customers": len(refunded_leads(moves)),
         "checkouts_started": checkouts - test_checkouts,
         "test_total_cents": total_in(test, currency),
@@ -711,6 +716,7 @@ async def overview(session: AsyncSession, *, days: int = 30, now: datetime | Non
             "close_rate": rate(funnel["closed"], funnel["pitched"]),
         },
         "series": list(series.values()),
+        "provider_spend": await spend.ledger_summary(session, days=days, now=now),
         "by_profession": await _by_profession(session),
         "by_region": await _by_region(session),
     }

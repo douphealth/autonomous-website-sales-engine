@@ -112,12 +112,35 @@ class RegionRow(BaseModel):
     pitched: int
 
 
+class SpendTotalsOut(BaseModel):
+    ledger_entries: int
+    released_entries: int
+    settled_usd: float
+    reserved_usd: float
+    unknown_usd: float
+    counted_usd: float
+
+
+class ProviderSpendRow(SpendTotalsOut):
+    provider: str
+
+
+class ProviderSpendOut(BaseModel):
+    start_date: str
+    end_date: str
+    days_with_entries: int
+    today: SpendTotalsOut
+    period: SpendTotalsOut
+    by_provider: list[ProviderSpendRow]
+
+
 class OverviewOut(BaseModel):
     generated_at: datetime
     totals: OverviewTotals
     funnel: OverviewFunnel
     rates: OverviewRates
     series: list[SeriesPoint]
+    provider_spend: ProviderSpendOut
     by_profession: list[ProfessionRow]
     by_region: list[RegionRow]
 
@@ -210,6 +233,9 @@ class RevenueOut(BaseModel):
     currency: str
     #: Real payments (test-mode payments excluded).
     paid_count: int
+    #: All live payment records with known amounts in the selected explicit currency.
+    average_sale_cents: int | None = None
+    average_sale_count: int = 0
     #: Stripe Checkout sessions started (those created with a Stripe test key are excluded).
     checkouts_started: int
     test_total_cents: int = 0
