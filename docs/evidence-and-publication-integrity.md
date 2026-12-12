@@ -1,0 +1,11 @@
+# Evidence and publication integrity
+
+This release follows PR #16. No schema migration, new service, paid provider request, outreach change or production deployment is required to review it.
+
+- HTTP 200 is not enough for a successful independent search. Serper and Brave must return their documented result arrays; explicit empty arrays remain valid, but malformed envelopes and entirely unusable result lists are errors. An invalid response may still incur a charge.
+- A timed-out candidate or search-hit website prevents an absence verdict even when other evidence produces a high score. Existing retry limits and negative-evidence requirements remain in place. The score is a heuristic, not a calibrated probability.
+- Cloudflare custom-domain exports require a credential-free, SSRF-guarded public GET: exact HTML bytes, HTTP 200, no redirects and a noindex header. Verification is bounded to eight concurrent requests and 2 MB per page. Only verified, still-eligible versions get published_url. Partial success is explicit and CLI exits nonzero on incomplete verification. KV propagation or HTML transformation can delay verification: rerun the same export rather than assuming success. workers.dev-only exports retain their prior behavior (no recorded custom-domain URL).
+- Attempted exports carry a namespace marker in existing QA report metadata so an opt-out can remove uploaded files even if public verification failed. Scheduled cleanup uses the default namespace as before; separately configured namespaces need their own cleanup invocation. This is not a distributed lock; concurrent export and suppression, process interruption, KV propagation and deletions still need live integration tests.
+- A reported incomplete KV write is rejected rather than counted as successful. Existing DRY_RUN, QA, suppression and human approval controls are preserved.
+
+Validation: new offline regression cases cover malformed successful responses, explicit empty responses, unresolved site probes, public mismatches, missing noindex, unavailable URLs and removal of an unverified upload after suppression. CI must pass before merge. No real search or Cloudflare credentials used. Rollback: revert this change; no data migration. Existing QA report markers are additive metadata.

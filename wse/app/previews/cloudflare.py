@@ -9,7 +9,7 @@ The plan, in order:
 4. optionally enable the ``workers.dev`` route and/or attach a custom domain (``preview.<domain>``);
 5. optionally prune KV keys that no longer belong to a publishable preview (a disqualified or
    suppressed lead disappears from the host on the next deploy);
-6. with a custom domain, record ``PreviewSite.published_url`` = ``https://<hostname>/<slug>/``.
+6. with a custom domain, verify the public page's content and noindex before recording its published_url.
 
 What is publishable:
 
@@ -64,7 +64,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from wse import config
@@ -72,6 +72,7 @@ from wse import config
 from ..models import BusinessLead, PreviewSite
 from ..settings import Settings
 from ..states import LeadState
+from ..verify.net import FetchResult, SafeHttpClient
 from .qa import page_urls
 from .suppression import lead_keys, matching_keys
 
@@ -349,6 +350,9 @@ class CloudflareClient:
             failed = result.get("unsuccessful_keys") if isinstance(result, dict) else None
             if failed:
                 raise CloudflareError(f"KV bulk write: {len(failed)} keys failed")
+            acknowledged = result.get("successful_key_count") if isinstance(result, dict) else None
+            if acknowledged is not None and acknowledged != len(chunk):
+                raise CloudflareError("KV bulk write: incomplete acknowledgement")
             written += len(chunk)
         return written
 
@@ -446,7 +450,7 @@ def plan_summary(previews: Sequence[PreviewExport], entries: Sequence[dict[str, 
         steps.append("enable the workers.dev route")
     if opts.hostname:
         steps.append(f"attach custom domain {opts.hostname}")
-        steps.append("record published_url on the exported preview versions")
+        steps.append("verify public HTML and noindex before recording published_url")
     if opts.prune and not opts.slugs:
         steps.append("delete KV keys that are not part of this export")
     if "DRY_RUN=true" in dry_run:
@@ -465,8 +469,75 @@ def plan_summary(previews: Sequence[PreviewExport], entries: Sequence[dict[str, 
     }
 
 
+PUBLIC_CHECK_CONCURRENCY = 8
+PUBLIC_CHECK_MAX_BYTES = 2_000_000
+EXPORT_NAMESPACE_KEY = "cloudflare_export_namespace"
+PublicFetch = Callable[[str, int], Awaitable[FetchResult]]
+
+
+def publication_problem(preview: PreviewExport, hostname: str, fetched: FetchResult) -> str | None:
+    """Require the exact intended HTML at the public address, not just an API acknowledgement."""
+    url = f"https://{hostname}/{quote(preview.slug, safe='')}/"
+    if fetched.error or fetched.status != 200 or fetched.final_url != url or fetched.redirects or fetched.location:
+        return "public_url_unavailable"
+    if not fetched.headers.get("content-type", "").lower().startswith("text/html"):
+        return "unexpected_content_type"
+    robots = fetched.headers.get("x-robots-tag", "").lower()
+    if not re.search(r"\\bnoindex\\b", robots):
+        return "missing_noindex"
+    expected = preview.files["index.html"].encode("utf-8")
+    if fetched.truncated or hashlib.sha256(fetched.body).digest() != hashlib.sha256(expected).digest():
+        return "content_mismatch"
+    return None
+
+
+async def verify_public_previews(previews: Sequence[PreviewExport], hostname: str, fetch: PublicFetch
+                                 ) -> tuple[list[PreviewExport], dict[str, int]]:
+    """Bound concurrent public GETs; results are aggregate and contain no business details."""
+    async def check(p: PreviewExport) -> str | None:
+        size = len(p.files["index.html"].encode("utf-8"))
+        if size >= PUBLIC_CHECK_MAX_BYTES:
+            return "preview_too_large_to_verify"
+        try:
+            result = await fetch(f"https://{hostname}/{quote(p.slug, safe='')}/", size + 1)
+        except (httpx.HTTPError, TimeoutError, OSError):
+            return "public_url_unavailable"
+        return publication_problem(p, hostname, result)
+
+    verified: list[PreviewExport] = []
+    failures: Counter[str] = Counter()
+    for i in range(0, len(previews), PUBLIC_CHECK_CONCURRENCY):
+        batch = previews[i:i + PUBLIC_CHECK_CONCURRENCY]
+        results = await asyncio.gather(*(check(p) for p in batch))
+        for p, problem in zip(batch, results, strict=True):
+            if problem is None:
+                verified.append(p)
+            else:
+                failures[problem] += 1
+    return verified, dict(failures)
+
+
+async def _mark_export_started(session_factory: async_sessionmaker[AsyncSession],
+                               previews: Sequence[PreviewExport], namespace: str) -> None:
+    """Track attempted uploads even if verification fails, so suppression can remove them.
+
+    The same slug is overwritten by a deploy; old published URLs must not imply the old version
+    is still live. The namespace marker is deliberately separate from a verified published_url.
+    """
+    if not previews:
+        return
+    ids = {p.preview_id for p in previews}
+    async with session_factory() as session:
+        for row in await session.scalars(select(PreviewSite).where(
+                PreviewSite.slug.in_([p.slug for p in previews]))):
+            row.published_url = None
+            if row.id in ids:
+                row.qa_report = {**(row.qa_report or {}), EXPORT_NAMESPACE_KEY: namespace}
+        await session.commit()
+
+
 async def deploy(session_factory: async_sessionmaker[AsyncSession], settings: Settings, opts: DeployOptions, *,
-                 http: httpx.AsyncClient | None = None) -> dict[str, Any]:
+                 http: httpx.AsyncClient | None = None, fetch_public: PublicFetch | None = None) -> dict[str, Any]:
     """Run (or, with ``opts.dry_run`` or ``settings.dry_run``, only plan) the export; returns aggregate results."""
     hostname = normalize_hostname(opts.hostname) if opts.hostname else None
     async with session_factory() as session:
@@ -504,6 +575,7 @@ async def deploy(session_factory: async_sessionmaker[AsyncSession], settings: Se
         namespace_id, created = await cf.ensure_namespace(opts.namespace_title)
         summary["namespace_created"] = created
         stored = await cf.key_states(namespace_id) if (entries or opts.prune) else {}
+        await _mark_export_started(session_factory, previews, opts.namespace_title)
         to_write = changed_entries(entries, stored)
         summary["unchanged"] = len(entries) - len(to_write)
         summary["written"] = await cf.bulk_write(namespace_id, to_write) if to_write else 0
@@ -524,8 +596,25 @@ async def deploy(session_factory: async_sessionmaker[AsyncSession], settings: Se
         if own:
             await client_http.aclose()
     if hostname and previews:
-        await _record_published(session_factory, previews, hostname)
-        summary["published_urls"] = len(previews)
+        # Never pass the authenticated Cloudflare API client to a public page. Use the existing
+        # DNS-pinned, private-address-blocking HTTP client and stop all redirects.
+        if fetch_public is None:
+            async with SafeHttpClient(settings, concurrency=PUBLIC_CHECK_CONCURRENCY, max_retries=1) as safe:
+                async def fetch(url: str, limit: int) -> FetchResult:
+                    return await safe.fetch(url, max_bytes=limit, stop_redirect=lambda _: True)
+
+                verified, failures = await verify_public_previews(previews, hostname, fetch)
+        else:
+            verified, failures = await verify_public_previews(previews, hostname, fetch_public)
+        # Re-mark after the network phase: if a suppression sweep ran during the upload,
+        # attempted files still need to be tracked until the next sweep.
+        await _mark_export_started(session_factory, previews, opts.namespace_title)
+        recorded = await _record_published(session_factory, verified, hostname)
+        if recorded != len(verified):
+            failures["eligibility_changed"] = len(verified) - recorded
+        summary["published_urls"] = recorded
+        summary["verification_failures"] = failures
+        summary["verification_complete"] = recorded == len(previews)
     return summary
 
 
@@ -538,8 +627,11 @@ async def unpublish_removed(session_factory: async_sessionmaker[AsyncSession], s
     Regression: suppressing a business hid only the engine's own copy; the Cloudflare copy, which pitch emails link,
     stayed up until someone ran a full deploy by hand."""
     async with session_factory() as session:
-        published = sorted(set(await session.scalars(
-            select(PreviewSite.slug).where(PreviewSite.published_url.is_not(None)))))
+        namespace = PreviewSite.qa_report[EXPORT_NAMESPACE_KEY].as_string()
+        published = sorted(set(await session.scalars(select(PreviewSite.slug).where(or_(
+            namespace == namespace_title,
+            and_(namespace.is_(None), PreviewSite.published_url.is_not(None)),
+        )))))
         if not published:
             return 0
         exports, _suppressed = await _load(session, published)
@@ -565,19 +657,35 @@ async def unpublish_removed(session_factory: async_sessionmaker[AsyncSession], s
             await client_http.aclose()
     async with session_factory() as session:
         for row in await session.scalars(select(PreviewSite).where(PreviewSite.slug.in_(removed))):
+            marker = (row.qa_report or {}).get(EXPORT_NAMESPACE_KEY)
+            if marker not in (None, namespace_title):
+                continue
             row.published_url = None
+            if marker is not None:
+                row.qa_report = {k: v for k, v in row.qa_report.items() if k != EXPORT_NAMESPACE_KEY}
         await session.commit()
     return len(removed)
 
 
 async def _record_published(session_factory: async_sessionmaker[AsyncSession], previews: Sequence[PreviewExport],
-                            hostname: str) -> None:
+                            hostname: str) -> int:
+    if not previews:
+        return 0
+    recorded = 0
     async with session_factory() as session:
+        # Suppression, QA or the latest passing version may have changed during network I/O.
+        current, _ = await _load(session, [p.slug for p in previews])
+        eligible = {p.preview_id: p for p in current}
         for p in previews:
+            latest = eligible.get(p.preview_id)
+            if latest is None or latest.files != p.files:
+                continue
             row = await session.get(PreviewSite, p.preview_id)
             if row is not None:
                 row.published_url = f"https://{hostname}/{quote(p.slug, safe='')}/"
+                recorded += 1
         await session.commit()
+    return recorded
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -621,7 +729,7 @@ def main(argv: Sequence[str] | None = None, *, http: httpx.AsyncClient | None = 
         out(f"deploy_preview_cf: {exc}")
         return 1
     out(json.dumps(summary, indent=2, sort_keys=True))
-    return 0
+    return 1 if summary.get("verification_complete") is False else 0
 
 
 async def _main_async(settings: Settings, opts: DeployOptions, http: httpx.AsyncClient | None) -> dict[str, Any]:

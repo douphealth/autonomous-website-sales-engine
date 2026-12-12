@@ -180,14 +180,17 @@ class _HttpSearch:
 
 def _hits(items: Any, url_key: str) -> list[SearchHit]:
     out: list[SearchHit] = []
+    # A missing or malformed result collection is not evidence that a search found nothing.
     if not isinstance(items, list):
-        return out
+        raise ValueError("search response missing a result collection")
     for rank, item in enumerate(items, start=1):
         if not isinstance(item, dict):
             continue
         url, title = item.get(url_key), item.get("title")
         if isinstance(url, str) and url.startswith(("http://", "https://")):
             out.append(SearchHit(url=url, title=title if isinstance(title, str) else "", rank=rank))
+    if items and not out:
+        raise ValueError("search response contained no usable result URLs")
     return out
 
 
@@ -203,7 +206,9 @@ class SerperSearch(_HttpSearch):
             headers={"X-API-KEY": self._key, "Content-Type": "application/json"})
 
     def _parse(self, data: Any) -> list[SearchHit]:
-        return _hits(data.get("organic") if isinstance(data, dict) else None, "link")
+        if not isinstance(data, dict) or data.get("error") or data.get("errors"):
+            raise ValueError("invalid Serper response")
+        return _hits(data.get("organic"), "link")
 
 
 class BraveSearch(_HttpSearch):
@@ -218,7 +223,9 @@ class BraveSearch(_HttpSearch):
             headers={"X-Subscription-Token": self._key, "Accept": "application/json"})
 
     def _parse(self, data: Any) -> list[SearchHit]:
-        web = data.get("web") if isinstance(data, dict) else None
+        if not isinstance(data, dict) or data.get("error") or data.get("errors"):
+            raise ValueError("invalid Brave response")
+        web = data.get("web")
         return _hits(web.get("results") if isinstance(web, dict) else None, "url")
 
 

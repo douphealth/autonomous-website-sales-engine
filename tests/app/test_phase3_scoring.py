@@ -244,6 +244,16 @@ def test_below_threshold_with_transient_failures_is_retried() -> None:
     assert decision.target is Target.RETRY
 
 
+@pytest.mark.parametrize("via", ["candidate", "search"])
+def test_possible_site_timeout_blocks_even_a_high_confidence_absence_claim(via: str) -> None:
+    slow = SiteProbe(target="possible.test", verdict=Verdict.TRANSIENT, via=via)
+    scan_result = scan(probes=[slow] if via == "candidate" else [])
+    search_result = searched(probes=[slow] if via == "search" else [])
+    decision = decide(listed(), scan_result, search_result, facts=FACTS, has_profiles=False)
+    assert decision.confidence.value >= DEFAULT_MIN_CONFIDENCE
+    assert decision.target is Target.RETRY and decision.status is WebsiteStatus.UNRESOLVED
+
+
 def test_below_threshold_without_transients_is_disqualified() -> None:
     ambiguous = SiteProbe(target="c0.test", verdict=Verdict.AMBIGUOUS, via="candidate")
     decision = decide(listed(), scan(probes=[ambiguous]), None, facts=FACTS, has_profiles=False)

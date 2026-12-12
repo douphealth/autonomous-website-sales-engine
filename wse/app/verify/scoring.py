@@ -366,6 +366,11 @@ def decide(listed: ListedCheck, scan: CandidateScan, search: SearchCheck | None,
         return Decision(WebsiteStatus.UNRESOLVED, ReasonCode.LOW_CONFIDENCE, Target.DISQUALIFY, score,
                         notes=(*notes, "a live site that may be theirs could not be ruled out: "
                                + ", ".join(unruled[:5])))
+    # A specific candidate or search hit resolved to a site that we could not fetch.
+    # Other successful checks cannot establish absence until this possible site is ruled out.
+    if transient_sites and claim in ABSENCE_CLAIMS:
+        return Decision(WebsiteStatus.UNRESOLVED, ReasonCode.UNRESOLVED, Target.RETRY, score,
+                        notes=(*notes, "a possible first-party site failed transiently"))
     if score.value >= min_confidence and not records_only:
         return Decision(claim, CLAIM_REASON[claim], Target.ACTIVE, score, notes=tuple(notes))
     if any_transient:
