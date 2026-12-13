@@ -823,7 +823,7 @@ async def test_revenue_from_fixture_stripe_payloads(api: Running, world: World) 
         "average_sale_cents": 49900, "average_sale_count": 1,
         "test_paid_count": 1, "test_checkouts_started": 0,
         "gross_cents": 49900, "refunded_cents": 0, "chargeback_cents": 0, "renewal_count": 0, "renewal_cents": 0,
-        "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0}
+        "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0, "unverified_payments": 0}
     items = body["items"]
     assert [(i["amount_cents"], i["currency"], i["test_mode"], i["lead_name"]) for i in items] == [
         (1000, "EUR", True, None), (None, "USD", False, None), (49900, "USD", False, "Example Plumbing 1")]
@@ -854,6 +854,28 @@ async def test_average_sale_uses_all_comparable_live_payments_not_the_recent_lis
     assert body["average_sale_cents"] == 1100 and body["average_sale_count"] == 201
 
 
+async def test_payment_mode_and_currency_are_never_assumed(
+        api: Running, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    """Regression: a payment with no ``livemode`` counted as live revenue, and one with no currency was totalled in
+    the main currency. Both are now shown as unverified and totalled nowhere; an operator-recorded win still counts."""
+    async with session_factory() as session:
+        for i, payload in enumerate([
+                {"livemode": True, "currency": "usd", "amount_total": 49900},  # live: counted
+                {"currency": "usd", "amount_total": 70000},                    # mode not stated: unverified
+                {"livemode": True, "amount_total": 30000},                     # live, no currency: unverified
+                {"manual": True, "outcome": "won"}]):                          # operator-recorded win: real
+            session.add(ConversionEvent(kind=ConversionKind.PAYMENT, source="stripe" if i < 3 else "manual",
+                                        external_id=f"mode:{i}", created_at=NOW - timedelta(minutes=i),
+                                        payload=payload))
+        await session.commit()
+    body = await api.get("/api/revenue")
+    assert body["total_cents"] == 49900 and body["gross_cents"] == 49900
+    assert body["paid_count"] == 3  # live + live-without-currency + manual; the unstated-mode one is not paid
+    assert body["test_paid_count"] == 0 and body["test_total_cents"] == 0
+    assert body["unverified_payments"] == 2
+    assert body["average_sale_cents"] == 49900 and body["average_sale_count"] == 1
+
+
 async def test_overview_exposes_tracked_provider_budget_separately_from_legacy_cost(
         api: Running, session_factory: async_sessionmaker[AsyncSession]) -> None:
     async with session_factory() as session:
@@ -878,7 +900,7 @@ async def test_revenue_on_an_empty_database(api: Running) -> None:
         "average_sale_cents": None, "average_sale_count": 0,
         "test_paid_count": 0, "test_checkouts_started": 0,
         "gross_cents": 0, "refunded_cents": 0, "chargeback_cents": 0, "renewal_count": 0, "renewal_cents": 0,
-        "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0, "items": []}
+        "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0, "unverified_payments": 0, "items": []}
 
 
 async def test_billing_after_the_sale_reaches_the_dashboard(api: Running, settings: Settings,
@@ -994,7 +1016,8 @@ async def test_stripe_test_mode_payments_are_not_counted_as_revenue(
         "average_sale_cents": 39900, "average_sale_count": 2,
         "test_total_cents": 51000, "test_paid_count": 3, "test_checkouts_started": 1,
         "gross_cents": 79800, "refunded_cents": 0, "chargeback_cents": 0, "renewal_count": 0,
-        "renewal_cents": 0, "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0}
+        "renewal_cents": 0, "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0,
+        "unverified_payments": 0}
     assert [(i["amount_cents"], i["test_mode"], i["lead_name"]) for i in revenue["items"]] == [
         (100, True, "Example Plumbing 3"), (1000, True, None), (49900, True, "Example Plumbing 2"),
         (49900, False, "Example Plumbing 1"), (29900, False, "Example Plumbing 3")]
@@ -1041,7 +1064,8 @@ async def test_only_test_mode_payments_leave_revenue_at_zero(
         "average_sale_cents": None, "average_sale_count": 0,
         "test_paid_count": 3, "test_checkouts_started": 1,
         "gross_cents": 0, "refunded_cents": 0, "chargeback_cents": 0, "renewal_count": 0,
-        "renewal_cents": 0, "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0}
+        "renewal_cents": 0, "active_subscriptions": 0, "mrr_cents": 0, "refunded_customers": 0,
+        "unverified_payments": 0}
     assert len(revenue["items"]) == 3 and all(i["test_mode"] for i in revenue["items"])
     totals = (await api.get("/api/overview"))["totals"]
     assert (totals["revenue_cents"], totals["currency"], totals["test_payments"]) == (0, "EUR", 3)

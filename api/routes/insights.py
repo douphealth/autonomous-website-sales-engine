@@ -233,6 +233,8 @@ class RevenueOut(BaseModel):
     currency: str
     #: Real payments (test-mode payments excluded).
     paid_count: int
+    #: Payments not counted anywhere: Stripe mode not stated, or an amount without a currency.
+    unverified_payments: int = 0
     #: All live payment records with known amounts in the selected explicit currency.
     average_sale_cents: int | None = None
     average_sale_count: int = 0

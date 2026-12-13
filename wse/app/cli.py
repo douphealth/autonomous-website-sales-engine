@@ -45,7 +45,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from . import calibration, db, professions
+from . import calibration, db, professions, release_gates
 from .devices import DEFAULT_TTL, MAX_TTL, MIN_TTL, create_pairing_code
 from .models import Campaign, CampaignStatus
 from .outreach.pitch import pitch_campaign
@@ -374,12 +374,6 @@ async def run_cli(argv: Sequence[str] | None = None, *, out: Out = emit, setting
             if p.key in SOURCES:
                 out(f"{p.key:<20} {p.label:<22} {p.family.value}")
         return 0
-    if args.command == "audit-score":
-        mapping = json.loads(args.mapping.read_text(encoding="utf-8"))
-        report = calibration.score(calibration.read_worksheet(args.worksheet), mapping,
-                                   max_false_absence=args.max_false_absence)
-        out(json.dumps(report, indent=1))
-        return 0 if report["status"] == "ok" else 1
     s = settings or get_settings()
     autodiscover()
     # hide_parameters: a database error never carries row values (business names, contacts) into a message or log.
@@ -389,6 +383,15 @@ async def run_cli(argv: Sequence[str] | None = None, *, out: Out = emit, setting
         await ensure_schema(s, engine=engine)
         if args.command == "pair":
             return await _pair(args, s, factory, out)
+        if args.command == "audit-score":
+            mapping = json.loads(args.mapping.read_text(encoding="utf-8"))
+            report = calibration.score(calibration.read_worksheet(args.worksheet), mapping,
+                                       max_false_absence=args.max_false_absence)
+            async with factory() as session:  # the lead-accuracy release gate reads this (aggregates only)
+                await release_gates.record_calibration(session, report, args.worksheet.read_bytes())
+                await session.commit()
+            out(json.dumps(report, indent=1))
+            return 0 if report["status"] == "ok" else 1
         if args.command == "audit-export":
             async with factory() as session:
                 pool = await calibration.candidates(session, args.campaign)

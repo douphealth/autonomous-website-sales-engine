@@ -252,6 +252,23 @@ class Payment:
     source: str
     #: True only when the payload says the event came from Stripe test mode.
     test_mode: bool
+    #: ``live`` | ``test`` | ``manual`` | ``unknown`` (see :func:`payment_mode`).
+    mode: str = "live"
+
+
+def payment_mode(payload: Mapping[str, Any] | None) -> str:
+    """Never assume: ``live``/``test`` only from Stripe's explicit ``livemode``; ``manual`` for a win the operator
+    recorded by hand; anything else is ``unknown`` and counts neither as real money nor as test money."""
+    data = payload or {}
+    livemode = data.get("livemode")
+    if livemode is True:
+        return "live"
+    if livemode is False:
+        return "test"
+    return "manual" if data.get("manual") is True else "unknown"
+
+
+REAL_MODES = frozenset({"live", "manual"})
 
 
 def payload_amount(payload: Mapping[str, Any] | None) -> int | None:
@@ -297,7 +314,7 @@ async def payments(session: AsyncSession) -> list[Payment]:
         data = payload if isinstance(payload, Mapping) else {}
         out.append(Payment(id=event_id, at=at, lead_id=lead_id, lead_name=lead_name, campaign_id=campaign_id,
                            amount_cents=payload_amount(data), currency=payload_currency(data), source=str(source),
-                           test_mode=data.get("livemode") is False))
+                           test_mode=data.get("livemode") is False, mode=payment_mode(data)))
     return out
 
 
@@ -310,8 +327,15 @@ def primary_currency(items: Iterable[Payment]) -> str:
 
 
 def split_test(items: Sequence[Payment]) -> tuple[list[Payment], list[Payment]]:
-    """``(real, test)``: Stripe test-mode payments apart from real money (order kept)."""
-    return [p for p in items if not p.test_mode], [p for p in items if p.test_mode]
+    """``(real, test)``: Stripe test-mode payments apart from real money (order kept). Payments of unknown mode are
+    in neither: see :func:`unverified`."""
+    return [p for p in items if p.mode in REAL_MODES], [p for p in items if p.mode == "test"]
+
+
+def unverified(items: Iterable[Payment]) -> list[Payment]:
+    """Payments whose mode is unknown, or real ones with an amount but no currency: shown, never totalled."""
+    return [p for p in items if p.mode == "unknown" or (
+        p.mode in REAL_MODES and p.amount_cents is not None and not p.currency)]
 
 
 def main_currency(items: Sequence[Payment]) -> str:
@@ -321,9 +345,8 @@ def main_currency(items: Sequence[Payment]) -> str:
 
 
 def in_currency(payment: Payment, currency: str) -> bool:
-    """Whether the payment counts toward a total in ``currency`` (a payment without a currency is assumed to be in
-    the primary one)."""
-    return payment.amount_cents is not None and (payment.currency or currency) == currency
+    """Whether the payment counts toward a total in ``currency``. A payment without a currency counts in none."""
+    return payment.amount_cents is not None and payment.currency == currency
 
 
 def total_in(items: Iterable[Payment], currency: str) -> int:
@@ -342,6 +365,7 @@ class MoneyMove:
     lead_id: str | None
     cents: int
     currency: str | None
+    #: True for anything that is not real money: Stripe test mode, or a mode that is not stated (``payment_mode``).
     test_mode: bool
     kind: str  # payment | renewal | refund | chargeback
 
@@ -360,7 +384,7 @@ async def money_moves(session: AsyncSession) -> list[MoneyMove]:
     out: list[MoneyMove] = []
     for event_id, at, lead_id, raw_kind, payload in rows:
         data = payload if isinstance(payload, Mapping) else {}
-        kind, test = ConversionKind(raw_kind), data.get("livemode") is False
+        kind, test = ConversionKind(raw_kind), payment_mode(data) not in REAL_MODES
         currency = payload_currency(data)
         if kind in (ConversionKind.PAYMENT, ConversionKind.RENEWAL):
             cents = payload_amount(data)
@@ -382,7 +406,7 @@ async def money_moves(session: AsyncSession) -> list[MoneyMove]:
 
 
 def net_in(moves: Iterable[MoneyMove], currency: str) -> int:
-    return sum(m.cents for m in moves if (m.currency or currency) == currency)
+    return sum(m.cents for m in moves if m.currency == currency)
 
 
 def refunded_leads(moves: Sequence[MoneyMove]) -> set[str]:
@@ -495,6 +519,8 @@ async def revenue(session: AsyncSession) -> dict[str, Any]:
         "mrr_cents": mrr if mrr_currency in (None, currency) else 0,
         "currency": currency,
         "paid_count": len(real),
+        #: Payments that are not totalled: mode not stated by Stripe, or a real amount without a currency.
+        "unverified_payments": len(unverified(paid)),
         "average_sale_cents": round(sum(amounts) / len(amounts)) if amounts else None,
         "average_sale_count": len(amounts),
         "refunded_customers": len(refunded_leads(moves)),
@@ -690,7 +716,7 @@ async def overview(session: AsyncSession, *, days: int = 30, now: datetime | Non
         _add(series, payment.at, "paid", 1)
     moves = [m for m in await money_moves(session) if not m.test_mode]
     for move in moves:  # renewals add, refunds and lost chargebacks subtract, on the day they happened
-        if (move.currency or currency) == currency:
+        if move.currency == currency:
             _add(series, move.at, "revenue_cents", move.cents)
     for point in series.values():
         point["cost_usd"] = round(point["cost_usd"], 4)

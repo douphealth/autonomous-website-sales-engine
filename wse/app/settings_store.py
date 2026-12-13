@@ -50,6 +50,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .. import config as engine_config
 from .. import privacy
+from . import release_gates
 from .alerts import link_problem
 from .models import AppEvent, AppSetting, utcnow
 from .outreach import guards
@@ -700,7 +701,8 @@ class SettingsStore:
                 old = layer(self._base, before.values)
                 new = layer(self._base, values)
                 if old.dry_run and not new.dry_run:
-                    blockers = live_blockers(new, published_previews=await published_preview_count(session))
+                    blockers = (live_blockers(new, published_previews=await published_preview_count(session))
+                                + await release_gates.evidence_blockers(session, new))
                     if blockers:
                         raise LiveBlocked(blockers)
                 now = utcnow()
@@ -794,7 +796,9 @@ def _local_address(url: str) -> bool:
 async def go_live_blockers(session: AsyncSession, settings: Settings) -> list[str]:
     """What still stands between these settings and live outreach, practice mode itself left out (the list
     ``PATCH /api/settings`` checks before it turns practice mode off)."""
-    return live_blockers(replace(settings, dry_run=False), published_previews=await published_preview_count(session))
+    live = replace(settings, dry_run=False)
+    return (live_blockers(live, published_previews=await published_preview_count(session))
+            + await release_gates.evidence_blockers(session, live))
 
 
 def build_setup(settings: Settings, blockers: list[str], *, autopilot_enabled: bool, autopilot_configured: bool,

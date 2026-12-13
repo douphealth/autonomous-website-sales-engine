@@ -45,6 +45,9 @@ from wse.app.states import LeadState, ReasonCode
 
 from .test_phase5_support import LIVE_NOW, REPLY_SECRET, Recorder, dry_settings, json_body, refuse, seed_lead
 
+#: These call paid providers directly, so they need the spend scope production code always opens.
+pytestmark = pytest.mark.usefixtures("paid_scope")
+
 QUOTED = (
     "\n\nOn Tue, Dec 1, 2026 at 10:00 AM Alex Fixture <hello@studio.example.com> wrote:\n"
     "> I built a free preview website for Example Plumbing 1.\n"

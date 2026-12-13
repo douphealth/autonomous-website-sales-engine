@@ -5,6 +5,7 @@ import dataclasses
 import json
 import logging
 from collections.abc import AsyncIterator, Callable
+from typing import Any
 
 import httpx
 import pytest
@@ -26,6 +27,9 @@ from wse.app.verify.search import (
     search_queries,
 )
 from wse.app.verify.sites import BusinessFacts, Verdict
+
+#: These call paid providers directly, so they need the spend scope production code always opens.
+pytestmark = pytest.mark.usefixtures("paid_scope")
 
 FAKE_KEY = "test-key-not-real-123"
 ACME = BusinessFacts(name="Acme Plumbing", city="Exampleville", region="OH", trade="plumbing", phone_key="6145550101")
@@ -129,6 +133,36 @@ async def test_malformed_json_is_an_error() -> None:
     async with mock(lambda request: httpx.Response(200, content=b"not json")) as client:
         response = await SerperSearch(FAKE_KEY, client=client).search("q")
     assert response.error == "bad_response" and not response.ok
+
+
+@pytest.mark.parametrize("provider,payload", [
+    (SerperSearch, {}), (SerperSearch, {"organic": None}),
+    (SerperSearch, {"organic": [{"title": "invalid"}]}),
+    (SerperSearch, {"error": "quota exceeded", "organic": []}),
+    (BraveSearch, {}), (BraveSearch, {"web": {"results": {}}}),
+    (BraveSearch, {"web": {"results": [{"url": "not a URL"}]}}),
+    (BraveSearch, {"error": {"code": "quota"}, "web": {"results": []}}),
+])
+async def test_success_status_with_invalid_payload_is_not_absence_evidence(
+        provider: type[SerperSearch] | type[BraveSearch], payload: dict[str, Any]) -> None:
+    async with mock(lambda request: httpx.Response(200, json=payload)) as client:
+        response = await provider(FAKE_KEY, client=client).search("q")
+    assert response.status == 200 and not response.ok
+    assert response.outcome == "error" and response.error == "bad_response"
+    assert response.cost_usd > 0  # an invalid answer can still be billed
+
+
+@pytest.mark.parametrize("provider,payload", [
+    (SerperSearch, {"organic": []}), (BraveSearch, {"web": {"results": []}}),
+    # Real zero-result replies leave the section out entirely; they must still count as a completed search.
+    (SerperSearch, {"searchParameters": {"q": "x"}}),
+    (BraveSearch, {"type": "search", "query": {"original": "x"}}),
+])
+async def test_explicit_empty_results_are_distinct_from_invalid_payload(
+        provider: type[SerperSearch] | type[BraveSearch], payload: dict[str, Any]) -> None:
+    async with mock(lambda request: httpx.Response(200, json=payload)) as client:
+        response = await provider(FAKE_KEY, client=client).search("q")
+    assert response.ok and response.hits == []
 
 
 async def test_key_never_appears_in_repr_or_logs(caplog: pytest.LogCaptureFixture) -> None:

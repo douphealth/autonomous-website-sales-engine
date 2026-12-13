@@ -2,6 +2,7 @@
 no inherited app variables, a fresh settings cache and disposed engines."""
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import os
 from collections.abc import AsyncIterator, Iterator
@@ -11,7 +12,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from wse.app import db
+from wse.app import db, release_gates, spend
 from wse.app.settings import DOTENV_ENV, Settings, get_settings, reset_settings_cache
 
 #: Every variable the app reads, so a developer's shell cannot leak into the tests.
@@ -111,3 +112,29 @@ def session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
 async def session(session_factory: async_sessionmaker[AsyncSession]) -> AsyncIterator[AsyncSession]:
     async with session_factory() as s:
         yield s
+
+
+@pytest.fixture
+def paid_scope(session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch) -> spend.SpendScope:
+    """An uncapped spend scope for tests that call a paid provider directly. Production code always opens one
+    (wse.app.pipeline, api.routes.webhooks); without it ``spend.reserve`` refuses the call (fail closed)."""
+    scope = spend.SpendScope(session_factory)
+    monkeypatch.setattr(spend, "_SCOPE", contextvars.ContextVar("wse_spend_scope_test", default=scope))
+    return scope
+
+
+@pytest.fixture(autouse=True)
+def _release_gates_met(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Most tests exercise live sending itself, not its evidence: treat the gates as met (and do no DNS lookups).
+    Tests of the gates request ``real_release_gates``."""
+    if "real_release_gates" in request.fixturenames:
+        return
+
+    async def met(*args: object, **kwargs: object) -> list[str]:
+        return []
+    monkeypatch.setattr(release_gates, "evidence_blockers", met)
+
+
+@pytest.fixture
+def real_release_gates() -> None:
+    """Opt out of :func:`_release_gates_met`: the real evidence gates apply."""

@@ -61,6 +61,9 @@ from .test_phase5_support import (
     seed_lead,
 )
 
+#: These call paid providers directly, so they need the spend scope production code always opens.
+pytestmark = pytest.mark.usefixtures("paid_scope")
+
 TWILIO_SID = "AC" + "2" * 32
 
 
@@ -361,6 +364,7 @@ async def test_hunter_result_must_belong_to_the_lead(session: AsyncSession, sett
                            phone=None, name="Acme Roofing LLC", listed_website="https://acme-roofing.invalid",
                            website_status=WebsiteStatus.BROKEN_SITE)
     recorder = _hunter(organization, webmail=webmail)
+    await session.commit()  # the paid call reserves on its own connection: no open write
     result = await enrich_lead(session, lead, dry_settings(settings, hunter_api_key="k"),
                                hunter=HunterClient("k", http=recorder.client()))
     assert result.hunter_used and len(recorder.requests) == 1
@@ -376,6 +380,7 @@ async def test_hunter_without_organization_needs_a_name_like_domain(session: Asy
     lead = await seed_lead(session, state=LeadState.PREVIEW_BUILT, reason=ReasonCode.PREVIEW_OK, email=None,
                            phone=None, name="Acme Roofing", listed_website="https://bestdeals-online.invalid",
                            website_status=WebsiteStatus.PARKED)
+    await session.commit()  # the paid call reserves on its own connection: no open write
     result = await enrich_lead(session, lead, dry_settings(settings, hunter_api_key="k"),
                                hunter=HunterClient("k", http=_hunter(None).client()))
     assert result.hunter_used and result.email is None and result.reason == ReasonCode.NO_CONTACT
