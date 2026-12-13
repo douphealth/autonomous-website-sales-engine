@@ -15,6 +15,9 @@ from wse.app.states import LeadState, ReasonCode
 
 from .test_phase5_support import Recorder, dry_settings, refuse, seed_lead
 
+#: These call paid providers directly, so they need the spend scope production code always opens.
+pytestmark = pytest.mark.usefixtures("paid_scope")
+
 
 @pytest.mark.parametrize(("raw", "expected"), [
     ("Owner@Example-Plumbing.invalid", "owner@example-plumbing.invalid"),
@@ -118,6 +121,7 @@ async def test_hunter_used_only_with_domain_and_no_email(session: AsyncSession, 
                            phone=None, name="Acme Roofing", listed_website="http://www.acme-roofing.invalid/home",
                            website_status=WebsiteStatus.PARKED)
     with_key = dry_settings(settings, hunter_api_key="fixture-hunter-key")
+    await session.commit()  # the paid call reserves on its own connection: no open write
     result = await enrich_lead(session, lead, with_key,
                                hunter=HunterClient("fixture-hunter-key", http=recorder.client()))
 
@@ -152,6 +156,7 @@ async def test_hunter_error_does_not_fail_enrichment(session: AsyncSession, sett
     recorder = Recorder(lambda request: httpx.Response(429, json={"errors": [{"id": "too_many_requests"}]}))
     lead = await seed_lead(session, state=LeadState.PREVIEW_BUILT, reason=ReasonCode.PREVIEW_OK, email=None,
                            listed_website="https://acme-roofing.invalid", website_status=WebsiteStatus.BROKEN_SITE)
+    await session.commit()  # the paid call reserves on its own connection: no open write
     result = await enrich_lead(session, lead, dry_settings(settings, hunter_api_key="k"),
                                hunter=HunterClient("k", http=recorder.client()))
     assert result.hunter_used and result.errors == ("hunter HTTP 429",)
