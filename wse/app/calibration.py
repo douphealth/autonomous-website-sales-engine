@@ -42,6 +42,11 @@ VALUES = {"has_website": ("yes", "no", "unclear"), "operating": ("open", "closed
           "identity_match": ("yes", "no", "unclear")}
 LABELER_RE = re.compile(r"^[a-z0-9_]+_audit_v\d+$")
 BANDS = ((0, 49), (50, 59), (60, 69), (70, 79), (80, 100))
+#: A pass needs the labeler to have found the confirmed sites among the controls: otherwise a "no website" label
+#: may only mean the labeler missed it, and the false-absence rate would look better than it is.
+MIN_DECIDED_ABSENCE = 30
+MIN_DECIDED_CONTROLS = 5
+MIN_CONTROL_RECALL = 0.8
 
 
 def stratum(status: WebsiteStatus, searched: bool) -> str | None:
@@ -174,12 +179,17 @@ def score(rows: Sequence[Mapping[str, str]], mapping: Mapping[str, Any], *,
           max_false_absence: float = 0.10) -> dict[str, Any]:
     """Audit results per stratum. Rejects the file on any invalid row, an unknown key or a missing labeler."""
     items: Mapping[str, Any] = mapping["items"]
-    errors = {}
+    errors: dict[str, list[str]] = {}
+    seen: dict[str, tuple[str, ...]] = {}
     for row in rows:
         key = (row.get("key") or "").strip()
         problems = (["unknown key"] if key not in items else []) + validate(row)
+        verdict = tuple((row.get(k) or "").strip().lower() for k in VALUES)
+        if key in seen:  # regression: a second row for the same key silently replaced the first
+            problems.append("conflicting labels for this key" if seen[key] != verdict else "labeled twice")
+        seen.setdefault(key, verdict)
         if problems:
-            errors[key or "?"] = problems
+            errors.setdefault(key or "?", []).extend(problems)
     if errors:
         return {"status": "rejected", "n_errors": len(errors), "errors": dict(list(errors.items())[:10])}
     labels = {(r.get("key") or "").strip(): {k: (r.get(k) or "").strip().lower() for k in VALUES} for r in rows}
@@ -223,13 +233,22 @@ def score(rows: Sequence[Mapping[str, str]], mapping: Mapping[str, Any], *,
     overall = _rate(k, n)
     controls = report["strata"].get("known_site", {}).get("control_recall", {})
     report["false_absence_overall"] = overall
-    report["threshold"] = {"max_false_absence": max_false_absence,
-                           "passes": n >= 30 and overall["ci95"][1] <= max_false_absence,
-                           "why": ("needs at least 30 decided absence labels" if n < 30 else
-                                   "upper 95% bound of the false-absence rate is within the threshold"
-                                   if overall["ci95"][1] <= max_false_absence else
-                                   "upper 95% bound of the false-absence rate exceeds the threshold")}
-    if controls and controls.get("n") and (controls.get("rate") or 0) < 0.8:
+    control_n, control_rate = int(controls.get("n") or 0), controls.get("rate") or 0.0
+    if n < MIN_DECIDED_ABSENCE:
+        passes, why = False, f"needs at least {MIN_DECIDED_ABSENCE} decided absence labels"
+    elif control_n < MIN_DECIDED_CONTROLS:
+        passes, why = False, f"needs at least {MIN_DECIDED_CONTROLS} decided known-site controls"
+    elif control_rate < MIN_CONTROL_RECALL:
+        passes, why = False, (f"the labeler found fewer than {MIN_CONTROL_RECALL:.0%} of the known-site controls: "
+                              "labels may miss websites")
+    elif overall["ci95"][1] > max_false_absence:
+        passes, why = False, "upper 95% bound of the false-absence rate exceeds the threshold"
+    else:
+        passes, why = True, "upper 95% bound of the false-absence rate is within the threshold"
+    report["threshold"] = {"max_false_absence": max_false_absence, "passes": passes, "why": why,
+                           "min_decided_absence": MIN_DECIDED_ABSENCE, "min_decided_controls": MIN_DECIDED_CONTROLS,
+                           "min_control_recall": MIN_CONTROL_RECALL}
+    if control_n and control_rate < MIN_CONTROL_RECALL:
         report["warning"] = "the labeler found fewer than 80% of the known-site controls: labels may miss websites"
     return report
 
