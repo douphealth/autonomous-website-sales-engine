@@ -248,11 +248,15 @@ async def pitch_campaign(
         has_message = select(OutreachMessage.id).where(OutreachMessage.lead_id == BusinessLead.id).exists()
         stmt = select(BusinessLead.id).where(BusinessLead.campaign_id == campaign_id,
                                              BusinessLead.state == LeadState.ENRICHED, ~has_message)
-        to_queue = list(await session.scalars(_scoped(stmt, BusinessLead.id, scope).order_by(BusinessLead.id)))
+        to_queue = list(await session.scalars(_scoped(stmt, BusinessLead.id, scope).order_by(
+            BusinessLead.commercial_score.desc().nulls_last(), BusinessLead.confidence_score.desc().nulls_last(),
+            BusinessLead.id)))
         rehearsed: list[str] = []
         if live:
             rehearsed = list(await session.scalars(
-                _scoped(rehearsed_leads(campaign_id), BusinessLead.id, scope).order_by(BusinessLead.id)))
+                _scoped(rehearsed_leads(campaign_id), BusinessLead.id, scope).order_by(
+                    BusinessLead.commercial_score.desc().nulls_last(),
+                    BusinessLead.confidence_score.desc().nulls_last(), BusinessLead.id)))
 
     # 1. queue outreach for enriched leads that have none yet (and, live, for leads only rehearsed in a dry run)
     for lead_id in to_queue:

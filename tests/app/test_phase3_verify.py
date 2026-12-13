@@ -630,3 +630,21 @@ async def test_shared_client_is_one_per_loop_and_settings(settings: Settings) ->
     fresh, _ = shared(settings)
     assert fresh is not http
     await aclose_shared()
+
+
+async def test_recent_peer_site_is_rechecked_before_broad_search(
+        session: AsyncSession, settings: Settings, web: LocalWeb) -> None:
+    web.page("known-business.test", FIRST_PARTY)
+    old = await add_lead(session, source="osm", source_id="node/12345",
+                         listed_website="http://known-business.test/")
+    async with make_client(settings, web, FakeResolver()) as client:
+        first = await run(session, old, settings, client)
+    assert first.website_status == WebsiteStatus.VERIFIED_SITE
+    current = await add_lead(session, source="osm", source_id="node/12345")
+    async with make_client(settings, web, FakeResolver()) as client:
+        result = await run(session, current, settings, client)
+    assert result.website_status == WebsiteStatus.VERIFIED_SITE
+    rows = await evidence(session, current.id)
+    reused = next(row for row in rows if row.kind == "identity_reuse")
+    assert reused.outcome == "reconfirmed" and reused.detail["peer_lead_id"] == old.id
+    assert not any(row.kind == "search_query" for row in rows)

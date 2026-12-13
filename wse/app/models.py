@@ -223,6 +223,8 @@ class BusinessLead(Base):
     __table_args__ = (
         UniqueConstraint("campaign_id", "dedupe_key"),
         Index("ix_business_leads_campaign_state", "campaign_id", "state"),
+        Index("ix_business_leads_source_identity", "source", "source_id"),
+        Index("ix_business_leads_dedupe_key", "dedupe_key"),
         CheckConstraint("confidence_score IS NULL OR (confidence_score >= 0 AND confidence_score <= 100)",
                         name="confidence_score_range"),
         CheckConstraint("commercial_score IS NULL OR (commercial_score >= 0 AND commercial_score <= 100)",
@@ -275,6 +277,16 @@ class BusinessLead(Base):
                                                        passive_deletes=True, order_by="PreviewSite.version")
     messages: Mapped[list[OutreachMessage]] = relationship(back_populates="lead", cascade="all, delete-orphan",
                                                            passive_deletes=True)
+
+
+class BusinessIdentityAlias(Base):
+    """Non-destructive, indexed identity links across campaigns; historical leads retain their own IDs."""
+
+    __tablename__ = "business_identity_aliases"
+
+    key: Mapped[str] = mapped_column(String(300), primary_key=True)
+    lead_id: Mapped[str] = mapped_column(ForeignKey("business_leads.id", ondelete="CASCADE"), primary_key=True,
+                                         index=True)
 
 
 class LeadTransition(Base):

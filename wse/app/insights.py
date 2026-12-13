@@ -463,7 +463,7 @@ async def subscriptions(session: AsyncSession) -> tuple[int, int, str | None]:
     for raw_kind, payload in rows:
         data = payload if isinstance(payload, Mapping) else {}
         sub = data.get("subscription")
-        if data.get("livemode") is False or not isinstance(sub, str) or not sub:
+        if payment_mode(data) != "live" or not isinstance(sub, str) or not sub:
             continue
         kind = ConversionKind(raw_kind)
         if kind == ConversionKind.SUBSCRIPTION_ENDED:
@@ -471,16 +471,23 @@ async def subscriptions(session: AsyncSession) -> tuple[int, int, str | None]:
         elif kind == ConversionKind.RENEWAL:
             renewed[sub] = (payload_amount(data) or 0, payload_currency(data))
         else:
-            spec = offers.get(data.get("offer")) if isinstance(data.get("offer"), str) else None
-            monthly = int(spec.get("monthly_cents") or 0) if isinstance(spec, Mapping) else 0
-            started[sub] = (monthly, payload_currency(data))
+            terms = data.get("checkout_terms")
+            sold_currency = payload_currency(data)
+            if isinstance(terms, Mapping):
+                monthly = payload_amount({"amount_total": terms.get("monthly_cents")}) or 0
+                sold_currency = payload_currency(terms)
+            else:  # pre-snapshot sales: retain the legacy estimate until reconciled with Stripe
+                spec = offers.get(data.get("offer")) if isinstance(data.get("offer"), str) else None
+                monthly = int(spec.get("monthly_cents") or 0) if isinstance(spec, Mapping) else 0
+            if sold_currency is not None:
+                started[sub] = (monthly, sold_currency)
     active = [sub for sub in started if sub not in ended]
     currencies = Counter(c for sub in active for c in (started[sub][1],) if c)
     currency = sorted(currencies.items(), key=lambda kv: (-kv[1], kv[0]))[0][0] if currencies else None
     mrr = 0
     for sub in active:
         cents, code = started[sub] if started[sub][0] else renewed.get(sub, (0, None))
-        if (code or currency) == currency:
+        if code is not None and code == currency:
             mrr += cents
     return len(active), mrr, currency
 
@@ -1034,10 +1041,17 @@ async def _conversion_activity(session: AsyncSession, window: Window, limit: int
             amount, currency = payload_amount(data), payload_currency(data)
             item_kind = "payment"
             payer = _name(name, "an unmatched customer")
-            detail = money(amount, currency or default_currency())
-            if data.get("livemode") is False:
+            detail = money(amount, currency) if currency else None
+            mode = payment_mode(data)
+            if mode == "test":
                 title = f"Test payment from {payer} (Stripe test mode)"
                 detail = f"{detail}, not real money" if detail else "Not real money"
+            elif mode == "unknown" or (amount is not None and currency is None):
+                title = f"Unverified payment from {payer}"
+                detail = "Missing payment mode or currency; excluded from verified money totals"
+            elif mode == "manual" and amount is None:
+                title = f"Customer recorded manually: {payer}"
+                detail = "No verified payment amount"
             else:
                 title = f"Payment received from {payer}"
         elif ConversionKind(kind) in BILLING_ACTIVITY:

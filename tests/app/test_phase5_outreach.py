@@ -808,3 +808,24 @@ async def test_twilio_rate_limit_is_retried(session: AsyncSession, settings: Set
         assert exc.transient and not exc.delivery_unknown
     else:
         raise AssertionError("a 429 must raise")
+
+
+async def test_dispatch_holds_approved_pitch_if_release_evidence_expires(
+        session: AsyncSession, settings: Settings, deliverable: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    from wse.app import release_gates
+
+    s = live_settings(settings)
+    message = await queue_outreach(session, await seed_lead(session), s)
+    await session.commit()
+
+    async def expired(*args: object, **kwargs: object) -> list[str]:
+        return ["lead accuracy evidence expired"]
+
+    monkeypatch.setattr(release_gates, "evidence_blockers", expired)
+    recorder = Recorder(refuse)
+    report = await send_due(session, s, channel=HttpEmailStandIn("re_fixture_key", http=recorder.client()),
+                            now=LIVE_NOW)
+    assert report.sent == 0 and report.deferred == 1 and recorder.requests == []
+    assert "lead accuracy evidence expired" in report.problems
+    held = await _fresh(session, message)
+    assert held.status == OutreachStatus.APPROVED and held.sent_at is None

@@ -53,6 +53,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from .. import config as engine_config
 from . import professions
 from .alerts import Alert, notify, record_error
+from .db import release_connection
 from .discovery import DiscoveryAdapter, run_discovery
 from .discovery.base import DiscoveryError
 from .enrich import HunterClient, enrich_lead
@@ -675,6 +676,7 @@ async def reverify_lead(session: AsyncSession, lead: BusinessLead, settings: Set
     tools = _verifier(settings, deps)
     client = tools.client
     index = default_domain_index() if isinstance(deps.domain_index, str) else deps.domain_index
+    await release_connection(session)  # read-only transaction: do not hold a pool slot during network I/O
     try:
         listed = await check_listed(client, facts, lead.listed_website)
         exclude = [k for k in (listed.key,) if k]
@@ -932,28 +934,34 @@ async def capture_screenshots(run: _Run, lead_id: str) -> bool:
 
 
 async def _process_all(run: _Run, lead_ids: Sequence[str], concurrency: int) -> Counter[str]:
-    gate = asyncio.Semaphore(max(1, concurrency))
+    """Allocate only O(concurrency) tasks; a campaign may contain many thousands of leads."""
     counts: Counter[str] = Counter()
+    pending = iter(lead_ids)
 
-    async def one(lead_id: str) -> None:
-        async with gate:
-            if await run.stopped():
-                counts["stopped"] += 1
-                return
+    async def worker() -> None:
+        for lead_id in pending:  # next() is synchronous; workers share the iterator on one event loop
             try:
-                counts[await process_lead(run, lead_id)] += 1
-            except Exception as exc:  # e.g. no database connection free in time: recorded, tried next run
+                if await run.stopped():
+                    counts["stopped"] += 1
+                    continue
+                try:
+                    counts[await process_lead(run, lead_id)] += 1
+                except Exception as exc:
+                    counts["crashed"] += 1
+                    log.error("lead %s: task crashed (%s)", lead_id, type(exc).__name__)
+                    await _record_failure(run, lead_id, "run", exc, count=False)
+            except Exception as exc:
                 counts["crashed"] += 1
-                log.error("lead %s: task crashed (%s)", lead_id, type(exc).__name__)
-                await _record_failure(run, lead_id, "run", exc, count=False)
+                log.error("lead task crashed (%s)", type(exc).__name__)
 
-    results = await asyncio.gather(*(one(lead_id) for lead_id in lead_ids), return_exceptions=True)
+    results = await asyncio.gather(
+        *(worker() for _ in range(min(len(lead_ids), max(1, concurrency)))), return_exceptions=True)
     for result in results:
         if isinstance(result, BaseException):
             if isinstance(result, asyncio.CancelledError):
                 raise result
             counts["crashed"] += 1
-            log.error("lead task crashed (%s)", type(result).__name__)
+            log.error("lead worker crashed (%s)", type(result).__name__)
     return counts
 
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import logging
+import math
 from collections.abc import AsyncIterator, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -81,6 +82,8 @@ class Reservation:
     async def _finish(self, status: str, amount: float) -> None:
         if self.done:
             return
+        if not math.isfinite(amount) or amount < 0:
+            status, amount = "unknown", self.amount_usd
         self.done = True
         try:
             async with self.scope.session_factory() as session:
@@ -139,8 +142,12 @@ async def reserve(provider: str, purpose: str, amount_usd: float, *, now: dateti
     None when the call is free. A paid call with no :func:`spend_scope` is refused (fail closed): it could be
     neither capped nor recorded. Every caller already falls back to its free path on :class:`BudgetExceeded`.
     """
-    if amount_usd <= 0:
+    if not math.isfinite(amount_usd) or amount_usd < 0:
+        raise BudgetExceeded("paid-call reservation must be finite and non-negative")
+    if amount_usd == 0:
         return None
+    # Round up, never down to zero: six decimal places is the ledger's stored precision.
+    amount_usd = math.ceil(amount_usd * 1_000_000) / 1_000_000
     scope = _SCOPE.get()
     if scope is None:
         log.warning("paid %s call refused: no spend scope is open", provider)
@@ -150,6 +157,8 @@ async def reserve(provider: str, purpose: str, amount_usd: float, *, now: dateti
         caps.append((scope.global_cap_usd, False))
     if scope.autopilot and scope.autopilot_cap_usd is not None:
         caps.append((scope.autopilot_cap_usd, True))
+    if any(not math.isfinite(cap) or cap < 0 for cap, _ in caps):
+        raise BudgetExceeded("paid-call budget must be finite and non-negative")
     day = day_of(now or utcnow())
     async with scope.session_factory() as session:
         if session.bind is not None and session.bind.dialect.name == "postgresql":

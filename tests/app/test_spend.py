@@ -286,3 +286,20 @@ async def test_paid_call_outside_a_spend_scope_fails_closed(session: AsyncSessio
         result = await SerperSearch(FAKE_KEY, client=client, sleep=_no_sleep).search("Example Plumbing Austin")
     assert result.error == "budget_exhausted" and result.attempts == 1 and result.cost_usd == 0
     assert await session.scalar(select(func.count()).select_from(SpendEntry)) == 0
+
+
+@pytest.mark.parametrize("amount", [float("nan"), float("inf"), -0.01])
+async def test_invalid_paid_call_amount_refuses_before_reservation(
+        session_factory: async_sessionmaker[AsyncSession], amount: float) -> None:
+    async with spend.spend_scope(_scope(session_factory, global_cap_usd=1.0)):
+        with pytest.raises(spend.BudgetExceeded):
+            await spend.reserve("serper", "search", amount)
+    assert await _rows(session_factory) == []
+
+
+async def test_tiny_positive_cost_cannot_round_to_free(
+        session_factory: async_sessionmaker[AsyncSession]) -> None:
+    async with spend.spend_scope(_scope(session_factory, global_cap_usd=0.0)):
+        with pytest.raises(spend.BudgetExceeded):
+            await spend.reserve("serper", "search", 0.0000001)
+    assert await _rows(session_factory) == []

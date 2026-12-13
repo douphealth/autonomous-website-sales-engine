@@ -69,12 +69,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from wse import config
 
+from ..business_identity import suppressed_peer_ids
 from ..models import BusinessLead, PreviewSite
 from ..settings import Settings
 from ..states import LeadState
 from ..verify.net import FetchResult, SafeHttpClient
 from .qa import page_urls
-from .suppression import lead_keys, matching_keys
+from .suppression import keys_for_lead, matching_keys
 
 API_BASE = "https://api.cloudflare.com/client/v4"
 WORKER_PATH = config.ROOT / "cf-worker" / "worker.js"
@@ -139,7 +140,7 @@ async def load_previews(session: AsyncSession, *, slugs: Sequence[str] = ()) -> 
 async def _load(session: AsyncSession, slugs: Sequence[str]) -> tuple[list[PreviewExport], int]:
     latest = (select(PreviewSite.lead_id, func.max(PreviewSite.version).label("version"))
               .where(PreviewSite.qa_passed.is_(True)).group_by(PreviewSite.lead_id).subquery())
-    stmt = (select(PreviewSite, BusinessLead.email, BusinessLead.phone, BusinessLead.listed_website)
+    stmt = (select(PreviewSite, BusinessLead)
             .join(latest, and_(PreviewSite.lead_id == latest.c.lead_id, PreviewSite.version == latest.c.version))
             .join(BusinessLead, BusinessLead.id == PreviewSite.lead_id)
             .where(BusinessLead.state.not_in(list(UNPUBLISHED_STATES)))
@@ -147,14 +148,14 @@ async def _load(session: AsyncSession, slugs: Sequence[str]) -> tuple[list[Previ
     if slugs:
         stmt = stmt.where(PreviewSite.slug.in_(list(slugs)))
     rows = (await session.execute(stmt)).all()
-    keys = {row[0].lead_id: lead_keys(lead_id=row[0].lead_id, email=row[1], phone=row[2], website=row[3])
-            for row in rows}
+    keys = {row[0].lead_id: keys_for_lead(row[1]) for row in rows}
     hits = await matching_keys(session, frozenset().union(*keys.values())) if keys else set()
+    identity_suppressed = await suppressed_peer_ids(session, [row[1] for row in rows])
     exports: list[PreviewExport] = []
     suppressed = 0
     for row in rows:
         preview: PreviewSite = row[0]
-        if keys[preview.lead_id] & hits:
+        if keys[preview.lead_id] & hits or preview.lead_id in identity_suppressed:
             suppressed += 1
             continue
         exports.append(PreviewExport(preview_id=preview.id, lead_id=preview.lead_id, slug=preview.slug,

@@ -21,7 +21,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from wse.sales.compliance import normalize
 from wse.text import email_domain, host_of, is_directory, is_social, registrable
 
-from ..models import Suppression, SuppressionKind
+from ..business_identity import peers
+from ..models import BusinessLead, Suppression, SuppressionKind
 
 Key = tuple[SuppressionKind, str]
 #: Values per IN (...) query (well under SQLite's bound-parameter limit).
@@ -68,7 +69,10 @@ async def matching_keys(session: AsyncSession, keys: Iterable[Key]) -> set[Key]:
 
 async def suppression_kind(session: AsyncSession, lead: Any) -> SuppressionKind | None:
     """The kind of the first suppression covering ``lead`` (lead, email, domain, phone order), else None."""
-    hits = await matching_keys(session, keys_for_lead(lead))
+    keys = set(keys_for_lead(lead))
+    if isinstance(lead, BusinessLead):
+        keys.update((SuppressionKind.LEAD, other.id) for other in await peers(session, lead))
+    hits = await matching_keys(session, keys)
     for kind in (SuppressionKind.LEAD, SuppressionKind.EMAIL, SuppressionKind.DOMAIN, SuppressionKind.PHONE):
         if any(k == kind for k, _value in hits):
             return kind

@@ -27,6 +27,7 @@ from typing import Any, Final, Literal
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from wse.app.business_identity import recent_site_hint
 from wse.app.db import release_connection
 from wse.app.models import BusinessLead, Campaign, VerificationEvidence, WebsiteStatus
 from wse.app.queue import backoff_delay
@@ -248,6 +249,9 @@ async def verify_lead(
     listed_raw, socials = lead.listed_website, list(lead.socials or [])
     provenance = dict(lead.provenance or {})
     lead_source, email_known = lead.source, bool(lead.email)
+    hint = (await recent_site_hint(session, lead, now=now, verifier_version=VERIFIER_VERSION)
+            if not listed_raw and not force else None)
+    reused = False
 
     own_client = False
     shared_search: SearchProvider | None = None
@@ -280,7 +284,13 @@ async def verify_lead(
         parent = parent_site(listed)
         scan = CandidateScan()
         search_result: SearchCheck | None = None
-        if not (listed.probe and listed.probe.first_party):
+        if hint is not None:
+            previous = await check_listed(client, facts, hint.url)
+            if previous.probe is not None and previous.probe.first_party:
+                previous.probe.via = "registry"  # not a current listing: retain the stricter identity standard
+                scan.probes.append(previous.probe)
+                reused = True
+        if not reused and not (listed.probe and listed.probe.first_party):
             scan = await scan_candidates(client, dns, facts, index=index, exclude=exclude,
                                          seeds=[parent] if parent else [])
             found = any(p.first_party for p in scan.probes)
@@ -334,6 +344,11 @@ async def verify_lead(
 
     run = {"run_id": run_id, "attempt": attempt, "version": VERIFIER_VERSION}
     rows = _evidence_rows(lead_id, run, listed, scan, search_result, decision, commercial.detail(), facts)
+    if hint is not None:
+        rows.append(_evidence(lead_id, run, kind="identity_reuse", source="registry",
+                              outcome="reconfirmed" if reused else "not_confirmed", subject=hint.url,
+                              detail={"peer_lead_id": hint.lead_id, "prior_evidence_id": hint.evidence_id,
+                                      "observed_at": hint.observed_at.isoformat()}))
     session.add_all(rows)
     await session.flush()
     return VerifyOutcome(

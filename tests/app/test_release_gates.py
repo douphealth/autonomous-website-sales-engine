@@ -1,17 +1,21 @@
 """Evidence-backed release gates (wse.app.release_gates): live outreach needs recorded proof, not just settings."""
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import timedelta
 
+import httpx
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tests.app.test_phase5_support import dry_settings
+from tests.app.test_phase5_support import STRIPE_SECRET, Recorder, dry_settings, seed_lead, stripe_signature
 from wse.app import backups, release_gates
 from wse.app.models import ConversionEvent, ConversionKind, SystemState, utcnow
+from wse.app.outreach.payments import SELF_TEST_SOURCE, create_checkout, handle_stripe_event
 from wse.app.outreach.pitch import current_live_blockers
 from wse.app.settings import Settings
+from wse.app.states import LeadState
 
 pytestmark = pytest.mark.usefixtures("real_release_gates")
 
@@ -77,14 +81,34 @@ async def test_a_rejected_worksheet_never_passes(session: AsyncSession) -> None:
 
 async def test_stripe_needs_a_signed_test_payment_once_configured(session: AsyncSession, settings: Settings) -> None:
     await _evidence(session)
-    live = _live(settings, stripe_secret_key="sk_test_fixture0000000000")
-    blockers = await release_gates.evidence_blockers(session, live, txt=AUTHENTICATED)
-    assert blockers == ["no signed Stripe test payment has been processed: run the Self-test page with Stripe "
-                        "test keys before taking real payments"]
-    session.add(ConversionEvent(kind=ConversionKind.PAYMENT, source="stripe", external_id="evt_test",
-                                payload={"livemode": False, "currency": "usd", "amount_total": 100}))
+    live = replace(_live(settings, stripe_secret_key="sk_test_fixture0000000000"),
+                   stripe_webhook_secret=STRIPE_SECRET)
+    assert await release_gates.stripe_blocker(session, live) is not None
+    for source in ("self_test", "stripe"):
+        session.add(ConversionEvent(kind=ConversionKind.PAYMENT, source=source,
+                                    external_id=f"{source}:evt_test",
+                                    payload={"livemode": False, "currency": "usd", "amount_total": 100}))
     await session.commit()
-    assert await release_gates.evidence_blockers(session, live, txt=AUTHENTICATED) == []
+    assert await release_gates.stripe_blocker(session, live) is not None
+
+    # A test-key session created by the engine, completed by the signed webhook path.
+    # This is an offline regression test, not real provider readiness evidence.
+    lead = await seed_lead(session, state=LeadState.PITCHED, source=SELF_TEST_SOURCE)
+    recorder = Recorder(lambda request: httpx.Response(200, json={
+        "id": "cs_test_verified_fixture", "url": "https://checkout.stripe.com/c/pay/cs_test_verified_fixture"}))
+    await create_checkout(session, lead, live, http=recorder.client())
+    now = int(utcnow().timestamp())
+    body = json.dumps({"id": "evt_test_verified_fixture", "type": "checkout.session.completed",
+                       "livemode": False, "data": {"object": {"id": "cs_test_verified_fixture",
+                       "client_reference_id": lead.slug, "payment_status": "paid", "mode": "payment",
+                       "amount_total": 49900, "currency": "usd",
+                       "metadata": {"offer": "starter", "lead_id": lead.id}}}}).encode()
+    await handle_stripe_event(session, body, stripe_signature(body, STRIPE_SECRET, now), live, now=now)
+    await session.commit()
+    assert await release_gates.stripe_blocker(session, live) is None
+    assert await release_gates.stripe_blocker(
+        session, replace(live, public_base_url="https://other.example.com")) is not None
+    assert await release_gates.stripe_blocker(session, live, now=utcnow() + timedelta(days=31)) is not None
 
 
 async def test_live_pitching_reports_the_missing_evidence(session: AsyncSession, settings: Settings,

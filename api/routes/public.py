@@ -16,6 +16,7 @@ from wse.app.outreach.errors import ChannelError, ConfigError
 from wse.app.outreach.inbound import remove_preview, unsubscribe
 from wse.app.outreach.payments import (
     DEFAULT_OFFER,
+    SELF_TEST_SOURCE,
     client_reference,
     create_checkout,
     offer_terms,
@@ -147,6 +148,9 @@ async def claim_page(slug: str, state: StateDep, session: SessionDep) -> Respons
     if lead.state == LeadState.CLOSED:
         return pages.claim_closed()
     kind = _claim_kind(state.settings)
+    if lead.source == SELF_TEST_SOURCE and not (state.settings.stripe_secret_key or "").startswith(
+            ("sk_test_", "rk_test_")):
+        return pages.claim_unavailable(state.settings.operator_reply_email)
     if kind is None:
         return pages.claim_unavailable(state.settings.operator_reply_email)
     terms = None
@@ -176,12 +180,12 @@ async def claim(slug: str, state: StateDep, session: SessionDep) -> Response:
             target, kind = result.url, "stripe"
         except (ConfigError, ChannelError) as exc:
             log.warning("claim: checkout session unavailable (%s)", type(exc).__name__)
-    if target is None and settings.stripe_payment_link:
+    if target is None and lead.source != SELF_TEST_SOURCE and settings.stripe_payment_link:
         try:
             target, kind = payment_link_url(settings.stripe_payment_link, client_reference(lead)), "payment_link"
         except ConfigError as exc:
             log.warning("claim: payment link unusable (%s)", type(exc).__name__)
-    if target is None and settings.cal_booking_url:
+    if target is None and lead.source != SELF_TEST_SOURCE and settings.cal_booking_url:
         target, kind = settings.cal_booking_url, "booking"
     if kind != "stripe":  # create_checkout records its own CHECKOUT_STARTED event for a session
         await _record_claim(session, lead, kind)

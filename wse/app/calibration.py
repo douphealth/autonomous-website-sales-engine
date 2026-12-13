@@ -110,7 +110,8 @@ def draw(candidates: Sequence[Candidate], n: int, seed: int) -> list[tuple[str, 
 
 
 async def candidates(session: AsyncSession, campaign_ids: Iterable[str] | None = None) -> list[Candidate]:
-    query = select(BusinessLead).where(BusinessLead.website_status != WebsiteStatus.UNKNOWN)
+    query = select(BusinessLead).where(BusinessLead.website_status != WebsiteStatus.UNKNOWN,
+                                       BusinessLead.source != "self_test")
     ids = list(campaign_ids or [])
     if ids:
         query = query.where(BusinessLead.campaign_id.in_(ids))
@@ -178,9 +179,21 @@ def _rate(k: int, n: int) -> dict[str, Any]:
 def score(rows: Sequence[Mapping[str, str]], mapping: Mapping[str, Any], *,
           max_false_absence: float = 0.10) -> dict[str, Any]:
     """Audit results per stratum. Rejects the file on any invalid row, an unknown key or a missing labeler."""
+    if not math.isfinite(max_false_absence) or not 0 <= max_false_absence <= 1:
+        return {"status": "rejected", "n_errors": 1, "errors": {
+            "threshold": ["maximum false-absence rate must be finite and between 0 and 1"]}}
     items: Mapping[str, Any] = mapping["items"]
     errors: dict[str, list[str]] = {}
     seen: dict[str, tuple[str, ...]] = {}
+    lead_keys: dict[str, str] = {}
+    for key, item in items.items():
+        lead_id = item.get("lead_id")
+        if not isinstance(lead_id, str) or not lead_id:
+            errors.setdefault(key, []).append("missing lead identity in mapping")
+        elif lead_id in lead_keys:
+            errors.setdefault(key, []).append("duplicate lead identity in mapping")
+        else:
+            lead_keys[lead_id] = key
     for row in rows:
         key = (row.get("key") or "").strip()
         problems = (["unknown key"] if key not in items else []) + validate(row)

@@ -220,7 +220,9 @@ async def apply_billing_event(session: AsyncSession, event: dict[str, Any], sett
         return BillingResult(status="duplicate", event_id=event_id)
     ids, meta = _links(event_type, obj)
     lead = await _find_lead(session, ids, meta)
-    livemode = bool(event.get("livemode"))
+    livemode = event.get("livemode")
+    if not isinstance(livemode, bool):
+        raise ValueError("Stripe billing event requires an explicit boolean livemode")
     test_event = not livemode and lead is not None and lead.source != SELF_TEST_SOURCE
     payload.update({"type": event_type, "livemode": livemode, **ids})
     owner = None if lead is None or test_event else lead
