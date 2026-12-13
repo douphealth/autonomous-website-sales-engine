@@ -22,6 +22,7 @@ from wse.app.previews import cloudflare as cf
 from wse.app.previews import render_preview
 from wse.app.settings import Settings
 from wse.app.states import LeadState
+from wse.app.verify.net import FetchResult
 from wse.sales.compliance import normalize
 
 ACCOUNT = "0123456789abcdef0123456789abcdef"
@@ -44,6 +45,7 @@ class FakeCloudflare:
         self.requests: list[httpx.Request] = []
         self.existing_namespace = existing_namespace
         self.existing_keys = list(existing_keys)
+        self.public_files: dict[str, str] = {}
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -55,7 +57,9 @@ class FakeCloudflare:
         if request.method == "POST" and path == "/storage/kv/namespaces":
             return ok({"id": NAMESPACE_ID, "title": json.loads(request.content)["title"]})
         if request.method == "PUT" and path == f"/storage/kv/namespaces/{NAMESPACE_ID}/bulk":
-            return ok({"successful_key_count": len(json.loads(request.content)), "unsuccessful_keys": []})
+            entries = json.loads(request.content)
+            self.public_files.update({e["key"]: e["value"] for e in entries})
+            return ok({"successful_key_count": len(entries), "unsuccessful_keys": []})
         if request.method == "GET" and path == f"/storage/kv/namespaces/{NAMESPACE_ID}/keys":
             if request.url.params.get("cursor") == "page2":
                 return ok([{"name": k} for k in self.existing_keys[1:]], result_info={"count": 1, "cursor": ""})
@@ -69,6 +73,13 @@ class FakeCloudflare:
         if request.method == "PUT" and path == "/workers/domains":
             return ok({"id": "d" * 32, **json.loads(request.content)})
         return httpx.Response(404, json={"success": False, "errors": [{"code": 7003, "message": "No route"}]})
+
+    async def fetch_public(self, url: str, max_bytes: int) -> FetchResult:
+        key = url.removeprefix(f"https://{HOST}/") + "index.html"
+        body = self.public_files.get(key, "").encode("utf-8")
+        return FetchResult(url=url, final_url=url, status=200 if key in self.public_files else 404,
+                           headers={"content-type": "text/html", "x-robots-tag": "noindex, nofollow"},
+                           body=body[:max_bytes], truncated=len(body) > max_bytes)
 
     def calls(self) -> list[tuple[str, str]]:
         return [(r.method, r.url.path.removeprefix(f"/client/v4/accounts/{ACCOUNT}")) for r in self.requests]
@@ -297,7 +308,8 @@ async def test_previews_with_app_local_urls_are_blocked(session: AsyncSession,
 
     fake = FakeCloudflare(existing_keys=(f"{local}/index.html",))
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake)) as http:
-        summary = await cf.deploy(session_factory, cf_settings(settings), replace(opts, skip_blocked=True), http=http)
+        summary = await cf.deploy(session_factory, cf_settings(settings), replace(opts, skip_blocked=True),
+                                  http=http, fetch_public=fake.fetch_public)
     bulk = next(r for r in fake.requests if r.url.path.endswith("/bulk"))
     assert [e["key"] for e in json.loads(bulk.content)] == [f"{good}/index.html"]
     delete = next(r for r in fake.requests if r.url.path.endswith("/bulk/delete"))
@@ -315,7 +327,8 @@ async def test_deploy_request_payloads(session: AsyncSession, session_factory: a
                                          f"{slugs['disqualified']}/index.html"))
     opts = cf.DeployOptions(hostname=HOST, zone_name=ZONE, workers_dev=True)
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake)) as http:
-        summary = await cf.deploy(session_factory, cf_settings(settings), opts, http=http)
+        summary = await cf.deploy(session_factory, cf_settings(settings), opts, http=http,
+                                  fetch_public=fake.fetch_public)
 
     assert fake.calls() == [
         ("GET", "/storage/kv/namespaces"),
@@ -613,3 +626,40 @@ async def test_rate_limits_and_server_errors_are_retried_but_namespace_creation_
         with pytest.raises(cf.CloudflareError, match="HTTP 500"):
             await client.create_namespace("wse-previews")
     assert slept == [7.0, 2.0]  # the create was tried once: a lost answer may mean it exists
+
+
+@pytest.mark.parametrize("problem", ["content_mismatch", "missing_noindex", "public_url_unavailable"])
+async def test_unverified_public_preview_is_not_marked_published(
+        session: AsyncSession, session_factory: async_sessionmaker[AsyncSession], settings: Settings,
+        problem: str) -> None:
+    slugs = await seed(session, settings)
+    fake = FakeCloudflare()
+    async def fetch(url: str, max_bytes: int) -> FetchResult:
+        result = await fake.fetch_public(url, max_bytes)
+        if f"/{slugs['good']}/" in url:
+            if problem == "content_mismatch":
+                result.body = b"old content"
+            elif problem == "missing_noindex":
+                result.headers.pop("x-robots-tag")
+            else:
+                result.status = 503
+        return result
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake)) as http:
+        summary = await cf.deploy(session_factory, cf_settings(settings),
+                                  cf.DeployOptions(hostname=HOST, zone_name=ZONE), http=http, fetch_public=fetch)
+    assert summary["published_urls"] == 1
+    assert summary["verification_complete"] is False
+    assert summary["verification_failures"] == {problem: 1}
+    async with session_factory() as s:
+        good = (await s.scalars(select(PreviewSite).where(PreviewSite.slug == slugs["good"]))).one()
+        assert good.published_url is None
+        assert good.qa_report[cf.EXPORT_NAMESPACE_KEY] == cf.DEFAULT_NAMESPACE
+        # A failed verification can still mean bytes were uploaded. Suppression must remove them.
+        s.add(Suppression(kind=SuppressionKind.LEAD, value=good.lead_id, reason="opt-out"))
+        await s.commit()
+    removal = FakeCloudflare(existing_namespace=True, existing_keys=(f"{slugs['good']}/index.html",))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(removal)) as http:
+        assert await cf.unpublish_removed(session_factory, cf_settings(settings), http=http) == 1
+        assert await cf.unpublish_removed(session_factory, cf_settings(settings), http=http) == 0
+    assert any(r.url.path.endswith("/bulk/delete") for r in removal.requests)
