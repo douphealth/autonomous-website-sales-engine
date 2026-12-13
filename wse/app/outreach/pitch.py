@@ -30,6 +30,7 @@ import httpx
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .. import release_gates
 from ..models import BusinessLead, Campaign, Channel, OutreachMessage, OutreachStatus, PreviewSite, WebsiteStatus
 from ..selftest import is_self_test
 from ..settings import Settings
@@ -126,7 +127,9 @@ async def published_preview_count(session: AsyncSession) -> int:
 
 
 async def current_live_blockers(session: AsyncSession, settings: Settings) -> list[str]:
-    return live_blockers(settings, published_previews=await published_preview_count(session))
+    """Settings blockers plus the evidence gates (:mod:`wse.app.release_gates`): proof, not just configuration."""
+    return (live_blockers(settings, published_previews=await published_preview_count(session))
+            + await release_gates.evidence_blockers(session, settings))
 
 
 async def queue_lead_outreach(session: AsyncSession, lead: BusinessLead, settings: Settings, *,
