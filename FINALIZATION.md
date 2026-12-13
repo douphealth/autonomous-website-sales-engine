@@ -43,3 +43,16 @@ docker tag sales-engine:before-<release> sales-engine:latest && sudo sales-engin
 ```
 
 No migration on this branch (schema unchanged from 0004).
+
+## Release-gates round — branch `release-gates` (base `3f4b6cc` + PR #17)
+
+| file:function | defect | evidence | fix | regression test | status |
+|---|---|---|---|---|---|
+| PR #17 (merged into this branch) | malformed search replies, unresolved candidates, unverified Cloudflare publication | PR #17's own tests; CI green on `568344f` | integrated unchanged | PR #17's tests | Integrated |
+| `verify/search.py:SerperSearch._parse`, `BraveSearch._parse` | PR #17 treated a well-formed zero-result reply (section omitted) as malformed, discarding the strongest absence evidence | new cases fail on PR #17's code | envelope present + section absent = completed empty search | `test_explicit_empty_results_are_distinct_from_invalid_payload` | Fixed `9b1af49` |
+| `spend.py:reserve` | paid call outside a spend scope returned None: uncapped and unrecorded | test fails on old code | refuse (`BudgetExceeded`); every caller already falls back to its free path | `test_paid_call_outside_a_spend_scope_fails_closed` | Fixed `b90059b` |
+| `insights.py:payments`, `money_moves`, `in_currency`, `net_in` | missing `livemode` counted as live revenue; missing currency totalled in the main currency | test fails on old code | explicit mode: live / test / manual / unknown; unknown and currency-less payments reported as `unverified_payments`, totalled nowhere | `test_payment_mode_and_currency_are_never_assumed` | Fixed `f285276` |
+| `calibration.py:score` | duplicate key silently replaced earlier label; a pass needed no known-site controls | tests fail on old code | reject duplicate/conflicting rows; pass needs ≥5 decided controls with ≥80% recall plus ≥30 decided absence labels and 95% upper bound ≤ threshold | `test_duplicate_and_conflicting_labels_are_rejected`, `test_a_pass_needs_known_site_controls_the_labeler_found` | Fixed `379b5f7` |
+| `outreach/pitch.py:current_live_blockers`, `settings_store.go_live_blockers` | live readiness was configuration-only | — | new `release_gates.py`: passing, <90-day human-labelled audit (persisted by `audit-score`), backup <36 h (SQLite), signed Stripe test payment when Stripe is configured, SPF + DMARC on the sending domain | `tests/app/test_release_gates.py` | Fixed `4489a35` |
+
+Not done this round (large designs, no outcome data or no live accounts to validate against): canonical cross-campaign business registry, expected-contribution ranking and champion/challenger (0 real sales), five-workspace dashboard consolidation, SQL money aggregation, 10×/100× load benchmarks, live provider sandbox journeys.
