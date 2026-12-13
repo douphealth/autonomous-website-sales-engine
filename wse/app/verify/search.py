@@ -208,7 +208,10 @@ class SerperSearch(_HttpSearch):
     def _parse(self, data: Any) -> list[SearchHit]:
         if not isinstance(data, dict) or data.get("error") or data.get("errors"):
             raise ValueError("invalid Serper response")
-        return _hits(data.get("organic"), "link")
+        organic = data.get("organic")
+        if organic is None and isinstance(data.get("searchParameters"), dict):
+            return []  # a well-formed reply that found nothing omits "organic": the strongest absence evidence
+        return _hits(organic, "link")
 
 
 class BraveSearch(_HttpSearch):
@@ -226,6 +229,8 @@ class BraveSearch(_HttpSearch):
         if not isinstance(data, dict) or data.get("error") or data.get("errors"):
             raise ValueError("invalid Brave response")
         web = data.get("web")
+        if web is None and data.get("type") == "search" and isinstance(data.get("query"), dict):
+            return []  # Brave leaves out the "web" section when there are no web results
         return _hits(web.get("results") if isinstance(web, dict) else None, "url")
 
 

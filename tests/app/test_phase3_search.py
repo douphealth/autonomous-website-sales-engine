@@ -28,6 +28,9 @@ from wse.app.verify.search import (
 )
 from wse.app.verify.sites import BusinessFacts, Verdict
 
+#: These call paid providers directly, so they need the spend scope production code always opens.
+pytestmark = pytest.mark.usefixtures("paid_scope")
+
 FAKE_KEY = "test-key-not-real-123"
 ACME = BusinessFacts(name="Acme Plumbing", city="Exampleville", region="OH", trade="plumbing", phone_key="6145550101")
 
@@ -151,6 +154,9 @@ async def test_success_status_with_invalid_payload_is_not_absence_evidence(
 
 @pytest.mark.parametrize("provider,payload", [
     (SerperSearch, {"organic": []}), (BraveSearch, {"web": {"results": []}}),
+    # Real zero-result replies leave the section out entirely; they must still count as a completed search.
+    (SerperSearch, {"searchParameters": {"q": "x"}}),
+    (BraveSearch, {"type": "search", "query": {"original": "x"}}),
 ])
 async def test_explicit_empty_results_are_distinct_from_invalid_payload(
         provider: type[SerperSearch] | type[BraveSearch], payload: dict[str, Any]) -> None:
