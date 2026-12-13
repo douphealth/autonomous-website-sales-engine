@@ -81,6 +81,7 @@ from ..geocoding import (
     geocode,
     validate_bbox,
 )
+from ..business_identity import register_aliases
 from ..models import BusinessLead, Campaign, LeadTransition, WebsiteStatus, new_id, utcnow
 from ..settings import Settings
 from ..states import TERMINAL, LeadState, ReasonCode, transition
@@ -728,6 +729,8 @@ async def run_discovery(
         if await transition(session, lead, LeadState.DISQUALIFIED, reason, detail=detail):
             report.disqualified[reason.value] += 1
 
+    # Persist alias links after all in-campaign merges and source updates, in the same transaction.
+    await register_aliases(session, (plan.lead for plan in by_lead.values()))
     report.live_total = int(await session.scalar(
         select(func.count()).select_from(BusinessLead).where(
             BusinessLead.campaign_id == campaign_id, BusinessLead.state == LeadState.DISCOVERED)) or 0)

@@ -18,3 +18,12 @@ Owner action: configure a Stripe sandbox with test keys and a real webhook at th
 Outstanding: Stripe account/config identity binding and financial reconciliation; duplicate-order and review-resolution lifecycle; sender authentication and inbound proof; encrypted off-host and PostgreSQL restore proof; generation-fenced publication and verified takedowns; canonical identity registry, evidence reuse, profit ranking and measured learning, dashboard consolidation, load benchmarks and end-to-end live-provider pilot. Do not confuse this incremental PR with full production release.
 
 Rollback: discard the unmerged branch, or revert this commit if merged. No schema migration. Historical checkout and payment payloads remain readable.
+
+
+## Identity registry and opportunity prioritization round
+
+An additive, reversible migration (0005) indexes source/dedupe keys and creates a cross-campaign alias registry. Existing primary and merged source identifiers are backfilled. New discovery upserts aliases with existing campaign transactions. Matching requires corroborated name/location, never weak name/city keys or unreviewed transitive merges. Lead-only suppression now covers related records, including batched public-preview eligibility. Active sequences on an identified business prevent a second sequence even after contact changes.
+
+A fresh positive site observation (14-day TTL, same verifier version) becomes a candidate URL for a new campaign. The current website is fetched and its identity independently reconfirmed before bypassing broad candidate search. No negative verdict or paid cost is copied; failed hints fall back to normal verification. Regression cases cover registry matching, contact changes, suppression, practice/live isolation and fresh re-verification.
+
+First-touch pitch ordering uses existing qualification and commercial evidence rather than arbitrary lead IDs. These are heuristics, not calibrated sales probabilities or proof of profit. The migration can be reversed with Alembic downgrade 0004 after reverting the application commit; all original leads and their history remain. CI must validate both database dialects before release.

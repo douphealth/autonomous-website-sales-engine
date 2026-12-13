@@ -35,7 +35,9 @@ from ..models import (
     WebsiteStatus,
     utcnow,
 )
+from ..business_identity import peers
 from ..settings import Settings
+from ..states import LeadState
 from ..verify.candidates import state_code
 from .tokens import body_link_valid, has_signing_secret
 
@@ -274,6 +276,9 @@ async def suppression_hit(session: AsyncSession, *, lead_id: str | None, email: 
     keys: list[tuple[SuppressionKind, str]] = []
     if lead_id:
         keys.append((SuppressionKind.LEAD, lead_id))
+        lead = await session.get(BusinessLead, lead_id)
+        if lead is not None:
+            keys.extend((SuppressionKind.LEAD, other.id) for other in await peers(session, lead))
     if email:
         keys.append((SuppressionKind.EMAIL, normalize_value(SuppressionKind.EMAIL, email)))
         domain = email_domain(email)
@@ -290,7 +295,7 @@ async def suppression_hit(session: AsyncSession, *, lead_id: str | None, email: 
 
 
 async def active_sequence_conflict(session: AsyncSession, lead: BusinessLead, address: str, channel: Channel, *,
-                                   live_only: bool) -> Literal["address", "domain"] | None:
+                                   live_only: bool) -> Literal["address", "domain", "business"] | None:
     """"address" when another lead (any campaign) already has a sequence to this exact address, "domain" when
     one exists only to another address at this lead's evidenced business domain (:func:`business_email_domain`),
     else None. In live mode only live messages count: dry-run history is not real contact.
@@ -302,6 +307,19 @@ async def active_sequence_conflict(session: AsyncSession, lead: BusinessLead, ad
                  OutreachMessage.error.like(DELIVERY_UNKNOWN + "%"))))
     if live_only:
         base = base.where(OutreachMessage.dry_run.is_(False))
+    related = await peers(session, lead)
+    if related:
+        if any(other.state == LeadState.CLOSED for other in related):
+            return "business"
+        prior = select(OutreachMessage.id).where(
+            OutreachMessage.lead_id.in_([other.id for other in related]),
+            or_(OutreachMessage.status.in_(sorted(ACTIVE_STATUSES)),
+                and_(OutreachMessage.status == OutreachStatus.FAILED,
+                     OutreachMessage.error.like(DELIVERY_UNKNOWN + "%"))))
+        if live_only:
+            prior = prior.where(OutreachMessage.dry_run.is_(False))
+        if await session.scalar(prior.limit(1)) is not None:
+            return "business"
     if channel != Channel.EMAIL:
         found = await session.scalar(base.where(OutreachMessage.to_address == address).limit(1))
         return "address" if found is not None else None

@@ -1041,10 +1041,17 @@ async def _conversion_activity(session: AsyncSession, window: Window, limit: int
             amount, currency = payload_amount(data), payload_currency(data)
             item_kind = "payment"
             payer = _name(name, "an unmatched customer")
-            detail = money(amount, currency or default_currency())
-            if data.get("livemode") is False:
+            detail = money(amount, currency) if currency else None
+            mode = payment_mode(data)
+            if mode == "test":
                 title = f"Test payment from {payer} (Stripe test mode)"
                 detail = f"{detail}, not real money" if detail else "Not real money"
+            elif mode == "unknown" or (amount is not None and currency is None):
+                title = f"Unverified payment from {payer}"
+                detail = "Missing payment mode or currency; excluded from verified money totals"
+            elif mode == "manual" and amount is None:
+                title = f"Customer recorded manually: {payer}"
+                detail = "No verified payment amount"
             else:
                 title = f"Payment received from {payer}"
         elif ConversionKind(kind) in BILLING_ACTIVITY:
