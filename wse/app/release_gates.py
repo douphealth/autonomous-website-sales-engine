@@ -6,8 +6,8 @@
 * **lead accuracy** — the latest ``audit-score`` (a human-labelled, blinded sample with known-site controls) passed
   its threshold within :data:`CALIBRATION_MAX_AGE`; a model or the engine itself can never supply that evidence;
 * **backups** — with SQLite, a daily backup finished within :data:`BACKUP_MAX_AGE`;
-* **payments** — when Stripe is configured, at least one signed Stripe *test-mode* payment was processed (the
-  Self-test page does this with test keys), proving the webhook secret and checkout binding work end to end;
+* **payments** — when Stripe is configured, a recent, engine-created sandbox checkout for the owner's test
+  business completed through the signed webhook endpoint on this public URL; a simulated payment cannot pass;
 * **sender authentication** — the sending domain (``OPERATOR_REPLY_EMAIL``) publishes SPF and DMARC records.
 
 Each blocker is a plain, secret-free sentence naming the owner action. Nothing here sends, charges or spends.
@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -29,6 +29,7 @@ from .settings import Settings
 CALIBRATION_KEY = "calibration"
 CALIBRATION_MAX_AGE = timedelta(days=90)
 BACKUP_MAX_AGE = timedelta(hours=36)
+STRIPE_PROOF_MAX_AGE = timedelta(days=30)
 
 #: ``name -> TXT strings`` (empty when there are none or the lookup failed).
 TxtLookup = Callable[[str], Awaitable[list[str]]]
@@ -60,7 +61,7 @@ def _parse(raw: Any) -> datetime | None:
         at = datetime.fromisoformat(str(raw))
     except ValueError:
         return None
-    return at.replace(tzinfo=None) if at.tzinfo is not None else at
+    return at.astimezone(UTC).replace(tzinfo=None) if at.tzinfo is not None else at
 
 
 async def calibration_blocker(session: AsyncSession, *, now: datetime) -> str | None:
@@ -72,7 +73,8 @@ async def calibration_blocker(session: AsyncSession, *, now: datetime) -> str | 
     if not value.get("passes"):
         return f"the last lead-accuracy audit did not pass: {value.get('why') or 'see audit-score'}"
     at = _parse(value.get("at"))
-    if at is None or now.replace(tzinfo=None) - at > CALIBRATION_MAX_AGE:
+    current = _parse(now)
+    if at is None or current is None or not timedelta(0) <= current - at <= CALIBRATION_MAX_AGE:
         return f"the last passing lead-accuracy audit is older than {CALIBRATION_MAX_AGE.days} days: audit again"
     return None
 
@@ -91,15 +93,21 @@ async def backup_blocker(session: AsyncSession, settings: Settings, *, now: date
     return None
 
 
-async def stripe_blocker(session: AsyncSession, settings: Settings) -> str | None:
+async def stripe_blocker(session: AsyncSession, settings: Settings, *, now: datetime | None = None) -> str | None:
     if not settings.stripe_secret_key:
-        return None  # no online checkout: the claim page says so, and payment is arranged by hand
+        return None  # no API checkout; payment links/manual collection have separate operational checks
+    current = now or utcnow()
     tested = await session.scalar(select(ConversionEvent.id).where(
         ConversionEvent.kind == ConversionKind.PAYMENT,
-        ConversionEvent.payload["livemode"].as_boolean().is_(False)).limit(1))
+        ConversionEvent.source == "stripe",
+        ConversionEvent.payload["livemode"].as_boolean().is_(False),
+        ConversionEvent.payload["sandbox_checkout_verified"].as_boolean().is_(True),
+        ConversionEvent.payload["verified_checkout_base_url"].as_string() == settings.public_base_url.rstrip("/"),
+        ConversionEvent.created_at >= current - STRIPE_PROOF_MAX_AGE,
+        ConversionEvent.created_at <= current).limit(1))
     if tested is None:
-        return ("no signed Stripe test payment has been processed: run the Self-test page with Stripe test keys "
-                "before taking real payments")
+        return ("no verified Stripe sandbox checkout in the last 30 days: complete an actual test-key checkout "
+                "for the Self-test business and receive its signed webhook on this public URL; simulation is not proof")
     return None
 
 
@@ -146,7 +154,7 @@ async def evidence_blockers(session: AsyncSession, settings: Settings, *, now: d
     """Evidence still missing before live outreach (empty: every gate has its evidence)."""
     now = now or utcnow()
     found = [await calibration_blocker(session, now=now), await backup_blocker(session, settings, now=now),
-             await stripe_blocker(session, settings), await sender_blocker(settings, txt or aiodns_txt)]
+             await stripe_blocker(session, settings, now=now), await sender_blocker(settings, txt or aiodns_txt)]
     return [b for b in found if b]
 
 

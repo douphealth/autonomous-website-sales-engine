@@ -151,3 +151,12 @@ async def test_cli_exports_from_the_database_and_scores(session: AsyncSession, s
     stored = await session.get(SystemState, "calibration", populate_existing=True)  # read by the release gate
     assert stored is not None and stored.value["passes"] is False and len(stored.value["worksheet_sha256"]) == 64
     assert report["warning"].startswith("the labeler found fewer than 80%")  # the control was labelled "no"
+
+
+def test_calibration_rejects_nonfinite_threshold_and_duplicate_lead_identity() -> None:
+    items = _clean_absence(100)
+    rows = [_row(key, "no") for key in items]
+    assert calibration.score(rows, {"items": items}, max_false_absence=float("nan"))["status"] == "rejected"
+    repeated = {**items, "duplicate": dict(next(iter(items.values())))}
+    report = calibration.score(rows + [_row("duplicate", "no")], {"items": repeated})
+    assert report["status"] == "rejected" and "duplicate lead identity" in str(report["errors"])

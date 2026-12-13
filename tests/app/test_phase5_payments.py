@@ -289,3 +289,47 @@ def test_offer_terms_and_expected_charge() -> None:
     assert expected_charge("growth") == (104800, "usd")
     with pytest.raises(ConfigError):
         offer_terms("platinum")
+
+
+@pytest.mark.parametrize("event_type", ["checkout.session.completed", "invoice.paid"])
+@pytest.mark.parametrize("mode", [None, "false", 1])
+async def test_signed_webhook_requires_explicit_boolean_mode(
+        session: AsyncSession, settings: Settings, event_type: str, mode: object) -> None:
+    event: dict[str, Any] = {"id": "evt_invalid_mode", "type": event_type,
+                             "data": {"object": {"id": "obj_fixture", "amount_paid": 49900,
+                                                 "amount_total": 49900, "currency": "usd",
+                                                 "payment_status": "paid", "billing_reason": "subscription_cycle"}}}
+    if mode is not None:
+        event["livemode"] = mode
+    raw = json.dumps(event).encode()
+    with pytest.raises(ValueError, match="explicit boolean livemode"):
+        await handle_stripe_event(session, raw, stripe_signature(raw, STRIPE_SECRET, NOW),
+                                  _with_secret(settings), now=NOW)
+    assert await _count(session, ConversionKind.PAYMENT) == 0
+    assert await _count(session, ConversionKind.RENEWAL) == 0
+
+
+async def test_checkout_terms_are_immutable_at_review(
+        session: AsyncSession, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    from wse.app.outreach import payments
+
+    lead = await seed_lead(session, state=LeadState.PITCHED)
+    s = _with_secret(settings, stripe_secret_key="sk_test_fixture")
+    recorder = Recorder(lambda request: httpx.Response(200, json={
+        "id": "cs_test_immutable", "url": "https://checkout.stripe.com/c/pay/cs_test_immutable"}))
+    await create_checkout(session, lead, s, http=recorder.client())
+    await session.commit()
+    monkeypatch.setattr(payments, "expected_charge", lambda offer: (999999, "eur"))
+    # The original agreed USD terms must remain valid after changing the current offer.
+    body = _event("evt_immutable", "checkout.session.completed", {
+        "id": "cs_test_immutable", "client_reference_id": lead.slug, "payment_status": "paid",
+        "mode": "payment", "amount_total": 49900, "currency": "usd",
+        "metadata": {"offer": "starter", "lead_id": lead.id}}, livemode=False)
+    result = await handle_stripe_event(session, body, stripe_signature(body, STRIPE_SECRET, NOW), s, now=NOW)
+    assert result.status == "test_payment"
+    stored = await session.scalar(select(ConversionEvent).where(
+        ConversionEvent.external_id == "stripe:evt_immutable"))
+    assert stored is not None
+    assert stored.payload["checkout_terms"]["amount_total"] == 49900
+    assert stored.payload["checkout_terms"]["currency"] == "usd"
+    assert not stored.payload.get("sandbox_checkout_verified")

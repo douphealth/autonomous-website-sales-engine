@@ -28,6 +28,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from .. import release_gates
 from ..enrich import normalize_email
 from ..models import (
     BusinessLead,
@@ -827,6 +828,16 @@ async def _send_one(session: AsyncSession, settings: Settings, message_id: str,
                     "pitches")
         report.deferred += 1
         return "skip"
+
+    # Readiness is checked at dispatch, not only when the pitch was approved. Hold (do not discard) an
+    # approved acquisition message if evidence has expired or changed. Transactional welcomes are separate.
+    if live and not welcome:
+        blockers = await release_gates.evidence_blockers(session, settings)
+        if blockers:
+            for blocker in blockers:
+                report.note(blocker)
+            report.deferred += 1
+            return "skip"
 
     # Everything the send needs is read before the claim commits (the caller's session may expire on commit).
     outbound = _outbound(message, settings)

@@ -181,7 +181,11 @@ async def create_checkout(session: AsyncSession, lead: BusinessLead, settings: S
                                   provider="payment_link")
         raise ConfigError("set STRIPE_SECRET_KEY or STRIPE_PAYMENT_LINK to take payments")
     mode = _key_mode(key, settings)
+    if lead.source == SELF_TEST_SOURCE and mode != "test":
+        raise ConfigError("the self-test accepts Stripe test keys only")
     checkout_mode, items = _line_items(offer)
+    amount_total, currency = expected_charge(offer)
+    monthly_cents = int(_offer(offer)[0]["monthly_cents"])
     preview = await latest_preview(session, lead.id)
     params: list[tuple[str, str]] = [
         ("mode", checkout_mode),
@@ -230,7 +234,10 @@ async def create_checkout(session: AsyncSession, lead: BusinessLead, settings: S
                 session.add(ConversionEvent(lead_id=lead.id, campaign_id=lead.campaign_id,
                                             kind=ConversionKind.CHECKOUT_STARTED, source="stripe",
                                             external_id=external_id,
-                                            payload={"offer": offer, "mode": mode, "checkout_mode": checkout_mode}))
+                                            payload={"offer": offer, "mode": mode, "checkout_mode": checkout_mode,
+                                                     "terms_version": 1, "amount_total": amount_total,
+                                                     "currency": currency, "monthly_cents": monthly_cents,
+                                                     "public_base_url": settings.public_base_url.rstrip("/")}))
         except IntegrityError:
             pass
     return CheckoutResult(url=checkout_url, provider="stripe", session_id=session_id, mode=mode)
@@ -245,23 +252,39 @@ def _metadata(obj: dict[str, Any]) -> dict[str, Any]:
     return meta if isinstance(meta, dict) else {}
 
 
-async def _review(session: AsyncSession, obj: dict[str, Any], lead: BusinessLead) -> list[str]:
-    """What about this completed checkout does not match the order the engine offered (empty: all matches). The
-    amount, currency and payment type are checked against the offer the session was created for (``metadata.offer``);
-    a payment link carries no offer, so its charge must equal one of the offers."""
+async def _checkout_record(session: AsyncSession, obj: dict[str, Any],
+                           lead: BusinessLead) -> ConversionEvent | None:
+    session_id = obj.get("id")
+    if not isinstance(session_id, str):
+        return None
+    return await session.scalar(select(ConversionEvent).where(
+        ConversionEvent.lead_id == lead.id, ConversionEvent.kind == ConversionKind.CHECKOUT_STARTED,
+        ConversionEvent.source == "stripe", ConversionEvent.external_id == f"stripe:{session_id}"))
+
+
+def _review(obj: dict[str, Any], checkout: ConversionEvent | None, livemode: bool) -> list[str]:
+    """Compare new checkouts to their persisted terms; old records retain the legacy review path."""
     problems: list[str] = []
     amount, currency = obj.get("amount_total"), str(obj.get("currency") or "").lower()
     offer = _metadata(obj).get("offer")
+    snapshot = checkout.payload if checkout is not None else {}
+    if snapshot.get("terms_version") == 1:
+        if offer != snapshot.get("offer"):
+            problems.append("checkout offer does not match the recorded offer")
+        if (type(amount) is not int or amount != snapshot.get("amount_total")
+                or currency != snapshot.get("currency")):
+            problems.append("checkout amount or currency does not match the recorded terms")
+        if obj.get("mode") != snapshot.get("checkout_mode"):
+            problems.append("checkout type does not match the recorded terms")
+        if snapshot.get("mode") != ("live" if livemode else "test"):
+            problems.append("payment mode does not match the recorded checkout")
+        return problems
     if isinstance(offer, str):
         try:
             expected = [(offer, *expected_charge(offer))]
         except ConfigError:
             return [f"the order names an offer this engine does not sell ({offer[:40]!r})"]
-        session_id = obj.get("id")
-        started = isinstance(session_id, str) and await session.scalar(select(ConversionEvent.id).where(
-            ConversionEvent.lead_id == lead.id, ConversionEvent.kind == ConversionKind.CHECKOUT_STARTED,
-            ConversionEvent.external_id == f"stripe:{session_id}"))
-        if not started:
+        if checkout is None:
             problems.append("this engine did not start that checkout for this business")
     else:
         offers = engine_config.settings()["pricing"]["offers"]
@@ -298,11 +321,11 @@ async def handle_stripe_event(session: AsyncSession, raw_body: bytes | str, sign
         billed = await apply_billing_event(session, event, settings)
         return PaymentResult(status=billed.status, event_id=billed.event_id, lead_id=billed.lead_id,
                              full_refund=billed.full_refund)
-    return await apply_payment_event(session, event, settings)
+    return await apply_payment_event(session, event, settings, authenticated_webhook=True)
 
 
 async def apply_payment_event(session: AsyncSession, event: dict[str, Any], settings: Settings, *,
-                              source: str = "stripe") -> PaymentResult:
+                              source: str = "stripe", authenticated_webhook: bool = False) -> PaymentResult:
     """Apply an authenticated Stripe event (``id``, ``type``, ``livemode``, ``data.object``): record the payment,
     close the lead, queue the welcome email and alert the owner. ``source`` names where the event came from (the
     self-test passes ``"self_test"`` with a test-mode event). Does not commit."""
@@ -323,7 +346,9 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
     mismatch = lead is not None and isinstance(named, str) and named != lead.id
     if mismatch:
         lead = None  # the order names another business than the reference: held for the owner, never applied
-    livemode = bool(event.get("livemode"))
+    livemode = event.get("livemode")
+    if not isinstance(livemode, bool):
+        raise ValueError("Stripe payment event requires an explicit boolean livemode")
     test_payment = not livemode and lead is not None and lead.source != SELF_TEST_SOURCE
     unpaid = event_type == "checkout.session.completed" and obj.get("payment_status") not in (
         "paid", "no_payment_required")
@@ -332,7 +357,9 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
         # kept getting pitches while paying, and nobody heard that its payment failed.
         return await _record_unsettled(session, settings, obj, lead, external_id, event_id, event_type, source,
                                        livemode=livemode, test_payment=test_payment)
-    review = [] if lead is None or test_payment else await _review(session, obj, lead)
+    checkout = await _checkout_record(session, obj, lead) if lead is not None else None
+    checks = _review(obj, checkout, livemode) if lead is not None else []
+    review = [] if test_payment else checks
     earlier = None if lead is None or test_payment else await _earlier_payment(session, lead.id)
     if earlier is not None:
         # Regression: a second completed checkout for a business that had already paid was recorded as an
@@ -350,6 +377,18 @@ async def apply_payment_event(session: AsyncSession, event: dict[str, Any], sett
             payload[key] = value
     if review:
         payload["review"] = review
+    snapshot = checkout.payload if checkout is not None else {}
+    if snapshot.get("terms_version") == 1 and not checks:
+        payload["checkout_terms"] = {key: snapshot[key] for key in
+                                     ("offer", "amount_total", "currency", "monthly_cents", "checkout_mode")}
+        # Only the authenticated HTTP path can attest an engine-created, paid sandbox checkout.
+        # The local self-test calls this function directly and can never create this evidence.
+        if (authenticated_webhook and source == "stripe" and not livemode
+                and lead is not None and lead.source == SELF_TEST_SOURCE
+                and obj.get("payment_status") == "paid"
+                and snapshot.get("public_base_url") == settings.public_base_url.rstrip("/")):
+            payload["sandbox_checkout_verified"] = True
+            payload["verified_checkout_base_url"] = snapshot["public_base_url"]
     # A test payment is kept off the business: any PAYMENT event on a lead stops its pitches and counts it as a
     # customer (orchestrator.STOP_EVENT_KINDS, the welcome email's check, Mark delivered).
     owner = None if lead is None or test_payment else lead
@@ -443,7 +482,7 @@ async def _earlier_payment(session: AsyncSession, lead_id: str) -> Any:
     return await session.scalar(
         select(ConversionEvent.created_at).where(
             ConversionEvent.lead_id == lead_id, ConversionEvent.kind == ConversionKind.PAYMENT,
-            ConversionEvent.payload["livemode"].as_boolean().is_not(False))
+            ConversionEvent.payload["livemode"].as_boolean().is_(True))
         .order_by(ConversionEvent.created_at).limit(1))
 
 
