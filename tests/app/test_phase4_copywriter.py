@@ -35,6 +35,9 @@ from wse.app.previews.copywriter import (
 )
 from wse.app.settings import Settings
 
+#: These call paid providers directly, so they need the spend scope production code always opens.
+pytestmark = pytest.mark.usefixtures("paid_scope")
+
 ANTHROPIC_KEY = "sk-ant-test-0000000000"
 OPENAI_KEY = "sk-openai-test-0000000000"
 Handler = Callable[[httpx.Request], httpx.Response]

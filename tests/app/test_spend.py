@@ -39,8 +39,9 @@ async def _rows(sf: async_sessionmaker[AsyncSession]) -> list[tuple[str, float]]
         return [(r.status, r.amount_usd) for r in (await s.scalars(select(SpendEntry))).all()]
 
 
-async def test_no_scope_records_nothing(session_factory: async_sessionmaker[AsyncSession]) -> None:
-    assert await spend.reserve("serper", "search", 0.5) is None
+async def test_no_scope_refuses_and_records_nothing(session_factory: async_sessionmaker[AsyncSession]) -> None:
+    with pytest.raises(spend.BudgetExceeded):  # fail closed: an unscoped paid call can be neither capped nor recorded
+        await spend.reserve("serper", "search", 0.5)
     assert await _rows(session_factory) == []
 
 
@@ -274,3 +275,14 @@ async def test_ledger_summary_separates_uncertain_costs_and_bounds_utc_window(se
     assert empty["days_with_entries"] == 0 and empty["by_provider"] == []
     with pytest.raises(ValueError):
         await spend.ledger_summary(session, days=366)
+
+
+async def test_paid_call_outside_a_spend_scope_fails_closed(session: AsyncSession) -> None:
+    """Regression: with no spend scope, ``reserve`` returned None, so the call went out uncapped and unrecorded."""
+    with pytest.raises(spend.BudgetExceeded):
+        await spend.reserve("serper", "search", SERPER_COST_USD)
+    assert await spend.reserve("overpass", "discovery", 0.0) is None  # free calls are unaffected
+    async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as client:
+        result = await SerperSearch(FAKE_KEY, client=client, sleep=_no_sleep).search("Example Plumbing Austin")
+    assert result.error == "budget_exhausted" and result.attempts == 1 and result.cost_usd == 0
+    assert await session.scalar(select(func.count()).select_from(SpendEntry)) == 0

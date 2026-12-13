@@ -30,6 +30,9 @@ from wse.app.taxonomy import sources_for
 
 from .test_phase2_support import BBOX, no_sleep, request_for
 
+#: These call paid providers directly, so they need the spend scope production code always opens.
+pytestmark = pytest.mark.usefixtures("paid_scope")
+
 PLUMBER = sources_for("plumber")
 
 

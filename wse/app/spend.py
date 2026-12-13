@@ -136,11 +136,15 @@ async def reserve(provider: str, purpose: str, amount_usd: float, *, now: dateti
                   ) -> Reservation | None:
     """Reserve ``amount_usd`` for one paid call; :class:`BudgetExceeded` when a cap would be passed.
 
-    None when there is no :func:`spend_scope` (nothing recorded) or the call is free.
+    None when the call is free. A paid call with no :func:`spend_scope` is refused (fail closed): it could be
+    neither capped nor recorded. Every caller already falls back to its free path on :class:`BudgetExceeded`.
     """
-    scope = _SCOPE.get()
-    if scope is None or amount_usd <= 0:
+    if amount_usd <= 0:
         return None
+    scope = _SCOPE.get()
+    if scope is None:
+        log.warning("paid %s call refused: no spend scope is open", provider)
+        raise BudgetExceeded(f"{provider}: paid call outside a spend scope (cannot be capped or recorded)")
     caps: list[tuple[float, bool]] = []
     if scope.global_cap_usd is not None:
         caps.append((scope.global_cap_usd, False))

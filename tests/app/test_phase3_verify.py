@@ -29,6 +29,9 @@ from wse.app.verify.net import DnsStatus
 from wse.app.verify.search import SERPER_COST_USD, SerperSearch
 from wse.app.verify.service import LEAD_RETRY_BASE_S, aclose_shared, shared
 
+#: These call paid providers directly, so they need the spend scope production code always opens.
+pytestmark = pytest.mark.usefixtures("paid_scope")
+
 NAME = "Example Plumbing 1"
 PHONE = "(614) 555-0101"
 FIRST_PARTY = business_page(NAME, phone=PHONE, city="Exampleville")
