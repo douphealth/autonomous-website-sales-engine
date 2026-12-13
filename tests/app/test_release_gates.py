@@ -41,6 +41,7 @@ def _live(settings: Settings, *, stripe_secret_key: str | None = None) -> Settin
                    stripe_secret_key=stripe_secret_key)
 
 
+@pytest.mark.sqlite_only  # the backup gate applies to SQLite only (PostgreSQL backups are the host's job)
 async def test_every_gate_blocks_without_evidence(session: AsyncSession, settings: Settings) -> None:
     blockers = await release_gates.evidence_blockers(session, _live(settings), txt=_txt({}))
     assert len(blockers) == 3
@@ -54,6 +55,7 @@ async def test_gates_clear_with_evidence(session: AsyncSession, settings: Settin
     assert await release_gates.evidence_blockers(session, _live(settings), txt=AUTHENTICATED) == []
 
 
+@pytest.mark.sqlite_only
 async def test_failed_or_stale_audits_and_old_backups_block(session: AsyncSession, settings: Settings) -> None:
     await _evidence(session, backup_age=timedelta(hours=40))
     failing = {**PASSING, "threshold": {"passes": False, "why": "needs at least 5 decided known-site controls"}}
@@ -93,3 +95,9 @@ async def test_live_pitching_reports_the_missing_evidence(session: AsyncSession,
     assert any(b.startswith("lead accuracy is not measured") for b in blockers)
     await _evidence(session)
     assert not any("lead accuracy" in b or "backup" in b for b in await current_live_blockers(session, _live(settings)))
+
+
+async def test_backup_gate_is_skipped_for_postgresql(session: AsyncSession, settings: Settings) -> None:
+    """The engine cannot see a database host's backups, so with PostgreSQL the gate does not apply."""
+    postgres = replace(settings, database_url="postgresql+asyncpg://engine@db.invalid/wse")
+    assert await release_gates.backup_blocker(session, postgres, now=utcnow()) is None
