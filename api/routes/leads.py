@@ -13,6 +13,7 @@ from sqlalchemy import select
 from wse.app.models import (
     AppEvent,
     BusinessLead,
+    Campaign,
     ConversionEvent,
     ConversionKind,
     LeadTransition,
@@ -72,6 +73,12 @@ async def lead_detail(lead_id: str, state: StateDep, session: SessionDep) -> dic
     conversions = await session.scalars(select(ConversionEvent).where(ConversionEvent.lead_id == lead.id)
                                         .order_by(ConversionEvent.created_at))
     data_dir = state.extras["data_dir"]
+    same = (await session.execute(
+        select(BusinessLead.id, BusinessLead.campaign_id, Campaign.name, BusinessLead.state, BusinessLead.reason_code,
+               BusinessLead.state_changed_at)
+        .join(Campaign, Campaign.id == BusinessLead.campaign_id)
+        .where(BusinessLead.business_id == lead.business_id, BusinessLead.id != lead.id)
+        .order_by(BusinessLead.created_at, BusinessLead.id))).all() if lead.business_id else []
     return {
         "lead": lead_detail_out(lead, url),
         "absence_check": absence_check(lead, evidence),
@@ -91,6 +98,8 @@ async def lead_detail(lead_id: str, state: StateDep, session: SessionDep) -> dic
         "messages": [message_out(m, lead.name) for m in messages],
         "conversions": [{"kind": str(c.kind), "intent": c.intent, "source": c.source, "created_at": c.created_at,
                          "text": _said(c)} for c in conversions],
+        "same_business": [{"lead_id": i, "campaign_id": c, "campaign_name": n, "state": str(s), "reason_code": r,
+                           "state_changed_at": at} for i, c, n, s, r, at in same],
     }
 
 

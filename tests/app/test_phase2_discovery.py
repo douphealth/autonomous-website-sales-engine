@@ -18,7 +18,7 @@ from wse.app.discovery.base import INACTIVE, PERMANENTLY_CLOSED, RawBusiness, So
 from wse.app.discovery.osm import parse_response
 from wse.app.discovery.run import default_adapters, make_slug
 from wse.app.geocoding import MinIntervalLimiter, RegionTooLarge
-from wse.app.models import BusinessLead, Campaign, LeadTransition, WebsiteStatus
+from wse.app.models import BusinessLead, Campaign, CampaignStatus, LeadTransition, WebsiteStatus
 from wse.app.previews import facts_from_lead, render_preview
 from wse.app.settings import Settings
 from wse.app.states import LeadState, ReasonCode, transition
@@ -366,13 +366,21 @@ async def test_existing_bbox_skips_geocoding_and_large_boxes_are_refused(
     campaign = await new_campaign(session, min_lon=-83.1, min_lat=39.9, max_lon=-82.9, max_lat=40.1)
     report = await run_discovery(session, campaign, settings, adapters=adapters())
     assert not report.geocoded and report.bbox == (-83.1, 39.9, -82.9, 40.1)
+    assert sum(report.disqualified.values()) == 4  # closed, inactive, two chains
 
     huge = await new_campaign(session, min_lon=-100.0, min_lat=30.0, max_lon=-90.0, max_lat=40.0)
     with pytest.raises(RegionTooLarge):
         await run_discovery(session, huge, settings, adapters=adapters())
     huge.limits = {"allow_large_region": True}
     await session.commit()
-    assert (await run_discovery(session, huge, settings, adapters=adapters())).inserted == 7
+    # The first campaign still holds the same 7 businesses (business registry): they are not taken on twice.
+    held = await run_discovery(session, huge, settings, adapters=adapters())
+    assert (held.inserted, held.registry_known) == (0, 7)
+    campaign.status = CampaignStatus.CANCELLED  # its unworked leads are free to be taken on again...
+    await session.commit()
+    freed = await run_discovery(session, huge, settings, adapters=adapters())
+    # ...but its recent verdicts (closed, inactive, chain) still stand for REUSE_DAYS: no second check.
+    assert (freed.inserted, freed.registry_known) == (3, 4)
 
 
 async def test_source_failures_and_selection(session: AsyncSession, settings: Settings) -> None:

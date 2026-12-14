@@ -744,7 +744,8 @@ async def test_lead_detail_and_rebuild(api: Api) -> None:
                                     source="reply_webhook", intent="QUESTIONS", payload={"text": "hidden"}))
         await session.commit()
     detail = (await api.client.get(f"/api/leads/{lead.id}")).json()
-    assert set(detail) == {"lead", "absence_check", "transitions", "evidence", "previews", "messages", "conversions"}
+    assert set(detail) == {"lead", "absence_check", "transitions", "evidence", "previews", "messages", "conversions",
+                           "same_business"}
     assert set(detail["lead"]) == LEAD_KEYS | {"street", "country", "lat", "lon", "socials", "operating_status",
                                                "sources", "website_audit"}
     assert detail["lead"]["socials"] == ["https://www.facebook.com/exampleplumbing1"]

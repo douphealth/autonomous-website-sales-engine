@@ -163,6 +163,7 @@ export class LeadDialog {
       this.evidenceSection(Array.isArray(data.evidence) ? data.evidence : []));
     const side = h('div', { class: 'ld-side' },
       this.previewSection(lead, previews),
+      this.sameBusinessSection(Array.isArray(data.same_business) ? data.same_business : []),
       this.messagesSection(Array.isArray(data.messages) ? data.messages : []),
       this.conversionsSection(Array.isArray(data.conversions) ? data.conversions : [], lead));
     clear(byId('ld-body')).append(h('div', { class: 'ld-grid' }, main, side));
@@ -300,6 +301,17 @@ export class LeadDialog {
     show(initial);
     requestAnimationFrame(fit);
     return section('Preview', controls, stage, details);
+  }
+
+  /** The same business found by other campaigns (business registry): an opt-out or contact there covers this lead. */
+  sameBusinessSection(others) {
+    if (!others.length) return null;
+    return section('Same business in other campaigns',
+      h('p', { class: 'muted', text: 'An opt-out or a message there also covers this lead.' }),
+      h('ul', { class: 'mini-log' }, others.filter((o) => o && o.lead_id).map((o) => h('li', { class: 'mini-log__item' },
+        h('button', { class: 'linklike', type: 'button', onclick: () => this.open(o.lead_id, { onClose: this.onClose }) },
+          o.campaign_name || 'Another campaign'), ' ', pill(o.state),
+        o.reason_code ? h('span', { class: 'muted', title: o.reason_code, text: ` ${humanize(o.reason_code)}` }) : null))));
   }
 
   timelineSection(transitions) {

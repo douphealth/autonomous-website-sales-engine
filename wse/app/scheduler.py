@@ -53,6 +53,7 @@ from .outreach.templates import VARIANT_WELCOME
 from .pipeline import campaign_job_id, campaign_settings, enqueue_campaign, lease_expired
 from .previews.cloudflare import unpublish_removed
 from .queue import JobContext, JobQueue, job
+from .registry import link_unlinked
 from .settings import Settings
 from .settings_store import effective_settings
 from .spend import sweep_stale_reservations
@@ -81,6 +82,7 @@ class TickReport:
     pruned: int = 0
     stale_reservations: int = 0
     unpublished: int = 0
+    linked: int = 0
     errors: int = 0
 
 
@@ -92,6 +94,13 @@ async def run_tick(settings: Settings, session_factory: async_sessionmaker[Async
     report = TickReport()
     settings = await effective_settings(session_factory, settings, data_dir=data_dir)
     problems: list[str] = []
+    try:  # before sending: the cross-campaign opt-out and contact checks need every lead linked to its business
+        async with session_factory() as session:
+            report.linked = await link_unlinked(session)
+    except Exception as exc:
+        report.errors += 1
+        problems.append(f"linking leads to the business registry failed ({type(exc).__name__})")
+        log.error("scheduler: linking leads to the business registry failed (%s)", type(exc).__name__)
     try:
         async with session_factory() as session:
             active = list((await session.execute(select(Campaign.id, Campaign.limits).where(
