@@ -121,6 +121,17 @@ class MessagePage(BaseModel):
     items: list[MessageOut]
 
 
+class SameBusinessOut(BaseModel):
+    """Another campaign's lead of the same real-world business (:mod:`wse.app.registry`)."""
+
+    lead_id: str
+    campaign_id: str
+    campaign_name: str | None
+    state: str
+    reason_code: str | None
+    state_changed_at: datetime | None
+
+
 class LeadDetail(BaseModel):
     lead: LeadDetailLead
     #: How the "no website" verdict was reached: ``web_search`` (a completed search found none, every probe a definitive
@@ -132,6 +143,8 @@ class LeadDetail(BaseModel):
     previews: list[PreviewOut]
     messages: list[MessageOut]
     conversions: list[ConversionOut]
+    #: The same business's leads in other campaigns, oldest first (an opt-out or contact there covers this lead).
+    same_business: list[SameBusinessOut] = []
 
 
 class QueuedOut(BaseModel):

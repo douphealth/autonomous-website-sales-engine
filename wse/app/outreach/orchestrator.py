@@ -211,8 +211,9 @@ async def _first_touch(session: AsyncSession, lead: BusinessLead, chosen: Channe
                                   "another lead has a sequence to this business domain; held for review")
     if conflict is not None:
         await transition(session, lead, LeadState.DISQUALIFIED, ReasonCode.DUPLICATE,
-                         detail={"duplicate_sequence": True, "channel": chosen.value})
-        raise OutreachNotEligible("duplicate_sequence", "another lead already has a sequence to this address")
+                         detail={"duplicate_sequence": True, "channel": chosen.value, "match": conflict})
+        raise OutreachNotEligible("duplicate_sequence", "another campaign already contacted this business"
+                                  if conflict == "business" else "another lead already has a sequence to this address")
     preview = await latest_preview(session, lead.id)
     if preview is None:
         raise OutreachNotEligible("no_preview", "no QA-passed preview for this lead")
@@ -808,7 +809,7 @@ async def _send_one(session: AsyncSession, settings: Settings, message_id: str,
             problems.append(outside)
         if message.touch == 1 and not welcome and await guards.active_sequence_conflict(
                 session, lead, message.to_address, channel, live_only=True):
-            problems.append("another live sequence exists for this address or business domain")
+            problems.append("another live sequence exists for this business, address or business domain")
     if problems:
         if await _cas(session, message.id, status=OutreachStatus.BLOCKED, error="; ".join(problems)[:2000]):
             report.blocked += 1

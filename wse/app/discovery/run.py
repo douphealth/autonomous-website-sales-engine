@@ -71,7 +71,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from wse.text import tokens
 
-from .. import liveness
+from .. import liveness, registry
 from ..geocoding import (
     DEFAULT_MAX_AREA_SQ_DEG,
     DEFAULT_POSTCODE_RADIUS_KM,
@@ -161,6 +161,9 @@ class DiscoveryReport:
     capped: int = 0
     #: Businesses skipped because an earlier campaign already handled them (``skip_known`` runs only).
     known: int = 0
+    #: Businesses not added because another campaign holds them in the business registry
+    #: (:func:`wse.app.registry.blocking_keys`: being worked on, contacted, opted out, or recently ruled out).
+    registry_known: int = 0
     #: Businesses not stored, by cause (``transient_only``: known only to a source whose content may not be stored).
     not_stored: Counter[str] = field(default_factory=Counter)
     #: Leads moved to DISQUALIFIED in this run, by reason (liveness, HAS_WEBSITE, DUPLICATE).
@@ -624,6 +627,10 @@ async def run_discovery(
     live_count = sum(1 for lead in existing if lead.state != LeadState.DISQUALIFIED)
     known = (await known_business_keys(session, campaign_id, profession.profession, bbox)
              if skip_known else set())
+    while await registry.link_unlinked(session):  # leads stored before the registry (or by a crashed run)
+        pass
+    held = await registry.blocking_keys(session, (k for m in merged for k in (m.dedupe_key, *m.keys)),
+                                        campaign_id, now=now)
 
     plans: list[_Plan] = []
     duplicates: list[tuple[BusinessLead, BusinessLead]] = []
@@ -634,6 +641,9 @@ async def run_discovery(
         found = index.matches(keys)
         if not found and known and any(key in known for key in keys):
             report.known += 1
+            continue
+        if not found and held and any(key in held for key in keys):
+            report.registry_known += 1
             continue
         if found:
             lead = _survivor(found)
@@ -675,6 +685,7 @@ async def run_discovery(
                                    detail={"sources": sorted((lead.provenance or {}).get("sources") or {})},
                                    at=now))
     await session.flush()
+    await registry.link_leads(session, list({id(p.lead): p.lead for p in plans}.values()))
 
     for other, survivor in duplicates:
         target = index.resolve(survivor)

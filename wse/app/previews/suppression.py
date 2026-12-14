@@ -3,7 +3,8 @@
 Outreach suppresses an opted-out contact on several keys at once (the lead id, the email, the
 email's domain, the phone; see ``wse.app.outreach.guards.suppress_contact``), and an operator can add
 any of them by hand. The same business found again in another campaign gets a new lead id, so the
-lead-id key alone is not enough: a preview must not be built or published when *any* key matches.
+lead-id key alone is not enough: a preview must not be built or published when *any* key matches, or when
+another lead of the same business (:mod:`wse.app.registry`) carries a lead-id suppression.
 
 Keys use the legacy engine's normalization (:func:`wse.sales.compliance.normalize`: lower-cased email,
 10-digit NANP phone, bare lower-case domain), the same rule outreach writes suppressions with. On top
@@ -22,6 +23,7 @@ from wse.sales.compliance import normalize
 from wse.text import email_domain, host_of, is_directory, is_social, registrable
 
 from ..models import Suppression, SuppressionKind
+from ..registry import siblings_by_lead
 
 Key = tuple[SuppressionKind, str]
 #: Values per IN (...) query (well under SQLite's bound-parameter limit).
@@ -66,13 +68,26 @@ async def matching_keys(session: AsyncSession, keys: Iterable[Key]) -> set[Key]:
     return found & wanted
 
 
+async def with_siblings(session: AsyncSession, keys: dict[str, frozenset[Key]]) -> dict[str, frozenset[Key]]:
+    """``keys`` (per lead id) plus a LEAD key for every other lead of the same business
+    (:func:`wse.app.registry.siblings_by_lead`): an opt-out recorded on the business in another campaign."""
+    siblings = await siblings_by_lead(session, keys)
+    return {lead_id: lead_keys_ | {(SuppressionKind.LEAD, other) for other in siblings.get(lead_id, ())}
+            for lead_id, lead_keys_ in keys.items()}
+
+
 async def suppression_kind(session: AsyncSession, lead: Any) -> SuppressionKind | None:
-    """The kind of the first suppression covering ``lead`` (lead, email, domain, phone order), else None."""
-    hits = await matching_keys(session, keys_for_lead(lead))
+    """The kind of the first suppression covering ``lead`` or, by lead id, another lead of its business
+    (lead, email, domain, phone order), else None."""
+    keys = keys_for_lead(lead)
+    lead_id = getattr(lead, "id", None)
+    if lead_id:
+        keys = (await with_siblings(session, {lead_id: keys}))[lead_id]
+    hits = await matching_keys(session, keys)
     for kind in (SuppressionKind.LEAD, SuppressionKind.EMAIL, SuppressionKind.DOMAIN, SuppressionKind.PHONE):
         if any(k == kind for k, _value in hits):
             return kind
     return None
 
 
-__all__ = ["Key", "keys_for_lead", "lead_keys", "matching_keys", "suppression_kind"]
+__all__ = ["Key", "keys_for_lead", "lead_keys", "matching_keys", "suppression_kind", "with_siblings"]

@@ -265,6 +265,8 @@ class BusinessLead(Base):
     commercial_score: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = _created_at()
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow, onupdate=utcnow)
+    #: The real-world business across campaigns (:mod:`wse.app.registry`); None until it is linked.
+    business_id: Mapped[str | None] = mapped_column(ForeignKey("businesses.id", ondelete="SET NULL"), index=True)
 
     campaign: Mapped[Campaign] = relationship(back_populates="leads")
     transitions: Mapped[list[LeadTransition]] = relationship(
@@ -548,10 +550,34 @@ class Order(Base):
     updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow, onupdate=utcnow)
 
 
+class Business(Base):
+    """One real-world business across every campaign (:mod:`wse.app.registry`). Leads point at it."""
+
+    __tablename__ = "businesses"
+
+    id: Mapped[str] = _id_column()
+    name: Mapped[str] = mapped_column(String(300), nullable=False)
+    city: Mapped[str | None] = mapped_column(String(200))
+    created_at: Mapped[datetime] = _created_at()
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class BusinessKey(Base):
+    """An identity key (a lead's dedupe key or a ``src:<source>:<id>`` key) and the one business it belongs to.
+    The key is the primary key, so two campaigns can never register the same key to different businesses."""
+
+    __tablename__ = "business_keys"
+
+    key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    business_id: Mapped[str] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False,
+                                             index=True)
+    created_at: Mapped[datetime] = _created_at()
+
+
 __all__ = [
-    "AppEvent", "AppSetting", "AutopilotRun", "Base", "BusinessLead", "Campaign", "CampaignStatus", "Channel",
-    "ConversionEvent", "ConversionKind", "Device", "GeocodeCache", "LeadState", "LeadTransition",
-    "NAMING_CONVENTION", "Order", "OutreachMessage", "OutreachStatus", "PairingCode", "PreviewSite", "SpendEntry",
-    "StrEnumType", "Suppression", "SuppressionKind", "SystemState", "UTCDateTime", "VerificationEvidence",
-    "WebsiteStatus", "new_id", "utcnow",
+    "AppEvent", "AppSetting", "AutopilotRun", "Base", "Business", "BusinessKey", "BusinessLead", "Campaign",
+    "CampaignStatus", "Channel", "ConversionEvent", "ConversionKind", "Device", "GeocodeCache", "LeadState",
+    "LeadTransition", "NAMING_CONVENTION", "Order", "OutreachMessage", "OutreachStatus", "PairingCode", "PreviewSite",
+    "SpendEntry", "StrEnumType", "Suppression", "SuppressionKind", "SystemState", "UTCDateTime",
+    "VerificationEvidence", "WebsiteStatus", "new_id", "utcnow",
 ]

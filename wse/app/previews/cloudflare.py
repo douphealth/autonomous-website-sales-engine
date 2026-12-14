@@ -74,7 +74,7 @@ from ..settings import Settings
 from ..states import LeadState
 from ..verify.net import FetchResult, SafeHttpClient
 from .qa import page_urls
-from .suppression import lead_keys, matching_keys
+from .suppression import lead_keys, matching_keys, with_siblings
 
 API_BASE = "https://api.cloudflare.com/client/v4"
 WORKER_PATH = config.ROOT / "cf-worker" / "worker.js"
@@ -147,8 +147,9 @@ async def _load(session: AsyncSession, slugs: Sequence[str]) -> tuple[list[Previ
     if slugs:
         stmt = stmt.where(PreviewSite.slug.in_(list(slugs)))
     rows = (await session.execute(stmt)).all()
-    keys = {row[0].lead_id: lead_keys(lead_id=row[0].lead_id, email=row[1], phone=row[2], website=row[3])
-            for row in rows}
+    keys = await with_siblings(session, {row[0].lead_id: lead_keys(lead_id=row[0].lead_id, email=row[1],
+                                                                    phone=row[2], website=row[3])
+                                         for row in rows})
     hits = await matching_keys(session, frozenset().union(*keys.values())) if keys else set()
     exports: list[PreviewExport] = []
     suppressed = 0

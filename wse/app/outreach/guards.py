@@ -35,6 +35,7 @@ from ..models import (
     WebsiteStatus,
     utcnow,
 )
+from ..registry import sibling_lead_ids
 from ..settings import Settings
 from ..verify.candidates import state_code
 from .tokens import body_link_valid, has_signing_secret
@@ -268,12 +269,17 @@ async def suppress_contact(session: AsyncSession, *, lead: BusinessLead | None, 
 
 
 async def suppression_hit(session: AsyncSession, *, lead_id: str | None, email: str | None = None,
-                          phone: str | None = None) -> SuppressionKind | None:
+                          phone: str | None = None, siblings: bool = True) -> SuppressionKind | None:
     """The most specific suppression kind matching this lead or contact (LEAD, EMAIL, PHONE, then DOMAIN),
-    else None. Callers treat a DOMAIN-only match as "hold for review", never as a terminal disqualification."""
+    else None. Callers treat a DOMAIN-only match as "hold for review", never as a terminal disqualification.
+
+    With ``siblings`` (the default), a LEAD suppression on any other lead of the same business
+    (:func:`wse.app.registry.sibling_lead_ids`: the business found again by another campaign) counts as LEAD."""
     keys: list[tuple[SuppressionKind, str]] = []
     if lead_id:
         keys.append((SuppressionKind.LEAD, lead_id))
+        if siblings:
+            keys.extend((SuppressionKind.LEAD, other) for other in await sibling_lead_ids(session, lead_id))
     if email:
         keys.append((SuppressionKind.EMAIL, normalize_value(SuppressionKind.EMAIL, email)))
         domain = email_domain(email)
@@ -290,16 +296,25 @@ async def suppression_hit(session: AsyncSession, *, lead_id: str | None, email: 
 
 
 async def active_sequence_conflict(session: AsyncSession, lead: BusinessLead, address: str, channel: Channel, *,
-                                   live_only: bool) -> Literal["address", "domain"] | None:
-    """"address" when another lead (any campaign) already has a sequence to this exact address, "domain" when
-    one exists only to another address at this lead's evidenced business domain (:func:`business_email_domain`),
-    else None. In live mode only live messages count: dry-run history is not real contact.
+                                   live_only: bool) -> Literal["address", "domain", "business"] | None:
+    """"address" when another lead (any campaign) already has a sequence to this exact address, "business" when
+    another lead of the same business (:func:`wse.app.registry.sibling_lead_ids`) has one on any channel and
+    address, "domain" when one exists only to another address at this lead's evidenced business domain
+    (:func:`business_email_domain`), else None. In live mode only live messages count: dry-run history is not
+    real contact.
     """
+    contact = or_(OutreachMessage.status.in_(sorted(ACTIVE_STATUSES)),
+                  and_(OutreachMessage.status == OutreachStatus.FAILED,
+                       OutreachMessage.error.like(DELIVERY_UNKNOWN + "%")))
+    others = await sibling_lead_ids(session, lead.id)
+    if others:
+        same_business = select(OutreachMessage.id).where(OutreachMessage.lead_id.in_(others), contact)
+        if live_only:
+            same_business = same_business.where(OutreachMessage.dry_run.is_(False))
+        if await session.scalar(same_business.limit(1)) is not None:
+            return "business"
     base = select(OutreachMessage.id).where(
-        OutreachMessage.lead_id != lead.id, OutreachMessage.channel == channel,
-        or_(OutreachMessage.status.in_(sorted(ACTIVE_STATUSES)),
-            and_(OutreachMessage.status == OutreachStatus.FAILED,
-                 OutreachMessage.error.like(DELIVERY_UNKNOWN + "%"))))
+        OutreachMessage.lead_id != lead.id, OutreachMessage.channel == channel, contact)
     if live_only:
         base = base.where(OutreachMessage.dry_run.is_(False))
     if channel != Channel.EMAIL:

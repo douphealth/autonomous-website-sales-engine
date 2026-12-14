@@ -88,7 +88,8 @@ async def queue_welcome(session: AsyncSession, lead: BusinessLead, settings: Set
     address: str | None = None
     for candidate in dict.fromkeys(filter(None, (normalize_email(lead.email or ""),
                                                   normalize_email(customer_email or "")))):
-        hit = await guards.suppression_hit(session, lead_id=lead.id, email=candidate)
+        # A paying customer's own welcome: an opt-out from an earlier campaign's pitch does not cancel it.
+        hit = await guards.suppression_hit(session, lead_id=lead.id, email=candidate, siblings=False)
         if hit == SuppressionKind.LEAD:
             return None  # the business asked not to be contacted at all
         if hit is None or hit == SuppressionKind.DOMAIN:
