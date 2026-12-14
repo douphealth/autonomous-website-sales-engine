@@ -354,7 +354,9 @@ async def test_init_models_creates_every_table(engine: AsyncEngine) -> None:
                      # Phase 7: dashboard settings, state documents, the app's event log and autopilot runs
                      "app_settings", "system_state", "app_events", "autopilot_runs",
                      # Phase 8: paired devices and their one-time pairing codes
-                     "devices", "pairing_codes", "spend_ledger", "orders"}
+                     "devices", "pairing_codes", "spend_ledger", "orders",
+                     # the cross-campaign business registry
+                     "businesses", "business_keys"}
 
 
 async def test_models_round_trip(session_factory: async_sessionmaker[AsyncSession]) -> None:
