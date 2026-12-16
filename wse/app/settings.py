@@ -141,6 +141,8 @@ class Settings:
     stripe_secret_key: str | None = _secret()
     stripe_webhook_secret: str | None = _secret()
     stripe_payment_link: str | None = None
+    #: The one offer the claim page quotes and checkout sells (a key of wse.config pricing.offers).
+    offer: str = "care"
     cal_booking_url: str | None = None
     cloudflare_api_token: str | None = _secret()
     cloudflare_account_id: str | None = None
@@ -232,6 +234,7 @@ class Settings:
             stripe_secret_key=r.opt("STRIPE_SECRET_KEY"),
             stripe_webhook_secret=r.opt("STRIPE_WEBHOOK_SECRET"),
             stripe_payment_link=r.opt("STRIPE_PAYMENT_LINK"),
+            offer=_offer_name(r.opt("OFFER")),
             cal_booking_url=r.opt("CAL_BOOKING_URL"),
             cloudflare_api_token=r.opt("CLOUDFLARE_API_TOKEN"),
             cloudflare_account_id=r.opt("CLOUDFLARE_ACCOUNT_ID"),
@@ -404,6 +407,15 @@ def _unescape_double_quoted(value: str) -> str:
         out.append(ch)
         i += 1
     return "".join(out)
+
+
+def _offer_name(raw: str | None) -> str:
+    """OFFER, checked against the offers in wse.config at startup so a typo never reaches the claim page."""
+    name = (raw or "care").strip().lower()
+    offers = config.settings()["pricing"]["offers"]
+    if name not in offers:
+        raise ValueError(f"OFFER must be one of {', '.join(sorted(offers))}, got {raw!r}")
+    return name
 
 
 class _Reader:

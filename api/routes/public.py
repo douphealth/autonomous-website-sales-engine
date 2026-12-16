@@ -3,25 +3,27 @@ from __future__ import annotations
 
 import logging
 import mimetypes
+from collections.abc import Mapping
 from datetime import UTC, timedelta
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from wse.app import offers
 from wse.app.models import BusinessLead, ConversionEvent, ConversionKind, PreviewSite, utcnow
 from wse.app.outreach.errors import ChannelError, ConfigError
 from wse.app.outreach.inbound import remove_preview, unsubscribe
 from wse.app.outreach.payments import (
-    DEFAULT_OFFER,
     client_reference,
     create_checkout,
     offer_terms,
     payment_link_url,
 )
 from wse.app.outreach.tokens import verify_unsubscribe_token
+from wse.app.outreach.views import record_view
 from wse.app.previews.cloudflare import PREVIEW_TTL_DAYS, has_unofficial_label
 from wse.app.previews.suppression import suppression_kind
 from wse.app.settings import Settings
@@ -75,7 +77,8 @@ def preview_expired(preview: PreviewSite, lead: BusinessLead) -> bool:
     return utcnow() - built > timedelta(days=PREVIEW_TTL_DAYS)
 
 
-async def _serve_preview(state: Any, session: Any, slug: str, path: str) -> Response:
+async def _serve_preview(state: Any, session: Any, slug: str, path: str, *,
+                         visitor: Mapping[str, str] | None = None) -> Response:
     lead = await session.scalar(select(BusinessLead).where(BusinessLead.slug == slug))
     if lead is None or lead.state == LeadState.DISQUALIFIED:
         return pages.not_found()
@@ -95,6 +98,13 @@ async def _serve_preview(state: Any, session: Any, slug: str, path: str) -> Resp
     content = (preview.files or {}).get(name)
     if not isinstance(content, str):
         return pages.not_found()
+    if visitor is not None and name == "index.html":
+        try:
+            if await record_view(session, lead, visitor):
+                await session.commit()
+        except Exception:  # noqa: BLE001 - counting a view must never stop the page from being served
+            log.warning("could not record a preview view", exc_info=True)
+            await session.rollback()
     media_type = mimetypes.guess_type(name)[0] or "text/plain"
     if media_type.startswith("text/") or media_type in ("application/javascript", "application/json"):
         media_type += "; charset=utf-8"
@@ -102,14 +112,15 @@ async def _serve_preview(state: Any, session: Any, slug: str, path: str) -> Resp
 
 
 @router.get("/preview/{slug}")
-async def preview(slug: str, state: StateDep, session: SessionDep) -> Response:
-    """The latest QA-passed preview of a lead (404 page otherwise)."""
-    return await _serve_preview(state, session, slug, "")
+async def preview(slug: str, request: Request, state: StateDep, session: SessionDep) -> Response:
+    """The latest QA-passed preview of a lead (404 page otherwise). Opening the page counts a view of a pitched
+    business (wse.app.outreach.views): the "call now" signal."""
+    return await _serve_preview(state, session, slug, "", visitor=request.headers)
 
 
 @router.get("/preview/{slug}/{path:path}")
-async def preview_file(slug: str, path: str, state: StateDep, session: SessionDep) -> Response:
-    return await _serve_preview(state, session, slug, path)
+async def preview_file(slug: str, path: str, request: Request, state: StateDep, session: SessionDep) -> Response:
+    return await _serve_preview(state, session, slug, path, visitor=request.headers)
 
 
 async def _record_claim(session: Any, lead: BusinessLead, target: str) -> None:
@@ -150,12 +161,14 @@ async def claim_page(slug: str, state: StateDep, session: SessionDep) -> Respons
     if kind is None:
         return pages.claim_unavailable(state.settings.operator_reply_email)
     terms = None
-    if kind == "stripe":
+    if kind in ("stripe", "payment_link"):  # a Payment Link must charge the OFFER price (checked on payment)
         try:
-            terms = offer_terms(DEFAULT_OFFER)
+            terms = offer_terms(state.settings.offer)
         except ConfigError:
-            kind = "payment_link" if state.settings.stripe_payment_link else "booking"
-    return pages.claim_confirm(lead.name, kind, terms)
+            if kind == "stripe":
+                kind = "payment_link" if state.settings.stripe_payment_link else "booking"
+    includes = offers.includes(state.settings.offer) if terms is not None else ""
+    return pages.claim_confirm(lead.name, kind, terms, includes)
 
 
 @router.post("/claim/{slug}")
@@ -172,7 +185,7 @@ async def claim(slug: str, state: StateDep, session: SessionDep) -> Response:
     kind = "none"
     if settings.stripe_secret_key:
         try:
-            result = await create_checkout(session, lead, settings, offer=DEFAULT_OFFER, http=state.http)
+            result = await create_checkout(session, lead, settings, offer=state.settings.offer, http=state.http)
             target, kind = result.url, "stripe"
         except (ConfigError, ChannelError) as exc:
             log.warning("claim: checkout session unavailable (%s)", type(exc).__name__)

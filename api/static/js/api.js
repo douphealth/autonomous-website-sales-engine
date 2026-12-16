@@ -31,6 +31,7 @@ export const ROUTES = Object.freeze({
   orderPackage: 'GET /api/leads/{id}/order/package',
   replyOutcome: 'POST /api/leads/{id}/reply-outcome',
   optOut: 'POST /api/leads/{id}/opt-out',
+  ownerTime: 'POST /api/leads/{id}/time',
   allLeads: 'GET /api/leads',
   allMessages: 'GET /api/messages',
   overview: 'GET /api/overview',
@@ -365,6 +366,7 @@ export class ApiClient {
 
   /** An unsubscribe request received by hand: the business is never contacted again. */
   optOut(id, note) { return this.request('optOut', { id, body: note ? { note } : {} }); }
+  ownerTime(id, minutes) { return this.request('ownerTime', { id, body: { minutes } }); }
 
   /** Leads across all campaigns: {state, q, profession, campaign_id, sort, limit, offset}. */
   allLeads(query, signal) { return this.request('allLeads', { query, signal }); }

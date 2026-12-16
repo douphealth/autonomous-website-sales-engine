@@ -152,9 +152,12 @@ DEFAULT_SETTINGS = {
     "pricing": {
         "currency": "usd",
         "offers": {
-            "starter": {"setup_cents": 49900, "monthly_cents": 0, "label": "Launch site"},
-            "growth": {"setup_cents": 99900, "monthly_cents": 4900, "label": "Site + hosting & updates"},
-            "care": {"setup_cents": 0, "monthly_cents": 9900, "label": "Managed site, no setup fee"},
+            "starter": {"setup_cents": 49900, "monthly_cents": 0, "label": "Launch site",
+                        "includes": "the finished site, yours to keep"},
+            "growth": {"setup_cents": 99900, "monthly_cents": 4900, "label": "Site + hosting & updates",
+                       "includes": "hosting and updates; cancel the monthly part any time"},
+            "care": {"setup_cents": 0, "monthly_cents": 9900, "label": "Managed site, no setup fee",
+                     "includes": "hosting and small changes whenever you need them; cancel any time"},
         },
         "experiment": {"name": "offer_v1", "arms": ["starter", "growth", "care"]},
     },

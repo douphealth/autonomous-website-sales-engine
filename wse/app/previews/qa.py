@@ -73,8 +73,9 @@ def contrast_pairs(palette: Palette) -> list[tuple[str, str, str]]:
 
 
 def run_qa(files: dict[str, str], facts: PreviewFacts, *, palette: Palette, claim_url: str,
-           canonical: str, maker: str = "") -> dict[str, Any]:
-    """``maker``: the operator named on the preview's notice, which is our name, never a claim about the business."""
+           canonical: str, maker: str = "", offer: str = "") -> dict[str, Any]:
+    """``maker``: the operator named on the preview's notice, which is our name, never a claim about the business.
+    ``offer``: our price on the claim bar, likewise ours (any other price on the page is still refused)."""
     errors: list[str] = []
     warnings: list[str] = []
     for label, fg, bg in contrast_pairs(palette):
@@ -87,7 +88,7 @@ def run_qa(files: dict[str, str], facts: PreviewFacts, *, palette: Palette, clai
         return _report(errors, warnings)
     errors += _structure(html)
     errors += _external_requests(html, facts, claim_url)
-    errors += _claims(html, facts, maker)
+    errors += _claims(html, facts, maker, offer)
     nap_errors, nap_warnings = _nap(html, facts, canonical)
     errors += nap_errors
     warnings += nap_warnings
@@ -183,9 +184,9 @@ def _external_requests(html: str, facts: PreviewFacts, claim_url: str) -> list[s
     return errors
 
 
-def _claims(html: str, facts: PreviewFacts, maker: str = "") -> list[str]:
+def _claims(html: str, facts: PreviewFacts, maker: str = "", offer: str = "") -> list[str]:
     text = str(parse(html).text)
-    allowed = [s.name for s in service_catalog(facts.profession)] + ([maker] if maker else [])
+    allowed = [s.name for s in service_catalog(facts.profession)] + [x for x in (maker, offer) if x]
     return [f"unsupported {problem}" for problem in scan_text(text, facts, allowed)]
 
 

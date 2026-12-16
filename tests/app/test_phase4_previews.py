@@ -69,7 +69,8 @@ def qa_for(lead_or_facts: BusinessLead | PreviewFacts, settings: Settings, files
     facts = lead_or_facts if isinstance(lead_or_facts, PreviewFacts) else facts_from_lead(lead_or_facts)
     claim = claim_url_for(facts.slug, settings, claim_url)
     return run_qa(files, facts, palette=palette_for(facts.profession), claim_url=claim,
-                  canonical=preview_url(facts.slug, settings), maker=render_mod.maker_name(settings))
+                  canonical=preview_url(facts.slug, settings), maker=render_mod.maker_name(settings),
+                  offer=render_mod.offer_summary(settings))
 
 
 def jsonld_of(html: str) -> dict[str, Any]:
@@ -398,7 +399,8 @@ def test_qa_checks_contrast_of_every_palette(settings: Settings) -> None:
         pal = palette_for(professions.get(key))
         lead = fixture_lead("generic", profession=key, category=key)
         report = run_qa(render_preview(lead, settings), facts_from_lead(lead), palette=pal,
-                        claim_url=claim_url_for(lead.slug, settings), canonical=preview_url(lead.slug, settings))
+                        claim_url=claim_url_for(lead.slug, settings), canonical=preview_url(lead.slug, settings),
+                        offer=render_mod.offer_summary(settings))
         assert report["passed"], (key, report["errors"])
     low = Palette(brand="#9fc5e8", brand_dark="#6fa8dc", accent="#ffe599", accent_ink="#ffffff")
     lead = fixture_lead("home_service")
@@ -701,3 +703,14 @@ def test_preview_names_the_operator_and_is_never_presented_as_the_business(setti
     old_title = html.replace("<title>Unofficial preview: ", "<title>")
     assert "title must say the page is an unofficial preview" in \
         qa_for(lead, named, {"index.html": old_title})["errors"]
+
+
+def test_claim_bar_states_the_offer_and_qa_allows_only_that_price(settings: Settings) -> None:
+    """The price is on the preview so a business never meets it first at checkout; QA accepts our offer text and
+    still refuses any other price on the page."""
+    lead = fixture_lead("home_service")
+    files = render_preview(lead, settings)
+    assert "Managed site, no setup fee: $99.00 a month" in files["index.html"]
+    assert qa_for(lead, settings, files)["passed"]
+    tampered = {"index.html": files["index.html"].replace("</main>", "<p>Only $49 a month!</p></main>", 1)}
+    assert not qa_for(lead, settings, tampered)["passed"]

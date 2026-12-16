@@ -18,6 +18,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 from markupsafe import Markup
 
+from .. import offers
 from ..settings import Settings
 from .content import FaqItem, Palette, SiteCopy, deterministic_copy, family_text, palette_for
 from .facts import PreviewFacts, facts_from_lead
@@ -221,6 +222,15 @@ def _nav(facts: PreviewFacts, copy: SiteCopy) -> list[tuple[str, str]]:
 ANONYMOUS_MAKER = "a web designer"
 
 
+def offer_summary(settings: Settings) -> str:
+    """The price on the claim bar ("Managed site, no setup fee: $99.00 a month"): our offer, never a claim about the
+    business ("" for an unknown offer)."""
+    try:
+        return offers.summary(settings.offer)
+    except KeyError:
+        return ""
+
+
 def maker_name(settings: Settings) -> str:
     """The operator named on every preview, so it is never mistaken for the business's own site."""
     return (settings.operator_business_name or settings.operator_sender_name or ANONYMOUS_MAKER).strip()
@@ -268,6 +278,7 @@ def render_preview(lead_or_facts: Any, settings: Settings, *, copy: SiteCopy | N
         "copy": _copy_view(copy),
         "claim_url": claim_url_for(facts.slug, settings, claim_url),
         "maker": maker_name(settings),
+        "offer": offer_summary(settings),
         "remove_url": f"{settings.public_base_url.rstrip('/')}/remove/{quote(facts.slug, safe='')}",
         "cta": {"primary": text.primary, "secondary": secondary, "secondary_href": secondary_href,
                 "bar": text.bar, "note": text.note if facts.tel_href else None},

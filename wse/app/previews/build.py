@@ -33,7 +33,7 @@ from .content import palette_for
 from .copywriter import Copywriter, generate_copy
 from .facts import facts_from_lead
 from .qa import run_qa
-from .render import claim_url_for, maker_name, preview_url, render_preview
+from .render import claim_url_for, maker_name, offer_summary, preview_url, render_preview
 from .suppression import suppression_kind
 
 log = logging.getLogger("wse.app.previews")
@@ -83,7 +83,8 @@ async def build_preview(session: AsyncSession, lead: BusinessLead, settings: Set
     canonical = preview_url(facts.slug, settings)
     files = render_preview(facts, settings, copy=copy, claim_url=claim)
     report: dict[str, Any] = run_qa(files, facts, palette=palette_for(facts.profession), claim_url=claim,
-                                    canonical=canonical, maker=maker_name(settings))
+                                    canonical=canonical, maker=maker_name(settings),
+                                    offer=offer_summary(settings))
     report["copy"] = {"source": copy.source, "rejected": list(copy.rejected)}
     report["claim_url"] = claim
     report["profession"] = facts.profession.key

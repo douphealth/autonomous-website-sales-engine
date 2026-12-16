@@ -22,6 +22,7 @@ from typing import Any
 
 from ...sitegen.content import display_name
 from ...text import host_of
+from .. import offers
 from ..models import BusinessLead, Channel, PreviewSite, WebsiteStatus
 from ..professions import resolve as resolve_profession
 from ..settings import Settings
@@ -30,6 +31,10 @@ VARIANT_NO_SITE = "no_site_verified"
 VARIANT_NEUTRAL = "neutral"
 VARIANT_OUTDATED = "outdated_site"
 VARIANT_FOLLOW_UP = "follow_up"
+#: The third and last email touch: says it is the last one.
+VARIANT_LAST = "last_touch"
+#: Touches in an email sequence (the first pitch and two follow-ups).
+LAST_TOUCH = 3
 VARIANT_SMS = "sms_consented"
 #: The after-sale welcome email to a paying customer (:mod:`wse.app.outreach.aftersale`): not a pitch, so pitch
 #: runs never re-render it, payment never cancels it and its send never moves the lead.
@@ -43,6 +48,7 @@ SUBJECTS: Mapping[str, str] = {
     VARIANT_NEUTRAL: "A free website preview for {business_name}",
     VARIANT_OUTDATED: "A free redesign preview for {business_name}",
     VARIANT_FOLLOW_UP: "Following up: website preview for {business_name}",
+    VARIANT_LAST: "Last note: website preview for {business_name}",
 }
 
 #: Audit issue code -> what the redesign pitch says about it, most persuasive first (at most three are used).
@@ -73,8 +79,9 @@ BODIES: Mapping[str, str] = {
         "{screenshot_line}\n"
         "The preview isn't your live site and is hidden from search engines. It uses your public listing "
         "details plus draft text you can change, and I'm happy to adjust anything.\n\n"
-        "If you'd like it live on your domain, just reply to this email. If not, no problem: reply "
-        "\"no thanks\" and I won't follow up.\n\n"
+        "{offer_line}"
+        "If you'd like it live, just reply to this email or press Claim on the preview. If not, no "
+        "problem: reply "        "\"no thanks\" and I won't follow up.\n\n"
         "Thanks,\n{sender_name}\n"
     ),
     VARIANT_NO_SITE: (
@@ -85,8 +92,9 @@ BODIES: Mapping[str, str] = {
         "{screenshot_line}\n"
         "The preview isn't your live site and is hidden from search engines. It uses your public listing "
         "details plus draft text you can change, and I'm happy to adjust anything.\n\n"
-        "If you'd like it live on your own domain, just reply to this email. If not, no problem: reply "
-        "\"no thanks\" and I won't follow up.\n\n"
+        "{offer_line}"
+        "If you'd like it live, just reply to this email or press Claim on the preview. If not, no "
+        "problem: reply "        "\"no thanks\" and I won't follow up.\n\n"
         "Thanks,\n{sender_name}\n"
     ),
     VARIANT_NEUTRAL: (
@@ -96,8 +104,9 @@ BODIES: Mapping[str, str] = {
         "{screenshot_line}\n"
         "The preview isn't your live site and is hidden from search engines. It uses your public listing "
         "details plus draft text you can change, and I'm happy to adjust anything.\n\n"
-        "If you'd like it live on your own domain, just reply to this email. If not, no problem: reply "
-        "\"no thanks\" and I won't follow up.\n\n"
+        "{offer_line}"
+        "If you'd like it live, just reply to this email or press Claim on the preview. If not, no "
+        "problem: reply "        "\"no thanks\" and I won't follow up.\n\n"
         "Thanks,\n{sender_name}\n"
     ),
     VARIANT_FOLLOW_UP: (
@@ -105,6 +114,15 @@ BODIES: Mapping[str, str] = {
         "Just following up on the free website preview I built for {business_name}:\n"
         "{preview_url}\n\n"
         "Happy to adjust anything, or to leave it there if it's not a fit. Reply \"no thanks\" and I'll stop.\n\n"
+        "Thanks,\n{sender_name}\n"
+    ),
+    VARIANT_LAST: (
+        "Hi,\n\n"
+        "This is my last email about the free website preview I built for {business_name}:\n"
+        "{preview_url}\n\n"
+        "{offer_line}"
+        "If you'd like it, just reply and I'll set it up. If not, I won't write again, and the preview comes down "
+        "on its own.\n\n"
         "Thanks,\n{sender_name}\n"
     ),
 }
@@ -219,6 +237,18 @@ def _operator(settings: Settings) -> dict[str, str]:
     }
 
 
+def offer_line(settings: Settings) -> str:
+    """The price and what it covers, stated in the first email so it is never a surprise at checkout ("" for an
+    unknown offer, which the settings check makes impossible)."""
+    try:
+        label, price = offers.terms(settings.offer)
+        covered = offers.includes(settings.offer)
+    except KeyError:
+        return ""
+    return f"The price, if you want it: {price} ({label[:1].lower() + label[1:]})." + (
+        f" That covers {covered}." if covered else "") + "\n\n"
+
+
 def _fields(ctx: PitchContext, settings: Settings) -> dict[str, str]:
     return {
         "business_name": ctx.business_name, "city": ctx.city, "preview_url": ctx.preview_url,
@@ -227,12 +257,15 @@ def _fields(ctx: PitchContext, settings: Settings) -> dict[str, str]:
         "site_address": ctx.site_address,
         "site_problems": "".join(f"- {clean(p, 160)}\n" for p in ctx.site_problems),
         "site_problems_intro": "something" if len(ctx.site_problems) == 1 else "a few things",
+        "offer_line": offer_line(settings),
         **_operator(settings),
     }
 
 
 def render_email(ctx: PitchContext, settings: Settings, *, touch: int, unsubscribe_url: str) -> RenderedMessage:
-    if touch > 1:
+    if touch >= LAST_TOUCH:
+        variant = VARIANT_LAST
+    elif touch > 1:
         variant = VARIANT_FOLLOW_UP
     elif ctx.site_address and ctx.site_problems:
         variant = VARIANT_OUTDATED

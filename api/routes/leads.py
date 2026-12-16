@@ -24,13 +24,14 @@ from wse.app.models import (
 from wse.app.models import VerificationEvidence as Evidence
 from wse.app.outreach.guards import has_independent_absence_check
 from wse.app.outreach.manual import OutcomeNotAllowed, record_opt_out, record_reply_outcome
+from wse.app.pilot import record_owner_time
 from wse.app.pipeline import enqueue_rebuild
 from wse.app.previews.build import BUILDABLE, REBUILD_ONLY
 from wse.app.previews.suppression import suppression_kind
 from wse.app.states import LeadState
 
 from ..auth import require_api
-from ..schemas import LeadActionOut, LeadDetail, OptOutIn, QueuedOut, ReplyOutcomeIn
+from ..schemas import LeadActionOut, LeadDetail, OptOutIn, OwnerTimeIn, QueuedOut, ReplyOutcomeIn
 from ..serialize import (
     latest_previews,
     lead_detail_out,
@@ -159,6 +160,17 @@ async def opt_out(lead_id: str, session: SessionDep, body: OptOutIn | None = Non
                              message="An unsubscribe request was recorded (by dashboard)"))
     await session.commit()
     return {"ok": True, "state": result.state, "changed": result.changed, "suppressed": result.suppressed}
+
+
+@router.post("/leads/{lead_id}/time")
+async def owner_time(lead_id: str, body: OwnerTimeIn, session: SessionDep) -> dict[str, Any]:
+    """Log minutes you spent on this business; the pilot report sums them per positive reply."""
+    lead = await session.get(BusinessLead, lead_id)
+    if lead is None:
+        raise HTTPException(404, "lead not found")
+    await record_owner_time(session, lead, body.minutes, note=body.note)
+    await session.commit()
+    return {"ok": True, "minutes": body.minutes}
 
 
 @router.post("/leads/{lead_id}/rebuild-preview", response_model=QueuedOut)

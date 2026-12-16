@@ -454,6 +454,12 @@ class DeliveredIn(_In):
 ReplyOutcomeName = Literal["handled", "won", "not_interested", "opted_out"]
 
 
+class OwnerTimeIn(_In):
+    #: Whole minutes you spent on this business (replying, calling, building): the pilot's owner-time cost.
+    minutes: int = Field(ge=1, le=240)
+    note: str | None = Field(default=None, max_length=500)
+
+
 class ReplyOutcomeIn(_In):
     #: handled: you answered and wait for them (back to PITCHED); won: they bought outside Stripe (CLOSED, the
     #: "deliver their website" item opens); not_interested: never pitch them again; opted_out: an unsubscribe.

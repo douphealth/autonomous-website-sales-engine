@@ -52,6 +52,8 @@ adapters (all optional; nothing is capped unless set):
 ``osm_timeout_s``          Overpass server timeout (default 120)
 ``osm_max_bytes``          largest Overpass response accepted (default 64 MiB)
 ``google_max_requests``    Google Text Search request budget per run (default 40)
+``import_file``            a file in ``<data dir>/imports/`` read by the ``import`` source (pair with
+                           ``"sources": ["import"]``; see :mod:`wse.app.discovery.imported`)
 """
 from __future__ import annotations
 
@@ -100,6 +102,7 @@ from .base import (
     utc_iso,
 )
 from .google import GooglePlacesAdapter
+from .imported import ImportFileAdapter
 from .merge import DEFAULT_RADIUS_M, MergedBusiness, merge_businesses
 from .osm import OverpassAdapter
 from .overture import OvertureAdapter
@@ -596,7 +599,11 @@ async def run_discovery(
     bbox = await _ensure_region(session, campaign, settings, limits, client, report)
 
     runnable: list[DiscoveryAdapter] = []
-    for adapter in adapters if adapters is not None else default_adapters(settings, client=client):
+    if adapters is None:
+        adapters = default_adapters(settings, client=client)
+        if "import_file" in limits:  # a campaign over a file of known businesses (wse.app.discovery.imported)
+            adapters = [*adapters, ImportFileAdapter()]
+    for adapter in adapters:
         if wanted is not None and adapter.name not in wanted:
             report.sources[adapter.name] = SourceReport(adapter.name, status="excluded")
         elif not adapter.enabled(settings):

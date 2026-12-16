@@ -623,7 +623,15 @@ async def test_followups(session: AsyncSession, settings: Settings) -> None:
     assert report.sent_dry_run == 1
     fresh = await _lead(session, quiet)
     assert fresh.state == LeadState.PITCHED and fresh.reason_code == ReasonCode.FOLLOW_UP
-    assert await schedule_followups(session, s, now=LIVE_NOW + timedelta(days=30)) == []  # two touches max
+    # The third and last touch goes out 6 days after the second (day 10), says it is the last, and states the price.
+    assert await schedule_followups(session, s, now=LIVE_NOW + timedelta(days=9)) == []
+    (last,) = await schedule_followups(session, s, now=LIVE_NOW + timedelta(days=10))
+    assert last.touch == 3 and last.subject == "Last note: website preview for Example Plumbing 1"
+    assert "my last email" in last.body and "$99.00 a month" in last.body
+    assert body_link_valid(last.body, last.id, s)
+    await session.commit()
+    assert (await send_due(session, s, now=LIVE_NOW + timedelta(days=10))).sent_dry_run == 1
+    assert await schedule_followups(session, s, now=LIVE_NOW + timedelta(days=60)) == []  # three touches max
 
 
 async def test_followup_cancelled_when_a_reply_arrives_first(session: AsyncSession, settings: Settings) -> None:
