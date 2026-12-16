@@ -54,6 +54,7 @@ from wse.app.outreach import (
     unsubscribe_url,
     verify_unsubscribe_token,
 )
+from wse.app.outreach import orchestrator
 from wse.app.outreach.orchestrator import warmup_cap
 from wse.app.outreach.payments import apply_payment_event
 from wse.app.outreach.tokens import LINK_TOKEN, body_link_valid
@@ -467,11 +468,14 @@ async def test_live_blocks_unsigned_links_and_local_urls(session: AsyncSession, 
     assert blocked.status == OutreachStatus.BLOCKED
     assert "unsubscribe link" in (blocked.error or "") and "PUBLIC_BASE_URL" in (blocked.error or "")
 
-    # Once configured, the blocked message is re-rendered in place (same id and idempotency key) and sent.
+    # Once configured, the blocked message is re-rendered in place (same id and idempotency key). It was drafted in
+    # practice mode, so it waits for the owner's approval even with REQUIRE_APPROVAL off; approved, it is sent.
     s = live_settings(settings)
     fixed = await rerender(session, message.id, s)
-    assert fixed.id == message.id and fixed.status == OutreachStatus.APPROVED and fixed.error is None
+    assert fixed.id == message.id and fixed.status == OutreachStatus.QUEUED
+    assert fixed.error == orchestrator.PRACTICE_BACKLOG
     assert body_link_valid(fixed.body, fixed.id, s) and not fixed.dry_run
+    assert await approve(session, [fixed.id]) == 1
     await session.commit()
     recorder = Recorder(lambda request: httpx.Response(200, json={"id": "re-fixture-2"}))
     report = await send_due(session, s, channel=HttpEmailStandIn("k", http=recorder.client()), now=LIVE_NOW)

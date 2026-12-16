@@ -591,9 +591,19 @@ async def test_a_dry_run_pitch_never_feeds_live_sends(settings: Settings,
             OutreachMessage.status == OutreachStatus.BLOCKED)))
     assert all(orchestrator.DRY_RUN_RENDERED in (e or "") for e in errors)
 
-    # A live pitch re-renders them and gives every rehearsed lead its own live first touch (cap: 5 on day 1).
+    # A live pitch re-renders them and gives every rehearsed lead its own live first touch, but the practice backlog
+    # waits for the owner's own approval even with REQUIRE_APPROVAL off; approved, it goes out (cap: 5 on day 1).
     live_run = await pitch_campaign(session_factory, campaign_id, live, mode="live", channels=recorder, now=LIVE_NOW)
-    assert live_run.sent == 5 and len(recorder.sent) == 5 and live_run.sent_dry_run == 0
+    assert (live_run.sent, live_run.approved, live_run.sent_dry_run, recorder.sent) == (0, 0, 0, [])
+    async with session_factory() as session:
+        backlog = list(await session.scalars(select(OutreachMessage.id).where(
+            OutreachMessage.dry_run.is_(False), OutreachMessage.status == OutreachStatus.QUEUED,
+            OutreachMessage.error == orchestrator.PRACTICE_BACKLOG)))
+        assert len(backlog) == 8
+        assert await approve(session, backlog) == 8
+        await session.commit()
+    tick = await run_tick(live, session_factory, RecordingQueue(), now=LIVE_NOW)
+    assert tick.sent == 5 and len(recorder.sent) == 5
 
 
 async def test_a_dry_run_pitch_leaves_live_messages_alone(settings: Settings,
@@ -623,7 +633,15 @@ async def test_a_live_pitch_after_a_rehearsal_reaches_the_rehearsed_leads(
     assert rehearsal.sent_dry_run == 1
     summary = await pitch_campaign(session_factory, campaign_id, live, mode="live", approve_messages=True,
                                    channels=recorder, now=LIVE_NOW)
-    assert (summary.queued, summary.approved, summary.sent) == (1, 1, 1) and len(recorder.sent) == 1
+    # The rehearsed lead's live first touch is queued but never approved automatically (a practice backlog).
+    assert (summary.queued, summary.approved, summary.sent) == (1, 0, 0) and recorder.sent == []
+    async with session_factory() as session:
+        backlog = list(await session.scalars(select(OutreachMessage.id).where(
+            OutreachMessage.error == orchestrator.PRACTICE_BACKLOG)))
+        assert await approve(session, backlog) == 1
+        await session.commit()
+    summary = await pitch_campaign(session_factory, campaign_id, live, mode="live", channels=recorder, now=LIVE_NOW)
+    assert summary.sent == 1 and len(recorder.sent) == 1
     async with session_factory() as session:
         messages = list(await session.scalars(select(OutreachMessage).order_by(OutreachMessage.created_at)))
         lead = (await session.scalars(select(BusinessLead))).one()

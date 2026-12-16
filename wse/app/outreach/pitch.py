@@ -40,6 +40,7 @@ from .calls import queue_call_task, rerender_call_task
 from .channels import OutreachChannel, build_channels
 from .errors import ConfigError, OutreachNotEligible
 from .orchestrator import (
+    PRACTICE_BACKLOG,
     approve,
     not_welcome,
     queue_after_rehearsal,
@@ -310,6 +311,8 @@ async def pitch_campaign(
                 BusinessLead, BusinessLead.id == OutreachMessage.lead_id).where(
                 OutreachMessage.campaign_id == campaign_id, OutreachMessage.status == OutreachStatus.QUEUED,
                 OutreachMessage.channel != Channel.CALL, OutreachMessage.dry_run.is_(not live))
+            if live:  # a practice backlog's live first touches wait for the owner's own approval
+                pending = pending.where(OutreachMessage.error.is_distinct_from(PRACTICE_BACKLOG))
             rows = (await session.execute(_scoped(pending, OutreachMessage.lead_id, scope))).all()
             ids = [message_id for message_id, lead in rows if not reverify_pending(lead)]
             summary.approved = await approve(session, ids)

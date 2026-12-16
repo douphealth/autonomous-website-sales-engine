@@ -138,3 +138,20 @@ def _release_gates_met(request: pytest.FixtureRequest, monkeypatch: pytest.Monke
 @pytest.fixture
 def real_release_gates() -> None:
     """Opt out of :func:`_release_gates_met`: the real evidence gates apply."""
+
+
+@pytest.fixture(autouse=True)
+def _fresh_verdicts(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Many tests send on a fixed far-future clock (inside the send window) while their leads were verified just
+    now: treat verdicts as fresh. Tests of the stale-verdict hold request ``real_verdict_age``."""
+    if "real_verdict_age" in request.fixturenames:
+        return
+    from datetime import timedelta
+
+    from wse.app.outreach import orchestrator
+    monkeypatch.setattr(orchestrator, "STALE_VERDICT_AFTER", timedelta(days=365_000))
+
+
+@pytest.fixture
+def real_verdict_age() -> None:
+    """Opt out of :func:`_fresh_verdicts`: the 21-day stale-verdict hold applies."""
