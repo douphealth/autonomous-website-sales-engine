@@ -86,6 +86,10 @@ _STATUS = {"OPERATIONAL": OPEN, "CLOSED_TEMPORARILY": TEMPORARILY_CLOSED, "CLOSE
            "FUTURE_OPENING": FUTURE_OPENING}
 
 
+class _Stopped(SourceUnavailable):
+    """A search stopped, unsent, because another search of the same run had already failed."""
+
+
 @dataclass(slots=True)
 class _Run:
     budget: int
@@ -104,6 +108,14 @@ class _Run:
     #: Place ids dropped as another trade (counted once even when several tiles return them).
     rejected: set[str] = field(default_factory=set)
     skipped: Counter[str] = field(default_factory=Counter)
+
+    def fail(self, error: str) -> None:
+        """Record the first failure at once, so no other search starts a page while this one cleans up."""
+        if self.error is None:
+            self.error = error
+
+    def stopped(self) -> bool:
+        return self.error is not None
 
     def take(self, n: int = 1) -> bool:
         if self.error is not None:
@@ -223,16 +235,24 @@ class GooglePlacesAdapter:
                         return await client.post(SEARCH_URL, json=dict(body), headers=headers,
                                                  timeout=settings.http_timeout_s)
 
+                    if run.stopped():  # another search failed while this one waited: start nothing new
+                        raise _Stopped(run.error or "stopped")
                     try:  # reserved before sending (wse.app.spend); billed once, on HTTP 200
                         reservation = await spend.reserve(SOURCE, "discovery", COST_PER_REQUEST_USD)
                     except spend.BudgetExceeded as exc:
+                        run.fail(str(exc))
                         raise SourceUnavailable(str(exc)) from None
+                    if run.stopped():  # another search failed during the reservation: release it unsent
+                        if reservation is not None:
+                            await reservation.release()
+                        raise _Stopped(run.error or "stopped")
                     try:
                         response, attempts = await send_with_retry(
                             send, attempts=settings.max_retries + 1, backoff_base_s=settings.backoff_base_s,
                             sleep=self._sleep, what="Google Places Text Search")
                     except SourceUnavailable as exc:  # retries used up: they were still sent
                         run.sent += exc.requests
+                        run.fail(str(exc))  # stop other searches before awaiting the bookkeeping
                         if reservation is not None:
                             await reservation.unknown()
                         raise
@@ -242,6 +262,7 @@ class GooglePlacesAdapter:
                         raise
                 run.sent += attempts
                 if response.status_code != 200:
+                    run.fail(f"Google Places HTTP {response.status_code}")  # before any await, so no new page starts
                     if reservation is not None:
                         await (reservation.release() if response.status_code < 500 else reservation.unknown())
                     raise SourceUnavailable(f"Google Places HTTP {response.status_code}")
@@ -279,6 +300,8 @@ class GooglePlacesAdapter:
                         token = data.get("nextPageToken") if isinstance(data.get("nextPageToken"), str) else None
                         if not token:
                             break
+                except _Stopped:  # another search failed first: this one only stops
+                    return
                 except SourceUnavailable as exc:  # keep what was gathered (and paid for); start nothing new
                     run.failed_searches += 1
                     if run.error is None:

@@ -1,6 +1,7 @@
 """Phase 2 HTTP source adapters, fully offline: Overpass and Google Places via httpx.MockTransport."""
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import gzip
 import json
@@ -464,15 +465,56 @@ async def test_google_failure_mid_run_keeps_paid_results_and_cost(settings: Sett
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         adapter = GooglePlacesAdapter(client=client, sleep=no_sleep)
-        result, report = await _run_adapter(adapter, request_for(with_key(settings)))
+        one_at_a_time = dataclasses.replace(with_key(settings), http_concurrency=1)  # a deterministic order
+        result, report = await _run_adapter(adapter, request_for(one_at_a_time))
     assert result is not None and result.error is not None and "400" in result.error
+    assert statuses[statuses.index(400) + 1:] == []  # nothing is sent once a search has failed
     billed = statuses.count(200)
     assert result.requests == len(statuses) and result.notes["billed_requests"] == billed >= 3
     assert result.cost_usd == pytest.approx(billed * COST_PER_REQUEST_USD)
     assert len(result.businesses) == 60 + billed - 3  # the root pages plus every quadrant answered before the stop
-    assert len(statuses) <= 3 + 4  # quadrants offer a next page, but none is requested after the failure
     assert report.status == "partial" and report.cost_usd == pytest.approx(result.cost_usd)
     assert report.requests == result.requests and "400" in (report.error or "")
+
+
+async def test_google_failure_stops_other_searches_while_its_bookkeeping_is_slow(
+        settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Regression (flaky on Windows CI): the stop flag was set only after the failed request's budget bookkeeping
+    # finished, so while that awaited the database the other quadrants kept starting paid pages (up to 34 more).
+    from wse.app import spend
+
+    original_release = spend.Reservation.release
+
+    async def slow_release(self: spend.Reservation) -> None:
+        for _ in range(200):  # yield to every other search many times over, as a slow database write does
+            await asyncio.sleep(0)
+        await original_release(self)
+
+    monkeypatch.setattr(spend.Reservation, "release", slow_release)
+    statuses: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        rect = body["locationRestriction"]["rectangle"]
+        if rect == {"low": {"latitude": 39.90, "longitude": -83.10}, "high": {"latitude": 40.10, "longitude": -82.90}}:
+            page = int(body.get("pageToken") or 0)
+            token = {"nextPageToken": str(page + 1)} if page < 2 else {}
+            statuses.append(200)
+            return httpx.Response(200, json={"places": [place(page * 20 + i) for i in range(20)], **token})
+        if rect["low"] == {"latitude": 39.90, "longitude": -83.10}:  # the south-west quadrant fails
+            statuses.append(400)
+            return httpx.Response(400, json={"error": {"status": "INVALID_ARGUMENT"}})
+        statuses.append(200)
+        return httpx.Response(200, json={"places": [place(500 + len(statuses))], "nextPageToken": "more"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        adapter = GooglePlacesAdapter(client=client, sleep=no_sleep)
+        one_at_a_time = dataclasses.replace(with_key(settings), http_concurrency=1)
+        result, report = await _run_adapter(adapter, request_for(one_at_a_time))
+    assert result is not None and result.error is not None and "400" in result.error
+    assert statuses[statuses.index(400) + 1:] == []  # old code: the other quadrants kept paging meanwhile
+    assert result.notes["failed_searches"] == 1  # searches that only stopped are not failures
+    assert report.status == "partial" and report.cost_usd == pytest.approx(statuses.count(200) * COST_PER_REQUEST_USD)
 
 
 async def test_google_http_error_is_reported_without_the_key(settings: Settings) -> None:
