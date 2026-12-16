@@ -1,11 +1,7 @@
 name: Local evidence index pilot
+# Manual only: this job calls live third-party services (Overture/Overpass/the web), so it never runs on
+# a push (owner decision, December 2026).
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'evidence_index.py'
-      - 'test_evidence_index.py'
-      - '.github/workflows/evidence-index.yml'
   workflow_dispatch:
 permissions:
   contents: read

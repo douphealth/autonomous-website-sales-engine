@@ -38,7 +38,7 @@ _FALSE = frozenset({"0", "false", "no", "off"})
 SECRET_FIELDS = frozenset({
     "google_places_api_key", "serper_api_key", "brave_api_key", "openai_api_key", "anthropic_api_key",
     "hunter_api_key", "apollo_api_key", "resend_api_key", "twilio_account_sid", "twilio_auth_token",
-    "smtp_password", "stripe_secret_key", "stripe_webhook_secret", "cloudflare_api_token",
+    "smtp_password", "imap_password", "stripe_secret_key", "stripe_webhook_secret", "cloudflare_api_token",
     "reply_webhook_secret", "api_token", "alert_webhook_url", "secret_key",
 })
 #: Attributes holding URLs that may embed a password (hidden from repr, password masked by ``redacted``).
@@ -86,6 +86,11 @@ def _secret() -> Any:
     return field(default=None, repr=False)
 
 
+#: Highest daily email limit the engine accepts: about what one warmed-up mailbox can send without hurting its
+#: reputation. More volume needs more sending mailboxes, not a bigger number here.
+MAX_DAILY_SEND_CAP = 200
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     """Immutable app settings. Build with :meth:`from_env` or :func:`get_settings`."""
@@ -101,8 +106,9 @@ class Settings:
     backoff_base_s: float = 0.5
     worker_concurrency: int = 8
     daily_send_cap: int = 25
-    #: Engine-wide cap on paid provider calls per UTC day (wse.app.spend); None = no engine-wide cap.
-    paid_spend_cap_usd_per_day: float | None = None
+    #: Engine-wide cap on paid provider calls per UTC day (wse.app.spend). Unset = 0: no paid call at all until the
+    #: owner sets a budget (the engine qualifies leads on its free checks). None (code only) = no engine-wide cap.
+    paid_spend_cap_usd_per_day: float | None = 0.0
     public_base_url: str = "http://localhost:8000"
     preview_base_url: str = "http://localhost:8000/preview/"
     nominatim_url: str = "https://nominatim.openstreetmap.org"
@@ -126,6 +132,12 @@ class Settings:
     smtp_port: int = 587
     smtp_user: str | None = None
     smtp_password: str | None = _secret()
+    #: The pitch mailbox's IMAP server, read (read-only) for bounces and replies to SMTP pitches
+    #: (wse.app.outreach.mailbox). User and password default to the SMTP ones.
+    imap_host: str | None = None
+    imap_port: int = 993
+    imap_user: str | None = None
+    imap_password: str | None = _secret()
     stripe_secret_key: str | None = _secret()
     stripe_webhook_secret: str | None = _secret()
     stripe_payment_link: str | None = None
@@ -189,9 +201,8 @@ class Settings:
             max_retries=r.integer("MAX_RETRIES", 3, minimum=0),
             backoff_base_s=r.number("BACKOFF_BASE_S", 0.5, minimum=0.0),
             worker_concurrency=r.integer("WORKER_CONCURRENCY", 8, minimum=1),
-            daily_send_cap=r.integer("DAILY_SEND_CAP", 25, minimum=0),
-            paid_spend_cap_usd_per_day=(r.number("PAID_SPEND_CAP_USD_PER_DAY", 0.0, minimum=0.0)
-                                        if r.opt("PAID_SPEND_CAP_USD_PER_DAY") is not None else None),
+            daily_send_cap=r.integer("DAILY_SEND_CAP", 25, minimum=0, maximum=MAX_DAILY_SEND_CAP),
+            paid_spend_cap_usd_per_day=r.number("PAID_SPEND_CAP_USD_PER_DAY", 0.0, minimum=0.0),
             public_base_url=public_base_url,
             preview_base_url=r.url("PREVIEW_BASE_URL", public_base_url + "/preview/"),
             nominatim_url=r.url("NOMINATIM_URL", "https://nominatim.openstreetmap.org").rstrip("/"),
@@ -214,6 +225,10 @@ class Settings:
             smtp_port=r.integer("SMTP_PORT", 587, minimum=1, maximum=65535),
             smtp_user=r.opt("SMTP_USER"),
             smtp_password=r.opt("SMTP_PASSWORD"),
+            imap_host=r.opt("IMAP_HOST"),
+            imap_port=r.integer("IMAP_PORT", 993, minimum=1, maximum=65535),
+            imap_user=r.opt("IMAP_USER"),
+            imap_password=r.opt("IMAP_PASSWORD"),
             stripe_secret_key=r.opt("STRIPE_SECRET_KEY"),
             stripe_webhook_secret=r.opt("STRIPE_WEBHOOK_SECRET"),
             stripe_payment_link=r.opt("STRIPE_PAYMENT_LINK"),
@@ -490,7 +505,8 @@ DASHBOARD_KEYS: Mapping[str, str] = {
         "OPERATOR_BUSINESS_NAME", "OPERATOR_SENDER_NAME", "OPERATOR_POSTAL_ADDRESS", "OPERATOR_REPLY_EMAIL",
         "PUBLIC_BASE_URL", "PREVIEW_BASE_URL", "DRY_RUN", "REQUIRE_APPROVAL", "DAILY_SEND_CAP", "CAL_BOOKING_URL",
         "STRIPE_PAYMENT_LINK", "LLM_PROVIDER", "LLM_MODEL", "SMTP_HOST", "SMTP_PORT", "SMTP_USER",
-        "SMTP_PASSWORD", "RESEND_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY", "GOOGLE_PLACES_API_KEY",
+        "SMTP_PASSWORD", "IMAP_HOST", "IMAP_PORT", "IMAP_USER", "IMAP_PASSWORD", "RESEND_API_KEY", "BRAVE_API_KEY",
+        "SERPER_API_KEY", "GOOGLE_PLACES_API_KEY",
         "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HUNTER_API_KEY", "APOLLO_API_KEY", "STRIPE_SECRET_KEY",
         "STRIPE_WEBHOOK_SECRET", "REPLY_WEBHOOK_SECRET", "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN",
         "TWILIO_FROM_NUMBER", "CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "ALERT_WEBHOOK_URL",
@@ -498,8 +514,9 @@ DASHBOARD_KEYS: Mapping[str, str] = {
 }
 #: Dashboard values that are write-only: encrypted at rest, never returned by the API, never logged.
 DASHBOARD_SECRET_KEYS = frozenset({
-    "SMTP_PASSWORD", "RESEND_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY", "GOOGLE_PLACES_API_KEY", "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY", "HUNTER_API_KEY", "APOLLO_API_KEY", "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET",
+    "SMTP_PASSWORD", "IMAP_PASSWORD", "RESEND_API_KEY", "BRAVE_API_KEY", "SERPER_API_KEY", "GOOGLE_PLACES_API_KEY",
+    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "HUNTER_API_KEY", "APOLLO_API_KEY", "STRIPE_SECRET_KEY",
+    "STRIPE_WEBHOOK_SECRET",
     "REPLY_WEBHOOK_SECRET", "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM_NUMBER", "CLOUDFLARE_API_TOKEN",
     "CLOUDFLARE_ACCOUNT_ID", "ALERT_WEBHOOK_URL",
 })
@@ -519,9 +536,11 @@ def parse_dashboard_value(key: str, raw: str) -> Any:
     if key in ("DRY_RUN", "REQUIRE_APPROVAL"):
         return r.boolean(key, True)
     if key == "DAILY_SEND_CAP":
-        return r.integer(key, 25, minimum=0, maximum=100_000)
+        return r.integer(key, 25, minimum=0, maximum=MAX_DAILY_SEND_CAP)
     if key == "SMTP_PORT":
         return r.integer(key, 587, minimum=1, maximum=65535)
+    if key == "IMAP_PORT":
+        return r.integer(key, 993, minimum=1, maximum=65535)
     if key == "PUBLIC_BASE_URL":
         return r.url(key, "http://localhost:8000").rstrip("/")
     if key == "PREVIEW_BASE_URL":

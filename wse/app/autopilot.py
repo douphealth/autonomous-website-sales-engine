@@ -858,8 +858,10 @@ async def _handle_finished(settings: Settings, session_factory: async_sessionmak
                 count = sum(1 for row in rows if row[1] in REHEARSED and CampaignStatus(row[5])
                             == CampaignStatus.COMPLETED)
                 await add_history(session_factory, "pitched",
-                                  f"You are live: pitching {count} campaign{'s' if count != 1 else ''} rehearsed in "
-                                  "practice mode for real now.", now)
+                                  f"You are live: the businesses of {count} campaign{'s' if count != 1 else ''} "
+                                  "rehearsed in practice mode now have live first pitches waiting for your approval "
+                                  "(approve them in small batches; nothing from practice mode is sent live on its "
+                                  "own).", now)
             going_live += 1
         completed_extra = (_history("completed", await _completed_text(session_factory, campaign_id, what), now,
                                     campaign_id) if first_finish else None)

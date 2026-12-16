@@ -165,7 +165,6 @@ DEFAULT_SETTINGS = {
         "require_independent_absence_check": True,
     },
     "fetch": {"workers": 64, "per_host_interval_s": 1.0, "timeout_s": 6, "max_html_bytes": 1_500_000},
-    "budgets": {"dataforseo_usd": 5.0},
     "scoring": {"value_by_trade_usd": {}},
 }
 

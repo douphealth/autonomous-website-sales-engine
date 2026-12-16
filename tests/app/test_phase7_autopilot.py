@@ -438,10 +438,19 @@ async def test_businesses_found_in_practice_mode_are_contacted_once_live(engine_
     monkeypatch.setattr(guards, "is_reserved_destination", lambda address, channel: False)
     live = live_settings(rig.settings, require_approval=True)
     await rig.tick(T0 + timedelta(minutes=2), live)
-    assert fake.sent == ["office@steadypipeworks.invalid"]
+    # The practice backlog is queued live but never sent on its own, even with auto-approve: the owner approves it.
+    assert fake.sent == []
     assert await run_outcomes(rig.sf) == [("COMPLETED", "pitched", False)]
     history = await rig.history()
-    assert any("You are live: pitching 1 campaign rehearsed" in h["message"] for h in history)
+    assert any("You are live: the businesses of 1 campaign rehearsed" in h["message"] for h in history)
+    async with rig.sf() as session:
+        backlog = list(await session.scalars(select(OutreachMessage.id).where(
+            OutreachMessage.error == orchestrator.PRACTICE_BACKLOG, OutreachMessage.dry_run.is_(False))))
+        assert len(backlog) == 1
+        assert await orchestrator.approve(session, backlog) == 1
+        await session.commit()
+    await rig.tick(T0 + timedelta(minutes=2, seconds=30), live)
+    assert fake.sent == ["office@steadypipeworks.invalid"]
     await rig.tick(T0 + timedelta(minutes=3), live)  # nothing is pitched twice
     assert fake.sent == ["office@steadypipeworks.invalid"]
 

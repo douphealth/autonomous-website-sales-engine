@@ -1,11 +1,7 @@
 name: Autonomous evidence pilot
+# Manual only: this job calls live third-party services (Overture/Overpass/the web), so it never runs on
+# a push (owner decision, December 2026).
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'autonomous_pipeline.py'
-      - 'test_autonomous_pipeline.py'
-      - '.github/workflows/autonomous-evidence.yml'
   workflow_dispatch:
 permissions:
   contents: read

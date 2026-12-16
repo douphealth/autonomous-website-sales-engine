@@ -221,7 +221,7 @@ Measured, not projected (details in BENCHMARKS.md and LEDGER.md): 19,066 busines
 * Outreach may state "no website" only for leads an independent audit confirmed.
 * No outreach without a named human approver per batch; sandbox unless three separate live switches are set; CAN-SPAM identification, address and opt-out are required; no automated calls or SMS.
 * No live charges without `WSE_PAYMENTS_LIVE=1`; card data never touches this system (Stripe Checkout).
-* No paid data calls beyond the configured hard cap (`budgets.dataforseo_usd`, default $5).
+* No paid data calls unless a daily cap allows them (`PAID_SPEND_CAP_USD_PER_DAY`, default 0 = none). DataForSEO is not used.
 * Generated sites never contain reviews, ratings, credentials, tenure, guarantees or stock imagery.
 
 ### Legacy pilots (kept, still tested)
@@ -234,6 +234,6 @@ Measured, not projected (details in BENCHMARKS.md and LEDGER.md): 19,066 busines
 * OpenStreetMap data via Nominatim (geocoding, [usage policy](https://operations.osmfoundation.org/policies/nominatim/)) and Overpass (discovery): © OpenStreetMap contributors, ODbL 1.0.
 * Common Crawl web graph `cc-main-2026-sep-oct-nov` domain vertices ([web graphs](https://commoncrawl.org/web-graphs), [terms](https://commoncrawl.org/terms-of-use)). Used only as a list of existing domain names.
 * The engine's live site checks identify as `WSEBot/1.0` and honor [RFC 9309](https://www.rfc-editor.org/rfc/rfc9309) robots rules. The campaign app's verifier identifies as `wse-campaign-app/1.0`, reads only a few home and contact pages per candidate site and does not consult robots.txt. In both, a site that refuses the request (401, 403, bot walls) is left unverified, never circumvented and never counted as absent.
-* Optional, each only when its key is set: Google Places API ([policies](https://developers.google.com/maps/documentation/places/web-service/policies)), Serper, Brave Search API, Anthropic or OpenAI, Hunter, Resend, Twilio, Stripe ([terms](https://stripe.com/legal)), Cloudflare; DataForSEO (engine only, paid; [terms](https://dataforseo.com/terms-of-use)); Lighthouse 12.8.2 (Apache-2.0).
+* Optional, each only when its key is set: Google Places API ([policies](https://developers.google.com/maps/documentation/places/web-service/policies)), Serper, Brave Search API, Anthropic or OpenAI, Hunter, Resend, Twilio, Stripe ([terms](https://stripe.com/legal)), Cloudflare; Lighthouse 12.8.2 (Apache-2.0).
 
 Compliance notes describe engineering guardrails, not legal advice; review CAN-SPAM, TCPA, state law and provider terms for your use.

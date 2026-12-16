@@ -41,6 +41,8 @@ def live_settings(settings: Settings, **over: Any) -> Settings:
         "resend_api_key": "re_fixture_key",
         # Pitches need a mailbox: Resend's policy forbids cold outreach (wse.app.outreach.channels).
         "smtp_host": "smtp.example.com",
+        # ... and its IMAP side, so bounces and replies are read (wse.app.outreach.mailbox).
+        "imap_host": "imap.example.com",
     }
     values.update(over)
     return dataclasses.replace(settings, **values)

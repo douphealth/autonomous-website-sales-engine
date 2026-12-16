@@ -156,6 +156,25 @@ Turning Practice mode (DRY_RUN) off is refused with 409 and the blockers until e
 
 A recorded Stripe payment closes the lead, cancels its unsent pitches, alerts the owner and queues one welcome email (`welcome:<lead id>`: the site is being prepared; reply with the domain you want and any changes; no promises of timing or results). It goes through every normal gate (dry run, approval, send window, daily cap, suppression, footer) and is sent even when the campaign was cancelled, because the customer paid. "New customer: deliver their website" stays in the Inbox until the owner presses *Mark delivered* (`POST /api/leads/{id}/delivered`, idempotent). A sale made outside Stripe is recorded with the reply outcome `won`, which opens the same item (no welcome email: the owner is already in touch).
 
+### Pilot safety rails (December 2026)
+
+* **Pitch mailbox (`wse/app/outreach/mailbox.py`).** Every 5 minutes the scheduler reads the SMTP mailbox over IMAP,
+  read-only, and passes on only bounces and mail from addresses the engine emailed (`concerns_outreach`). Bounces
+  suppress the address, spam complaints (ISP feedback reports) and opt-out replies suppress the contact, other
+  replies stop the follow-ups. Going live with SMTP needs `IMAP_HOST`.
+* **Bounce/complaint breaker (`wse/app/outreach/reputation.py`).** Live pitches pause while the last 7 days show 3+
+  bounces above 2 % of pitch emails, or a spam complaint above 0.1 %. A paying customer's welcome email still goes.
+  The owner is alerted once; the pause lifts as the window moves on.
+* **Practice backlog.** A live first pitch made from a practice-mode draft is marked `PRACTICE_BACKLOG` and only the
+  owner's own approval sends it, whatever REQUIRE_APPROVAL or autopilot auto-approve say.
+* **Stale verdicts.** A live first pitch whose newest website-check evidence is over 21 days old is held and the
+  lead is re-checked first.
+* **Safety switches.** `DAILY_SEND_CAP` is at most 200 (one warmed-up mailbox). Turning off practice mode or
+  approval, or raising the daily limit, alerts the owner.
+* **Money.** Unset `PAID_SPEND_CAP_USD_PER_DAY` means $0: no paid call. In practice mode only a Stripe test-mode
+  Payment Link (`buy.stripe.com/test_…`) is offered. DataForSEO was removed and a test bans it.
+* **CI.** The legacy pilot workflows that call Overture, Overpass or the web run only when started by hand.
+
 ### What still needs you
 
 The engine finds, verifies, builds, pitches, follows up and records payments on its own. These steps need a person, and each shows up in the Inbox (`GET /api/attention`) when it is due:

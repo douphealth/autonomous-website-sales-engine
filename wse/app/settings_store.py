@@ -51,7 +51,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from .. import config as engine_config
 from .. import privacy
 from . import release_gates
-from .alerts import link_problem
+from .alerts import Alert, link_problem, notify_after_commit
 from .models import AppEvent, AppSetting, utcnow
 from .outreach import guards
 from .outreach.pitch import live_blockers, published_preview_count
@@ -136,6 +136,16 @@ GROUPS: tuple[SettingGroup, ...] = (
                                   "you@yourstudio.com"),
                      _secret_field("SMTP_PASSWORD", "SMTP password",
                                    "The mailbox password or an app password from your mail provider."),
+                     SettingField("IMAP_HOST", "IMAP server (for bounces and replies)", "text",
+                                  "Your mail provider's IMAP server, for example imap.yourprovider.com. The engine "
+                                  "reads that inbox (without marking anything as read) to stop at once for anyone "
+                                  "who bounces, complains or replies. It only looks at bounces and at mail from "
+                                  "businesses it emailed.", "imap.yourprovider.com", required_for=("live",)),
+                     SettingField("IMAP_PORT", "IMAP port", "number", "Usually 993.", "993"),
+                     SettingField("IMAP_USER", "IMAP username", "text",
+                                  "Leave empty to use the SMTP username.", ""),
+                     _secret_field("IMAP_PASSWORD", "IMAP password",
+                                   "Leave empty to use the SMTP password."),
                  )),
     SettingGroup("leads", "Finding better leads",
                  "Optional. Without a web-search key the engine checks businesses with its free checks, and pitches "
@@ -529,6 +539,18 @@ def check_value(key: str, text: str) -> str | None:
 
 
 # ------------------------------------------------------------------------------------------------ the store
+def _loosened_safety(old: Settings, new: Settings) -> list[str]:
+    """Plain sentences for each safety switch the change loosens (the owner is alerted about each)."""
+    out = []
+    if old.dry_run and not new.dry_run:
+        out.append("Practice mode (dry run) was switched off: real emails can now go out.")
+    if old.require_approval and not new.require_approval:
+        out.append("Approve before sending was switched off: messages now go out without your approval.")
+    if new.daily_send_cap > old.daily_send_cap:
+        out.append(f"The daily email limit was raised from {old.daily_send_cap} to {new.daily_send_cap}.")
+    return out
+
+
 class SettingsStore:
     """The app's effective settings, kept fresh from the database (see the module docstring)."""
 
@@ -705,6 +727,7 @@ class SettingsStore:
                                 + await release_gates.evidence_blockers(session, new))
                     if blockers:
                         raise LiveBlocked(blockers)
+                loosened = _loosened_safety(old, new)
                 now = utcnow()
                 changed: list[str] = []
                 removed: list[str] = []
@@ -729,6 +752,11 @@ class SettingsStore:
                     session.add(AppEvent(source="audit", kind="settings", at=now, keys=keys,
                                          message="Settings changed: " + ", ".join(keys) + f" (by {actor})",
                                          detail={"set": changed, "removed": removed, "actor": actor}))
+                if loosened:
+                    notify_after_commit(session, new, Alert(
+                        "safety", "A safety setting was loosened",
+                        " ".join(loosened) + f" (by {actor}). If this was not you, switch it back on the Settings "
+                        "page and check who has dashboard access."))
                 await session.commit()
             await self._reload()
         if changed or removed:
@@ -760,6 +788,8 @@ _PLAIN_BLOCKERS: Sequence[tuple[str, str]] = (
     ("set OPERATOR_POSTAL_ADDRESS", "Add your postal address (Setup, Tell us about your business)."),
     ("set OPERATOR_REPLY_EMAIL", "Add your reply-to email (Setup, Tell us about your business)."),
     ("no email sending channel", "Connect an email sender (Setup, Connect an email sender)."),
+    ("set IMAP_HOST", "Enter your mailbox's IMAP server so the engine sees bounces and replies (Setup, Connect an "
+                      "email sender)."),
     ("set REPLY_WEBHOOK_SECRET", "Add the reply webhook secret (Setup, All settings, Advanced): with Resend, paste "
                                  "the signing secret of your Resend webhook (whsec_...); without Resend, any long "
                                  "random text."),
@@ -854,6 +884,11 @@ def build_setup(settings: Settings, blockers: list[str], *, autopilot_enabled: b
     elif not smtp_full:
         email_status = "warning"
         email_extra = " Your SMTP server has no username or password yet."
+    elif not s.imap_host:
+        # Bounces and replies to SMTP pitches arrive only in that mailbox: without IMAP the engine never sees them.
+        email_status = "warning"
+        email_extra = (" The engine cannot see bounces and replies to your pitches yet: enter your mailbox's IMAP "
+                       "server below.")
     elif resend_unsigned:
         # Resend reports bounces and spam complaints (and replies it receives) only through its webhook, signed
         # with the webhook's own whsec_ secret: without it the engine would keep emailing those addresses.
@@ -871,7 +906,8 @@ def build_setup(settings: Settings, blockers: list[str], *, autopilot_enabled: b
         "customers, because its rules forbid cold email. If you use it, open Webhooks in Resend, add "
         f"{hook} for the events email.bounced, email.complained and email.received, and paste that webhook's "
         "signing secret (it starts with whsec_) into Reply webhook secret below.",
-        ("RESEND_API_KEY", "REPLY_WEBHOOK_SECRET", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD"))
+        ("RESEND_API_KEY", "REPLY_WEBHOOK_SECRET", "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD",
+         "IMAP_HOST", "IMAP_PORT", "IMAP_USER", "IMAP_PASSWORD"))
 
     search = bool(s.brave_api_key or s.serper_api_key)
     unused = bool(search and autopilot_enabled and paid_budget_usd is not None and paid_budget_usd <= 0)

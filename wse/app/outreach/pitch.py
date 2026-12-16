@@ -40,6 +40,7 @@ from .calls import queue_call_task, rerender_call_task
 from .channels import OutreachChannel, build_channels
 from .errors import ConfigError, OutreachNotEligible
 from .orchestrator import (
+    PRACTICE_BACKLOG,
     approve,
     not_welcome,
     queue_after_rehearsal,
@@ -108,6 +109,10 @@ def live_blockers(settings: Settings, *, published_previews: int = 0) -> list[st
         # Resend's policy prohibits cold outreach, so a Resend key alone sends only the welcome email.
         blockers.append("no mailbox for pitches: set SMTP_HOST (your own business mailbox; Resend's rules forbid "
                         "cold email, so it only sends the welcome email to paying customers)")
+    elif not settings.imap_host:
+        # Bounces, complaints and replies to SMTP pitches land only in that mailbox: without IMAP nothing stops a
+        # follow-up to an address that bounced or a business that asked to be left alone.
+        blockers.append("set IMAP_HOST so the engine reads bounces and replies to your pitches")
     if not has_signing_secret(settings):
         blockers.append("set REPLY_WEBHOOK_SECRET (signs unsubscribe links and verifies the reply webhook)")
     if not guards.is_public_https(settings.public_base_url):
@@ -310,6 +315,8 @@ async def pitch_campaign(
                 BusinessLead, BusinessLead.id == OutreachMessage.lead_id).where(
                 OutreachMessage.campaign_id == campaign_id, OutreachMessage.status == OutreachStatus.QUEUED,
                 OutreachMessage.channel != Channel.CALL, OutreachMessage.dry_run.is_(not live))
+            if live:  # a practice backlog's live first touches wait for the owner's own approval
+                pending = pending.where(OutreachMessage.error.is_distinct_from(PRACTICE_BACKLOG))
             rows = (await session.execute(_scoped(pending, OutreachMessage.lead_id, scope))).all()
             ids = [message_id for message_id, lead in rows if not reverify_pending(lead)]
             summary.approved = await approve(session, ids)

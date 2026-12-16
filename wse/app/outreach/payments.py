@@ -95,6 +95,11 @@ def _key_mode(key: str, settings: Settings) -> str:
     raise ConfigError("STRIPE_SECRET_KEY must be an sk_/rk_ test or live key")
 
 
+def payment_link_mode(link: str) -> str:
+    """"test" for a Stripe test-mode Payment Link (its path starts with ``/test_``), else "live"."""
+    return "test" if urlsplit(link).path.startswith("/test_") else "live"
+
+
 def payment_link_url(link: str, reference: str) -> str:
     parts = urlsplit(link)
     if parts.scheme != "https" or not parts.netloc:
@@ -177,6 +182,9 @@ async def create_checkout(session: AsyncSession, lead: BusinessLead, settings: S
     key = settings.stripe_secret_key
     if not key:
         if settings.stripe_payment_link:
+            if settings.dry_run and payment_link_mode(settings.stripe_payment_link) == "live":
+                # Practice mode never takes real money: a live link waits until the go-live gates are passed.
+                raise ConfigError("live Stripe Payment Link refused while DRY_RUN is on")
             return CheckoutResult(url=payment_link_url(settings.stripe_payment_link, reference),
                                   provider="payment_link")
         raise ConfigError("set STRIPE_SECRET_KEY or STRIPE_PAYMENT_LINK to take payments")
@@ -508,4 +516,5 @@ def _amount_text(amount: Any, currency: Any) -> str:
 
 
 __all__ = ["DEFAULT_OFFER", "CheckoutResult", "PaymentResult", "apply_payment_event", "client_reference",
-           "create_checkout", "expected_charge", "handle_stripe_event", "offer_terms", "payment_link_url"]
+           "create_checkout", "expected_charge", "handle_stripe_event", "offer_terms", "payment_link_mode",
+           "payment_link_url"]

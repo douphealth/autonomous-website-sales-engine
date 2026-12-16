@@ -45,7 +45,7 @@ from ..models import (
 from ..selftest import real_leads, test_lead_ids
 from ..settings import Settings
 from ..states import InvalidTransition, LeadState, ReasonCode, can_transition, transition
-from . import guards
+from . import guards, reputation
 from .channels import DryRunChannel, OutboundMessage, OutreachChannel, build_channels, e164
 from .errors import ChannelError, OutreachNotEligible
 from .templates import VARIANT_WELCOME, RenderedMessage, pitch_context, render, render_email
@@ -73,6 +73,14 @@ LIVE_KEY_SUFFIX = ":live"
 #: cancelled mid-send): :func:`release_stale_claims` settles it.
 STALE_CLAIM_AFTER = timedelta(minutes=15)
 INTERRUPTED = "the send was interrupted before the provider answered"
+#: A live first touch whose newest website-check evidence is older than this is held and its lead re-checked
+#: before anything is sent: the pitch's website claim must be current, not weeks old (a practice backlog).
+STALE_VERDICT_AFTER = timedelta(days=21)
+#: ``OutreachMessage.error`` of a live first touch made from a practice (DRY_RUN) backlog: only the owner's own
+#: approval sends it (the pitch's and autopilot's automatic approval skip it), so going live never turns the
+#: whole practice backlog into live pitches at once.
+PRACTICE_BACKLOG = "practice backlog: approve to send it live"
+STALE_VERDICT_NOTE = "website check older than 21 days; re-checking before a live first pitch"
 DRY_RUN_RENDERED = "rendered during DRY_RUN (a live pitch re-renders it before any live send)"
 
 
@@ -164,6 +172,24 @@ def reverify_pending(lead: BusinessLead) -> bool:
     no re-check has confirmed it yet (the pipeline's re-check removes the flag). Such a lead is never queued or
     sent."""
     return bool((lead.provenance or {}).get("reverify"))
+
+
+async def verdict_age(session: AsyncSession, lead: BusinessLead, now: datetime) -> timedelta:
+    """How old the lead's website verdict is: the newest verification evidence (or the lead's creation when it
+    has none, such as a lead entered by hand)."""
+    newest = await session.scalar(select(func.max(VerificationEvidence.created_at))
+                                  .where(VerificationEvidence.lead_id == lead.id))
+    when = newest or lead.created_at
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return now - when
+
+
+def flag_stale_verdict(lead: BusinessLead, now: datetime) -> None:
+    """Put the lead's website claim up for re-checking (the pipeline's re-verification step clears the flag)."""
+    lead.provenance = {**(lead.provenance or {}),
+                       "reverify": {"reason": "stale_verdict", "previous_website_status": str(lead.website_status),
+                                    "at": now.isoformat()}}
 
 
 def _email_address(lead: BusinessLead) -> str | None:
@@ -266,7 +292,7 @@ async def queue_after_rehearsal(session: AsyncSession, lead: BusinessLead, setti
     message = OutreachMessage(
         id=message_id, lead_id=lead.id, campaign_id=lead.campaign_id, channel=chosen, to_address=address,
         subject=rendered.subject, body=rendered.body, variant=rendered.variant, touch=1,
-        status=OutreachStatus.QUEUED if settings.require_approval else OutreachStatus.APPROVED,
+        status=OutreachStatus.QUEUED, error=PRACTICE_BACKLOG,  # the owner approves a practice backlog
         dry_run=False, idempotency_key=key, scheduled_at=now)
     try:
         async with session.begin_nested():
@@ -369,7 +395,8 @@ async def rerender(session: AsyncSession, message_id: str, settings: Settings, *
                    now: datetime | None = None) -> OutreachMessage:
     """Re-render an unsent QUEUED/APPROVED/BLOCKED message in place with the current settings (operator identity,
     signed unsubscribe link, preview URL), for example after a live gate blocked it. Keeps its id and
-    idempotency key; the status becomes QUEUED (or APPROVED when REQUIRE_APPROVAL is off). Does not commit.
+    idempotency key; the status becomes QUEUED (or APPROVED when REQUIRE_APPROVAL is off; a practice first touch
+    made live always waits for approval, marked PRACTICE_BACKLOG). Does not commit.
     Raises :class:`OutreachNotEligible` (missing, not_pending, state, suppressed, compliance)."""
     now = now or utcnow()
     message = await session.get(OutreachMessage, message_id, populate_existing=True)
@@ -402,9 +429,10 @@ async def rerender(session: AsyncSession, message_id: str, settings: Settings, *
     message.subject = rendered.subject
     message.body = rendered.body
     message.variant = rendered.variant
-    message.status = OutreachStatus.QUEUED if settings.require_approval else OutreachStatus.APPROVED
+    backlog = bool(message.dry_run) and not settings.dry_run and message.touch == 1
+    message.status = (OutreachStatus.QUEUED if settings.require_approval or backlog else OutreachStatus.APPROVED)
     message.dry_run = settings.dry_run
-    message.error = None
+    message.error = PRACTICE_BACKLOG if backlog else None
     message.scheduled_at = now
     await session.flush()
     return message
@@ -725,6 +753,11 @@ async def send_due(session: AsyncSession, settings: Settings, *,
         stmt = stmt.where(OutreachMessage.dry_run.is_(True))
     else:  # the owner's self-test business is never sent anything for real (wse.app.selftest)
         stmt = stmt.where(OutreachMessage.lead_id.not_in(test_lead_ids()))
+        paused = await reputation.pause_reason(session, settings, now)
+        if paused is not None:  # bounces or complaints ran high: only a paying customer's welcome email goes out
+            report.note(paused)
+            await session.commit()
+            stmt = stmt.where(OutreachMessage.variant == VARIANT_WELCOME)
     if campaign_id is not None:
         stmt = stmt.where(OutreachMessage.campaign_id == campaign_id)
     if lead_ids is not None:
@@ -779,6 +812,13 @@ async def _send_one(session: AsyncSession, settings: Settings, message_id: str,
     if reverify_pending(lead):
         # A new listing withdrew the lead's website claim: nothing is sent until the re-check confirms it.
         report.note("website re-verification pending; message held")
+        report.deferred += 1
+        return "skip"
+    if (live and message.touch == 1 and message.variant != VARIANT_WELCOME
+            and await verdict_age(session, lead, now) > STALE_VERDICT_AFTER):
+        flag_stale_verdict(lead, now)
+        await session.commit()
+        report.note(STALE_VERDICT_NOTE)
         report.deferred += 1
         return "skip"
 
@@ -901,5 +941,6 @@ __all__ = [
     "WARMUP_START", "WARMUP_STEP", "approve", "cancel_pending", "has_stop_event", "idempotency_key",
     "latest_preview", "live_contact_made", "not_welcome", "queue_after_rehearsal", "queue_outreach",
     "release_stale_claims", "rerender",
-    "resolve_unknown_delivery", "reverify_pending", "schedule_followups", "send_due", "sequence_key", "warmup_cap",
+    "resolve_unknown_delivery", "reverify_pending", "PRACTICE_BACKLOG", "STALE_VERDICT_AFTER", "verdict_age",
+    "schedule_followups", "send_due", "sequence_key", "warmup_cap",
 ]

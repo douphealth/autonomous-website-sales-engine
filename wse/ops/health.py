@@ -42,10 +42,6 @@ def check(store: Store) -> dict:
                        FROM source_calls WHERE provider='web' AND ts > strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 day')""")
     if web["n"] and (web["bad"] or 0) / web["n"] > 0.5:
         issues.append(("warn", f"web error rate {(web['bad'] or 0) / web['n']:.0%} in 24 h"))
-    budget = config.settings()["budgets"]["dataforseo_usd"]
-    spend = store.spend("dataforseo")
-    if spend > budget:
-        issues.append(("critical", f"DataForSEO spend {spend:.2f} exceeds cap {budget:.2f}"))
     free_gb = shutil.disk_usage(config.data_dir()).free / 1e9
     if free_gb < 5:
         issues.append(("critical" if free_gb < 1 else "warn", f"low disk: {free_gb:.1f} GB free"))
@@ -63,8 +59,7 @@ def check(store: Store) -> dict:
         issues.append(("warn", "no backup in 36 h"))
     status = "critical" if any(s == "critical" for s, _ in issues) else "warn" if issues else "ok"
     report = {"status": status, "checked_at": now_iso(), "issues": [{"severity": s, "message": m} for s, m in issues],
-              "last_cycle_age_h": age, "last_backup_age_h": b_age, "disk_free_gb": round(free_gb, 1),
-              "dataforseo_spend_usd": round(spend, 4)}
+              "last_cycle_age_h": age, "last_backup_age_h": b_age, "disk_free_gb": round(free_gb, 1)}
     if status != "ok":
         alert(store, report)
     return report

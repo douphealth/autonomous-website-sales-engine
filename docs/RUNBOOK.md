@@ -41,7 +41,6 @@ Overlapping cycles are prevented by `data/.cycle.lock` (taken over if its PID is
 | Send live email | set `outreach.mode="live"` in settings **and** `WSE_OUTREACH_MODE=live` + SMTP env, then `python -m wse outreach send --live` | Triple opt-in; sandbox otherwise |
 | Phone outreach | Use generated call scripts; scrub numbers against the National DNC Registry; human-dialed only | TCPA |
 | Live payments | `STRIPE_SECRET_KEY=sk_live_…` **and** `WSE_PAYMENTS_LIVE=1` | Test keys default; live refused otherwise |
-| Paid data (DataForSEO) | `DATAFORSEO_LOGIN/PASSWORD`; cap `budgets.dataforseo_usd` (default 5.00) | Spend authorization |
 | Public demo hosting | Set `deploy.demo_base_url`, then `python -m wse export-demos --upload --project <name>` with `CLOUDFLARE_API_TOKEN`/`CLOUDFLARE_ACCOUNT_ID` (Direct Upload to a separate, neutrally named project; see [CLOUDFLARE_PAGES.md](CLOUDFLARE_PAGES.md)) | External publication |
 | Independent lead audit | `python -m wse audit export --n 50`, look each business up (name + city, then the phone number), fill the result file, `python -m wse audit import --file … --source operator_audit_v1` | Required before outreach may claim "no website" |
 
@@ -58,7 +57,7 @@ Overlapping cycles are prevented by `data/.cycle.lock` (taken over if its PID is
 * **Lead audit** (verifies individual leads): `audit export` writes `data/audits/<name>.worksheet.json` with the top unaudited qualified absence leads. For each, record `has_website` (yes / no / unclear), `website_url`, `operating`, `trade_fit`, `franchise`, `evidence` (queries and URLs consulted) and `notes`. Directories, social profiles and marketplaces are not websites; a domain that no longer resolves or returns 404 is not a working website. Import rejects the whole file if any row is invalid; `unclear` writes no label. Then `resolve` and `score`.
 * **Blinded controls:** mix a few businesses with phone-verified sites into each worksheet (shuffled, same fields) so the auditor's own miss rate is measured; see `docs/BENCHMARKS.md` for the last audit's control recall.
 * **Random calibration audit** (sets the absence model's decision value): a seeded random sample of screened-clear clusters, recorded under `meta.absence_audit:<policy signature>`; at least 20 decided items. Never use rank-selected lead audits for calibration.
-* Automated search engines throttle scripted queries; if results turn irrelevant or a challenge appears, stop. Do not work around bot defenses. Paid SERP/listing APIs (DataForSEO, capped by `budgets.dataforseo_usd`) are the sanctioned automated route once the account has balance.
+* Automated search engines throttle scripted queries; if results turn irrelevant or a challenge appears, stop. Do not work around bot defenses. DataForSEO is not used and must not be added back; leads qualify on the free checks.
 
 ## 4b. End-to-end sandbox drill
 
@@ -87,5 +86,4 @@ Overlapping cycles are prevented by `data/.cycle.lock` (taken over if its PID is
 | `health` critical: verifier FP > 2 % | `meta.verifier_control` | Stop outreach (don't approve batches); inspect `identity.classify` changes; re-run `benchmark` |
 | Web error rate > 50 % | `source_calls` by outcome | Network/DNS outage; cycles back off naturally; nothing is concluded from failures |
 | Overture snapshot fails | `runs` / stage error | Previous snapshot is kept (atomic swap); retry next cycle |
-| DataForSEO 402 | `source_calls` outcome `http_402` | Account has no balance; paid strategies stop at the first 402 |
 | Disk low | `health` | Prune `fetch_cache` (`DELETE FROM fetch_cache WHERE expires_at < strftime('%s','now')`; `VACUUM`) |
