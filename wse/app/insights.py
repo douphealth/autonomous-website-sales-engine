@@ -74,6 +74,7 @@ from .models import (
 )
 from .outreach.orchestrator import DELIVERY_UNKNOWN
 from .outreach.pitch import current_live_blockers, open_call_tasks
+from .outreach.views import hot_leads
 from .pipeline import RUN_KEY
 from .selftest import is_self_test_limits, real_leads, test_lead_ids
 from .settings import Settings
@@ -1301,6 +1302,18 @@ async def _call_attention(session: AsyncSession, now: datetime) -> list[Attentio
     return items
 
 
+async def _view_attention(session: AsyncSession) -> list[AttentionItem]:
+    """Pitched businesses that opened their preview in two or more different hours and have not replied: call now."""
+    items: list[AttentionItem] = []
+    for lead_id, name, campaign_id, hours, latest in await hot_leads(session, limit=ATTENTION_PER_KIND):
+        items.append(_attention(f"view:{lead_id}", "preview_viewed", "high",
+                                f"{_name(name)} opened their preview {hours} times: call now",
+                                "A person opened it in different hours (bots and link scanners are not counted). "
+                                "Call while it is fresh, then record how it went.", aware(latest), "open_lead",
+                                campaign_id=campaign_id, lead_id=lead_id))
+    return items
+
+
 async def _delivery_attention(session: AsyncSession) -> list[AttentionItem]:
     rows = await session.execute(
         select(OutreachMessage.id, OutreachMessage.lead_id, OutreachMessage.campaign_id, OutreachMessage.sent_at,
@@ -1361,6 +1374,7 @@ async def attention(session: AsyncSession, settings: Settings, *, now: datetime 
     items += await _failed_campaign_attention(session, now)
     items += await _approval_attention(session)
     items += await _call_attention(session, now)
+    items += await _view_attention(session)
     items += await _setup_attention(session, settings, now)
     epoch = datetime.min.replace(tzinfo=UTC)
     items.sort(key=lambda i: (i["at"] or epoch, i["id"]), reverse=True)

@@ -31,6 +31,7 @@ from api.routes.campaigns import event_stream
 from api.serialize import csv_safe
 from tests.app.factories import make_campaign, make_lead
 from tests.app.test_phase5_support import OPERATOR_ADDRESS, REPLY_SECRET, STRIPE_SECRET, live_settings
+from wse.app.insights import attention
 from wse.app.models import (
     BusinessLead,
     Campaign,
@@ -51,6 +52,7 @@ from wse.app.models import (
 from wse.app.outreach.inbound import sign_generic
 from wse.app.outreach.orchestrator import DELIVERY_UNKNOWN
 from wse.app.outreach.tokens import make_unsubscribe_token
+from wse.app.outreach.views import record_view
 from wse.app.previews.cloudflare import PREVIEW_TTL_DAYS
 from wse.app.settings import Settings, normalize_origin
 from wse.app.states import LeadState, ReasonCode
@@ -1329,3 +1331,47 @@ async def test_lead_detail_says_whether_a_web_search_confirmed_no_website(api: A
                               .values(website_status=WebsiteStatus.POOR_SITE))
         await session.commit()
     assert (await api.client.get(f"/api/leads/{lead.id}")).json()["absence_check"] == "not_applicable"
+
+
+BROWSER = {"user-agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148"}
+
+
+async def test_preview_views_count_people_after_a_live_send_and_flag_a_call(
+        settings: Settings, session_factory: async_sessionmaker[AsyncSession], tmp_path: Path) -> None:
+    """A person opening a pitched business's preview is counted once per hour; bots, link scanners, the dashboard's
+    frame and views before any live send are not. Views in two different hours put "call now" on the attention list.
+    """
+    async with serve(settings, session_factory, tmp_path) as api:
+        lead = await add_lead(api.sf, await add_campaign(api.sf), 1, state=LeadState.PITCHED, phone="+16145550101")
+        remote = api.as_client(REMOTE)
+
+        async def views() -> int:
+            async with api.sf() as session:
+                return int(await session.scalar(select(func.count()).select_from(ConversionEvent).where(
+                    ConversionEvent.lead_id == lead.id, ConversionEvent.kind == ConversionKind.PREVIEW_VIEW)) or 0)
+
+        assert (await remote.get(f"/preview/{lead.slug}/", headers=BROWSER)).status_code == 200
+        assert await views() == 0  # nothing was sent for real yet: the owner checking it is not interest
+        sent = utcnow() - timedelta(hours=3)
+        async with api.sf() as session:
+            session.add(OutreachMessage(lead_id=lead.id, campaign_id=lead.campaign_id, channel=Channel.EMAIL, touch=1,
+                                        status=OutreachStatus.SENT, dry_run=False, to_address="owner@example.invalid",
+                                        subject="s", body="b", idempotency_key=f"view-test-{lead.id}", sent_at=sent))
+            await session.commit()
+        for headers in ({"user-agent": "Mozilla/5.0 (compatible; Googlebot/2.1)"},
+                        {"user-agent": "Proofpoint URL Defense"}, {**BROWSER, "sec-fetch-dest": "iframe"}, {}):
+            assert (await remote.get(f"/preview/{lead.slug}/", headers=headers)).status_code == 200
+        assert await views() == 0
+        assert (await remote.get(f"/preview/{lead.slug}/", headers=BROWSER)).status_code == 200
+        assert (await remote.get(f"/preview/{lead.slug}", headers=BROWSER)).status_code == 200
+        assert await views() == 1  # once per hour
+        async with api.sf() as session:
+            assert all(i["kind"] != "preview_viewed" for i in (await attention(session, api.settings))["items"])
+            fresh = await session.get(BusinessLead, lead.id)
+            assert fresh is not None
+            assert await record_view(session, fresh, BROWSER, now=utcnow() + timedelta(hours=1))
+            await session.commit()
+            items = [i for i in (await attention(session, api.settings))["items"]
+                     if i["kind"] == "preview_viewed"]
+        assert len(items) == 1 and items[0]["lead_id"] == lead.id and items[0]["priority"] == "high"
+        assert "call now" in items[0]["title"]

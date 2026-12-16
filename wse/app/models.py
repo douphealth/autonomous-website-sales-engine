@@ -162,6 +162,9 @@ class ConversionKind(StrEnum):
     #: (wse.app.outreach.payments). A pending payment stops the pitches like a payment does.
     PAYMENT_PENDING = "PAYMENT_PENDING"
     PAYMENT_FAILED = "PAYMENT_FAILED"
+    #: A person opened a pitched business's preview (wse.app.outreach.views; one per lead per hour). Never a stop
+    #: event and never a reply. A string too: no DDL change.
+    PREVIEW_VIEW = "PREVIEW_VIEW"
 
 
 class SuppressionKind(StrEnum):
