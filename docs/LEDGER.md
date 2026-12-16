@@ -20,7 +20,7 @@ Baseline inherited: commit `9c94297` (plumbing/electrical pilots, 71 tests, 0 in
 | Operating status and legitimacy | **Validated** (partial coverage) | Overture status/confidence/datasets feed gates; audits add closed / franchise / wrong-trade disqualifiers. No registry check (see blockers) |
 | Evidence provenance | **Validated** | Every evidence row: source, strategy, subject, state, detail, run id, expiry; append-only event ledger |
 | Robots/SSRF-safe crawling at scale | **Validated** | RFC 9309 semantics, IP pinning per redirect hop, total deadline, separate page cache; 42,423 live fetches, $0 |
-| Paid search/listing verification (DataForSEO) | **Blocked** | Adapter with $5 hard cap implemented and tested offline; the provider (direct API and connector) returns HTTP 402: no account balance |
+| Paid search/listing verification (DataForSEO) | **Removed** | The adapter was deleted (December 2026): DataForSEO is not used; it had only ever returned HTTP 402 (no balance), so no data came from it |
 | Automated web-search audits | **Blocked** | Assistant WebSearch backend fails (model configuration error); Bing returns unrelated results to scripted batches, so the audit stopped rather than circumvent it |
 | OSM / Overpass / Geofabrik cross-check | Pending | Legacy pilot retained; not integrated as a strategy |
 
@@ -96,7 +96,7 @@ An independent review of the fetcher, payments, outreach, compliance and privacy
 
 ## Blockers that need you
 
-1. **Independent verification beyond 49 leads**: either add balance to the DataForSEO account (the $5 cap stays enforced), fix the assistant WebSearch backend, or complete the exported worksheet yourself (`python -m wse audit import --file … --source operator_audit_v1`).
+1. **Independent verification beyond 49 leads**: fix the assistant WebSearch backend, or complete the exported worksheet yourself (`python -m wse audit import --file … --source operator_audit_v1`).
 2. **Operator identity and sending**: business name, postal address, reply address, SMTP/sending domain in `data/settings.json` and environment.
 3. **Preview hosting**: a Cloudflare API token (Account → Cloudflare Pages → Edit) and account ID for a separate, neutrally named Direct Upload project or a custom domain ([CLOUDFLARE_PAGES.md](CLOUDFLARE_PAGES.md)). The Git-connected project only serves the repository's noindex shell.
 4. **Payments**: Stripe account; test keys first, then `WSE_PAYMENTS_LIVE=1` when you decide to go live.

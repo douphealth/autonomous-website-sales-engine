@@ -48,7 +48,7 @@ def blocks(state: str, detail: dict | None) -> bool:
     return False
 
 
-LABEL_SOURCES = {"overture_listed+live_identity", "operator_confirmed", "customer_confirmed", "dataforseo_listing+live_identity"}
+LABEL_SOURCES = {"overture_listed+live_identity", "operator_confirmed", "customer_confirmed"}
 POLICIES = {
     "champion_candidate": ("email_domain_v1", "cc_exact_v1"),
     "challenger_candidate": ("email_domain_v1", "cc_exact_v1", "cc_fuzzy_v1"),
