@@ -24,8 +24,9 @@ engine: their verdicts are 17 days old and the engine holds any first pitch whos
 
 ## One offer, stated up front
 
-Pick one offer for the whole pilot; do not test offers at this size (50 pitches cannot separate 1% from 2%).
-The price and what is included appear in the email, on the preview's claim bar and on the claim page.
+**Chosen 2026-12-16: `care`, $99/month with no setup fee** (`OFFER=care`, the default). One offer for the whole
+pilot; do not test offers at this size (50 pitches cannot separate 1% from 2%). The price and what is included
+appear in the first email, the last follow-up, the preview's claim bar and the claim page.
 
 | Offer (already in `wse/config.py`) | Price | For |
 |---|---|---|
@@ -33,16 +34,15 @@ The price and what is included appear in the email, on the preview's claim bar a
 | `growth` "Site + hosting & updates" | $999 + $49/month | most revenue per sale, biggest first ask |
 | `care` "Managed site, no setup fee" | $99/month | lowest first ask, recurring |
 
-## Build before the first send (code, no cost)
+## Built for the pilot (code, no cost)
 
-1. `wse campaign import-legacy`: copy the 365 verified Ohio leads into one VPS campaign and re-verify them with the
-   current free checks. Verdicts and pitch wording come from the fresh check, never the old one.
-2. Price and what's included in the pitch email, the claim bar and the claim page; one next step (reply) everywhere.
-3. Follow-ups: 3 touches (day 0, 4, 10) instead of 2; the last one says it is the last.
-4. Preview views: count each preview's opens server-side, and list a lead whose preview was opened twice in the
-   attention list as "call now".
-5. Pilot report: per arm, sent → delivered → opened preview → replied → positive → call → paid, each with a 95%
-   Wilson interval; owner minutes logged per lead; spend and cost per positive reply.
+| Item | How to use it |
+|---|---|
+| Import the Ohio leads | On this PC: `python -m wse.app.cli legacy-export --out ohio.json` (336 records). On the VPS: copy it to the engine's `/data/imports/`, then one campaign per trade with `--region "-84.82,38.40,-80.52,42.33" --profession plumber --limits '{"sources": ["import"], "import_file": "ohio.json", "allow_large_region": true}'`. Every business is verified again; nothing is fetched to find them. |
+| Price everywhere | `OFFER` (default `care`): first email, last follow-up, claim bar and claim page. Preview QA accepts only that price. |
+| Follow-ups | 3 touches: day 0, day 4, day 10. The last says it is the last. |
+| Preview views | A person's view of a pitched preview is counted (once per hour; bots, scanners and the first 10 minutes after a send are not). Two different hours puts "call now" at the top of the attention list. |
+| Pilot report | `python -m wse.app.cli pilot-report` or `GET /api/pilot-report`: live funnel per channel with 95% intervals, owner minutes, spend and which stop rule applies. Log your minutes on each lead page ("Log my time"). |
 
 ## Owner setup (in parallel)
 
