@@ -130,7 +130,9 @@ async def test_a_monthly_plan_renews_fails_and_ends(session: AsyncSession, setti
     assert any(t.startswith("Renewal paid by") for t in feed)
     assert any(t.startswith("Renewal payment failed for") for t in feed)
     assert any(t.startswith("Monthly plan ended for") for t in feed)
-    assert [k for k, _ in await _kinds(session)] == ["PAYMENT", "RENEWAL", "RENEWAL_FAILED", "SUBSCRIPTION_ENDED"]
+    # Sorted: events recorded within the same clock tick share a timestamp, so their stored order is not defined.
+    assert sorted(k for k, _ in await _kinds(session)) == sorted(
+        ["PAYMENT", "RENEWAL", "RENEWAL_FAILED", "SUBSCRIPTION_ENDED"])
 
 
 async def test_refunds_come_off_revenue_once_and_a_full_refund_ends_the_sale(session: AsyncSession,
