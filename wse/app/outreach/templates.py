@@ -31,6 +31,10 @@ VARIANT_NO_SITE = "no_site_verified"
 VARIANT_NEUTRAL = "neutral"
 VARIANT_OUTDATED = "outdated_site"
 VARIANT_FOLLOW_UP = "follow_up"
+#: The third and last email touch: says it is the last one.
+VARIANT_LAST = "last_touch"
+#: Touches in an email sequence (the first pitch and two follow-ups).
+LAST_TOUCH = 3
 VARIANT_SMS = "sms_consented"
 #: The after-sale welcome email to a paying customer (:mod:`wse.app.outreach.aftersale`): not a pitch, so pitch
 #: runs never re-render it, payment never cancels it and its send never moves the lead.
@@ -44,6 +48,7 @@ SUBJECTS: Mapping[str, str] = {
     VARIANT_NEUTRAL: "A free website preview for {business_name}",
     VARIANT_OUTDATED: "A free redesign preview for {business_name}",
     VARIANT_FOLLOW_UP: "Following up: website preview for {business_name}",
+    VARIANT_LAST: "Last note: website preview for {business_name}",
 }
 
 #: Audit issue code -> what the redesign pitch says about it, most persuasive first (at most three are used).
@@ -109,6 +114,15 @@ BODIES: Mapping[str, str] = {
         "Just following up on the free website preview I built for {business_name}:\n"
         "{preview_url}\n\n"
         "Happy to adjust anything, or to leave it there if it's not a fit. Reply \"no thanks\" and I'll stop.\n\n"
+        "Thanks,\n{sender_name}\n"
+    ),
+    VARIANT_LAST: (
+        "Hi,\n\n"
+        "This is my last email about the free website preview I built for {business_name}:\n"
+        "{preview_url}\n\n"
+        "{offer_line}"
+        "If you'd like it, just reply and I'll set it up. If not, I won't write again, and the preview comes down "
+        "on its own.\n\n"
         "Thanks,\n{sender_name}\n"
     ),
 }
@@ -249,7 +263,9 @@ def _fields(ctx: PitchContext, settings: Settings) -> dict[str, str]:
 
 
 def render_email(ctx: PitchContext, settings: Settings, *, touch: int, unsubscribe_url: str) -> RenderedMessage:
-    if touch > 1:
+    if touch >= LAST_TOUCH:
+        variant = VARIANT_LAST
+    elif touch > 1:
         variant = VARIANT_FOLLOW_UP
     elif ctx.site_address and ctx.site_problems:
         variant = VARIANT_OUTDATED

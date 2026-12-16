@@ -48,13 +48,15 @@ from ..states import InvalidTransition, LeadState, ReasonCode, can_transition, t
 from . import guards, reputation
 from .channels import DryRunChannel, OutboundMessage, OutreachChannel, build_channels, e164
 from .errors import ChannelError, OutreachNotEligible
-from .templates import VARIANT_WELCOME, RenderedMessage, pitch_context, render, render_email
+from .templates import LAST_TOUCH, VARIANT_WELCOME, RenderedMessage, pitch_context, render, render_email
 from .tokens import LINK_TOKEN, unsubscribe_url
 
 log = logging.getLogger("wse.app.outreach")
 
 FOLLOWUP_AFTER_DAYS = 4  # the engine's first follow-up interval (wse.config DEFAULT_SETTINGS outreach.followups_days)
-MAX_TOUCHES = 2
+#: Days after the previous touch that each follow-up goes out: touch 2 on day 4, touch 3 (the last) on day 10.
+FOLLOWUP_GAP_DAYS: dict[int, int] = {2: FOLLOWUP_AFTER_DAYS, 3: 6}
+MAX_TOUCHES = LAST_TOUCH
 #: Warm-up ramp: day 1 allows WARMUP_START sends, each later day WARMUP_STEP more, never above DAILY_SEND_CAP.
 WARMUP_START = 5
 WARMUP_STEP = 5
@@ -476,25 +478,36 @@ async def resolve_unknown_delivery(session: AsyncSession, message_id: str, *, de
 
 
 async def schedule_followups(session: AsyncSession, settings: Settings, *, now: datetime | None = None,
-                             after_days: int = FOLLOWUP_AFTER_DAYS, max_touches: int = MAX_TOUCHES
+                             after_days: int | None = None, max_touches: int = MAX_TOUCHES
                              ) -> list[OutreachMessage]:
-    """Draft the next email touch for PITCHED leads whose last touch went out ``after_days`` ago, unless they
-    replied, opted out, bounced, paid or are suppressed. Only sends in the current mode count. Does not commit."""
+    """Draft the next email touch for PITCHED leads whose last touch went out long enough ago
+    (:data:`FOLLOWUP_GAP_DAYS`, or ``after_days`` for every touch), unless they replied, opted out, bounced, paid or
+    are suppressed. Only sends in the current mode count. Does not commit."""
     now = now or utcnow()
     sent_status = OutreachStatus.SENT_DRY_RUN if settings.dry_run else OutreachStatus.SENT
-    cutoff = now - timedelta(days=after_days)
+
+    def gap(touch: int) -> int:
+        return after_days if after_days is not None else FOLLOWUP_GAP_DAYS.get(touch, max(FOLLOWUP_GAP_DAYS.values()))
+
+    cutoff = now - timedelta(days=min((gap(t) for t in range(2, max_touches + 1)), default=0))
     rows = await session.execute(
-        select(OutreachMessage, BusinessLead).join(BusinessLead, BusinessLead.id == OutreachMessage.lead_id).where(
+        select(OutreachMessage, BusinessLead, OutreachMessage.sent_at).join(
+            BusinessLead, BusinessLead.id == OutreachMessage.lead_id).where(
             BusinessLead.state == LeadState.PITCHED, OutreachMessage.status == sent_status,
             OutreachMessage.channel == Channel.EMAIL, OutreachMessage.sent_at <= cutoff,
             OutreachMessage.touch < max_touches, real_leads()))
-    latest: dict[str, tuple[OutreachMessage, BusinessLead]] = {}
-    for message, lead in rows:
+    # sent_at is read from the row: the send step claims with a bulk UPDATE, so a loaded object may still hold None.
+    latest: dict[str, tuple[OutreachMessage, BusinessLead, datetime]] = {}
+    for message, lead, sent_at in rows:
+        if sent_at is None:  # excluded by the query; keeps the type exact
+            continue
         if lead.id not in latest or message.touch > latest[lead.id][0].touch:
-            latest[lead.id] = (message, lead)
+            latest[lead.id] = (message, lead, sent_at)
     created: list[OutreachMessage] = []
-    for last, lead in latest.values():
+    for last, lead, sent_at in latest.values():
         touch = last.touch + 1
+        if sent_at > now - timedelta(days=gap(touch)):
+            continue
         key = await sequence_key(session, lead.id, Channel.EMAIL, touch, dry_run=settings.dry_run)
         if key is None:
             continue
