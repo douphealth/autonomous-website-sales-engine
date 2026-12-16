@@ -73,7 +73,7 @@ async def test_checkouts_tag_the_payment_or_subscription_with_the_business(sessi
     s = dataclasses.replace(settings, stripe_secret_key="sk_test_fixture")
     recorder = Recorder(lambda request: httpx.Response(200, json={
         "id": "cs_test_tag", "object": "checkout.session", "url": "https://checkout.stripe.com/c/pay/cs_test_tag"}))
-    await create_checkout(session, lead, s, http=recorder.client())
+    await create_checkout(session, lead, s, offer="starter", http=recorder.client())
     once = parse_qs(recorder.requests[-1].content.decode())
     assert once["payment_intent_data[metadata][lead_id]"] == [lead.id]
     assert "subscription_data[metadata][lead_id]" not in once

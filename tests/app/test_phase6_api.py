@@ -905,7 +905,7 @@ async def test_opening_a_claim_link_changes_nothing(settings: Settings,
         for _ in range(3):
             page = await api.as_client(REMOTE).get(f"/claim/{lead.slug}")
             assert page.status_code == 200 and "Claim your website" in page.text
-        assert lead.name in page.text and "Launch site: $499.00, paid once." in page.text
+        assert lead.name in page.text and "Managed site, no setup fee: $99.00 a month." in page.text
         assert '<form method="post" action=""><button type="submit">Continue to secure checkout</button>' in page.text
         assert page.headers["cache-control"] == "no-store" and "noindex" in page.headers["x-robots-tag"]
         assert trap.requests == []

@@ -48,13 +48,14 @@ def claim_unavailable(contact: str | None) -> HTMLResponse:
     return page("Claim this website", lines)
 
 
-def claim_confirm(business: str, kind: str, terms: tuple[str, str] | None = None) -> HTMLResponse:
+def claim_confirm(business: str, kind: str, terms: tuple[str, str] | None = None,
+                  includes: str = "") -> HTMLResponse:
     """What the owner sees on opening a claim link. Nothing happens until they press the button (a GET never starts
     a checkout: email security scanners open every link). ``kind`` is stripe | payment_link | booking."""
     lines = [f"This is the website we made for {business}."]
-    if kind == "stripe" and terms is not None:
+    if kind in ("stripe", "payment_link") and terms is not None:
         label, price = terms
-        lines += [f"{label}: {price}.",
+        lines += [f"{label}: {price}." + (f" Includes {includes}." if includes else ""),
                   "You will confirm and pay on Stripe's secure checkout page. Nothing is charged until you do."]
         button = "Continue to secure checkout"
     elif kind == "payment_link":

@@ -142,7 +142,7 @@ async def test_checkout_session_via_stripe_api(session: AsyncSession, settings: 
         "id": "cs_test_fixture", "object": "checkout.session",
         "url": "https://checkout.stripe.com/c/pay/cs_test_fixture"}))
     now = 1_800_000_123  # 2027-01-15 08:02:03 UTC
-    result = await create_checkout(session, lead, s, http=recorder.client(), now_ts=now)
+    result = await create_checkout(session, lead, s, offer="starter", http=recorder.client(), now_ts=now)
     assert (result.provider, result.session_id, result.mode) == ("stripe", "cs_test_fixture", "test")
     assert result.url == "https://checkout.stripe.com/c/pay/cs_test_fixture"
     (request,) = recorder.requests
@@ -161,7 +161,7 @@ async def test_checkout_session_via_stripe_api(session: AsyncSession, settings: 
     assert 3600 <= int(form["expires_at"][0]) - now <= 7200
     first_key = request.headers["Idempotency-Key"]
 
-    again = await create_checkout(session, lead, s, http=recorder.client(), now_ts=now + 600)
+    again = await create_checkout(session, lead, s, offer="starter", http=recorder.client(), now_ts=now + 600)
     assert again.session_id == "cs_test_fixture" and recorder.requests[-1].headers["Idempotency-Key"] == first_key
     assert await _count(session, ConversionKind.CHECKOUT_STARTED) == 1
 

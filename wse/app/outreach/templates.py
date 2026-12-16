@@ -22,6 +22,7 @@ from typing import Any
 
 from ...sitegen.content import display_name
 from ...text import host_of
+from .. import offers
 from ..models import BusinessLead, Channel, PreviewSite, WebsiteStatus
 from ..professions import resolve as resolve_profession
 from ..settings import Settings
@@ -73,8 +74,9 @@ BODIES: Mapping[str, str] = {
         "{screenshot_line}\n"
         "The preview isn't your live site and is hidden from search engines. It uses your public listing "
         "details plus draft text you can change, and I'm happy to adjust anything.\n\n"
-        "If you'd like it live on your domain, just reply to this email. If not, no problem: reply "
-        "\"no thanks\" and I won't follow up.\n\n"
+        "{offer_line}"
+        "If you'd like it live, just reply to this email or press Claim on the preview. If not, no "
+        "problem: reply "        "\"no thanks\" and I won't follow up.\n\n"
         "Thanks,\n{sender_name}\n"
     ),
     VARIANT_NO_SITE: (
@@ -85,8 +87,9 @@ BODIES: Mapping[str, str] = {
         "{screenshot_line}\n"
         "The preview isn't your live site and is hidden from search engines. It uses your public listing "
         "details plus draft text you can change, and I'm happy to adjust anything.\n\n"
-        "If you'd like it live on your own domain, just reply to this email. If not, no problem: reply "
-        "\"no thanks\" and I won't follow up.\n\n"
+        "{offer_line}"
+        "If you'd like it live, just reply to this email or press Claim on the preview. If not, no "
+        "problem: reply "        "\"no thanks\" and I won't follow up.\n\n"
         "Thanks,\n{sender_name}\n"
     ),
     VARIANT_NEUTRAL: (
@@ -96,8 +99,9 @@ BODIES: Mapping[str, str] = {
         "{screenshot_line}\n"
         "The preview isn't your live site and is hidden from search engines. It uses your public listing "
         "details plus draft text you can change, and I'm happy to adjust anything.\n\n"
-        "If you'd like it live on your own domain, just reply to this email. If not, no problem: reply "
-        "\"no thanks\" and I won't follow up.\n\n"
+        "{offer_line}"
+        "If you'd like it live, just reply to this email or press Claim on the preview. If not, no "
+        "problem: reply "        "\"no thanks\" and I won't follow up.\n\n"
         "Thanks,\n{sender_name}\n"
     ),
     VARIANT_FOLLOW_UP: (
@@ -219,6 +223,18 @@ def _operator(settings: Settings) -> dict[str, str]:
     }
 
 
+def offer_line(settings: Settings) -> str:
+    """The price and what it covers, stated in the first email so it is never a surprise at checkout ("" for an
+    unknown offer, which the settings check makes impossible)."""
+    try:
+        label, price = offers.terms(settings.offer)
+        covered = offers.includes(settings.offer)
+    except KeyError:
+        return ""
+    return f"The price, if you want it: {price} ({label[:1].lower() + label[1:]})." + (
+        f" That covers {covered}." if covered else "") + "\n\n"
+
+
 def _fields(ctx: PitchContext, settings: Settings) -> dict[str, str]:
     return {
         "business_name": ctx.business_name, "city": ctx.city, "preview_url": ctx.preview_url,
@@ -227,6 +243,7 @@ def _fields(ctx: PitchContext, settings: Settings) -> dict[str, str]:
         "site_address": ctx.site_address,
         "site_problems": "".join(f"- {clean(p, 160)}\n" for p in ctx.site_problems),
         "site_problems_intro": "something" if len(ctx.site_problems) == 1 else "a few things",
+        "offer_line": offer_line(settings),
         **_operator(settings),
     }
 

@@ -11,11 +11,11 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Resp
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from wse.app import offers
 from wse.app.models import BusinessLead, ConversionEvent, ConversionKind, PreviewSite, utcnow
 from wse.app.outreach.errors import ChannelError, ConfigError
 from wse.app.outreach.inbound import remove_preview, unsubscribe
 from wse.app.outreach.payments import (
-    DEFAULT_OFFER,
     client_reference,
     create_checkout,
     offer_terms,
@@ -150,12 +150,14 @@ async def claim_page(slug: str, state: StateDep, session: SessionDep) -> Respons
     if kind is None:
         return pages.claim_unavailable(state.settings.operator_reply_email)
     terms = None
-    if kind == "stripe":
+    if kind in ("stripe", "payment_link"):  # a Payment Link must charge the OFFER price (checked on payment)
         try:
-            terms = offer_terms(DEFAULT_OFFER)
+            terms = offer_terms(state.settings.offer)
         except ConfigError:
-            kind = "payment_link" if state.settings.stripe_payment_link else "booking"
-    return pages.claim_confirm(lead.name, kind, terms)
+            if kind == "stripe":
+                kind = "payment_link" if state.settings.stripe_payment_link else "booking"
+    includes = offers.includes(state.settings.offer) if terms is not None else ""
+    return pages.claim_confirm(lead.name, kind, terms, includes)
 
 
 @router.post("/claim/{slug}")
@@ -172,7 +174,7 @@ async def claim(slug: str, state: StateDep, session: SessionDep) -> Response:
     kind = "none"
     if settings.stripe_secret_key:
         try:
-            result = await create_checkout(session, lead, settings, offer=DEFAULT_OFFER, http=state.http)
+            result = await create_checkout(session, lead, settings, offer=state.settings.offer, http=state.http)
             target, kind = result.url, "stripe"
         except (ConfigError, ChannelError) as exc:
             log.warning("claim: checkout session unavailable (%s)", type(exc).__name__)

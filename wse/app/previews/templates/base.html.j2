@@ -23,7 +23,8 @@
 {% if not final %}<aside id="claim-bar" aria-label="Preview notice" class="sticky top-0 z-50 bg-ink text-white shadow-md">
   <div class="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2 text-sm sm:text-base">
     <p>Unofficial free preview made for <strong>{{ biz.name }}</strong> by {{ maker }}. Not created or endorsed by {{ biz.name }}.</p>
-    <a class="inline-flex min-h-10 items-center rounded-full bg-accent px-4 py-1.5 font-bold text-accent-ink hover:brightness-95" href="{{ claim_url }}" rel="noopener">Claim this website</a>
+    <div class="flex flex-wrap items-center gap-x-4 gap-y-2">{% if offer %}<span class="text-sm">{{ offer }}</span>{% endif %}
+    <a class="inline-flex min-h-10 items-center rounded-full bg-accent px-4 py-1.5 font-bold text-accent-ink hover:brightness-95" href="{{ claim_url }}" rel="noopener">Claim this website</a></div>
   </div>
 </aside>
 {% endif %}<header class="border-b border-line bg-white">

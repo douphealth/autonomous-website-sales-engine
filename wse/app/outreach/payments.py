@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ... import config as engine_config
 from ...sales.payments import verify_signature
+from .. import offers
 from ..alerts import Alert, notify_after_commit
 from ..models import BusinessLead, ConversionEvent, ConversionKind, OutreachStatus
 from ..settings import Settings
@@ -46,8 +47,8 @@ from .templates import preview_url_for
 log = logging.getLogger("wse.app.outreach")
 
 STRIPE_API = "https://api.stripe.com"
-#: The offer the claim page quotes and its checkout sells (``wse.config`` ``pricing.offers``).
-DEFAULT_OFFER = "starter"
+#: The offer used when none is named; the claim page and checkout use ``settings.offer`` (OFFER), default "care".
+DEFAULT_OFFER = "care"
 PAID_EVENTS = frozenset({"checkout.session.completed", "checkout.session.async_payment_succeeded"})
 #: A bank payment (ACH, SEPA, ...) that was started at checkout and then failed: nothing was paid.
 ASYNC_FAILED = "checkout.session.async_payment_failed"
@@ -110,29 +111,17 @@ def payment_link_url(link: str, reference: str) -> str:
 
 
 def _offer(offer: str) -> tuple[dict[str, Any], str]:
-    pricing = engine_config.settings()["pricing"]
-    offers = pricing["offers"]
-    if offer not in offers:
-        raise ConfigError(f"unknown offer {offer!r}")
-    return offers[offer], str(pricing["currency"]).lower()
-
-
-def _money(cents: int, currency: str) -> str:
-    return f"${cents / 100:,.2f}" if currency == "usd" else f"{cents / 100:,.2f} {currency.upper()}"
+    try:
+        return offers.spec(offer)
+    except KeyError:
+        raise ConfigError(f"unknown offer {offer!r}") from None
 
 
 def offer_terms(offer: str = DEFAULT_OFFER) -> tuple[str, str]:
     """The offer's name and price in words, as the claim page shows them before checkout: ("Launch site",
     "$499.00, paid once") or ("Site + hosting & updates", "$999.00 to set up, then $49.00 a month")."""
-    spec, currency = _offer(offer)
-    setup, monthly = int(spec["setup_cents"]), int(spec["monthly_cents"])
-    if monthly and setup:
-        price = f"{_money(setup, currency)} to set up, then {_money(monthly, currency)} a month"
-    elif monthly:
-        price = f"{_money(monthly, currency)} a month"
-    else:
-        price = f"{_money(setup, currency)}, paid once"
-    return str(spec["label"]), price
+    _offer(offer)
+    return offers.terms(offer)
 
 
 def expected_charge(offer: str) -> tuple[int, str]:
@@ -172,11 +161,12 @@ def checkout_expiry(now_ts: int) -> int:
 
 
 async def create_checkout(session: AsyncSession, lead: BusinessLead, settings: Settings, *,
-                          offer: str = DEFAULT_OFFER, http: httpx.AsyncClient | None = None,
+                          offer: str | None = None, http: httpx.AsyncClient | None = None,
                           success_url: str | None = None,
                           cancel_url: str | None = None, now_ts: int | None = None) -> CheckoutResult:
     """A checkout URL for ``lead``: a Stripe Checkout Session when STRIPE_SECRET_KEY is set, else the payment
     link. A created session is recorded as a CHECKOUT_STARTED event (idempotent). Does not commit."""
+    offer = offer or settings.offer
     reference = client_reference(lead)
     now_ts = int(time.time()) if now_ts is None else now_ts
     key = settings.stripe_secret_key
@@ -272,11 +262,11 @@ async def _review(session: AsyncSession, obj: dict[str, Any], lead: BusinessLead
         if not started:
             problems.append("this engine did not start that checkout for this business")
     else:
-        offers = engine_config.settings()["pricing"]["offers"]
-        expected = [(name, *expected_charge(name)) for name in offers]
+        names = engine_config.settings()["pricing"]["offers"]
+        expected = [(name, *expected_charge(name)) for name in names]
     if not isinstance(amount, int) or isinstance(amount, bool) or not any(
             amount == cents and currency == code for _, cents, code in expected):
-        prices = " or ".join(f"{name} {_money(cents, code)}" for name, cents, code in expected)
+        prices = " or ".join(f"{name} {offers.money(cents, code)}" for name, cents, code in expected)
         problems.append(f"the amount charged{_amount_text(amount, currency)} does not match the offer ({prices})")
     mode = obj.get("mode")
     if isinstance(offer, str) and isinstance(mode, str):
