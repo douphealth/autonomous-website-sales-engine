@@ -47,6 +47,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from . import calibration, db, professions, release_gates
 from .devices import DEFAULT_TTL, MAX_TTL, MIN_TTL, create_pairing_code
+from .discovery.imported import export_legacy
 from .models import Campaign, CampaignStatus
 from .outreach.pitch import pitch_campaign
 from .pipeline import (
@@ -112,6 +113,10 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--n", type=_positive_int, default=100, help="sample size (default 100)")
     export.add_argument("--seed", type=int, default=1, help="random seed (default 1)")
     export.add_argument("--campaign", action="append", default=[], help="limit to this campaign id (repeatable)")
+    legacy = sub.add_parser("legacy-export",
+                            help="write the legacy evidence store's verified leads to a file for an import campaign")
+    legacy.add_argument("--store", type=Path, default=Path("data/wse.sqlite3"), help="legacy store (read-only)")
+    legacy.add_argument("--out", required=True, type=Path, help="JSON file to write (copy it to <data>/imports/)")
     scored = sub.add_parser("audit-score", help="score a filled-in audit worksheet against its private mapping")
     scored.add_argument("--worksheet", required=True, type=Path)
     scored.add_argument("--mapping", required=True, type=Path)
@@ -373,6 +378,9 @@ async def run_cli(argv: Sequence[str] | None = None, *, out: Out = emit, setting
         for p in professions.PROFESSIONS.values():
             if p.key in SOURCES:
                 out(f"{p.key:<20} {p.label:<22} {p.family.value}")
+        return 0
+    if args.command == "legacy-export":  # reads the legacy store only; needs no campaign database
+        out(json.dumps(export_legacy(args.store, args.out), indent=1))
         return 0
     s = settings or get_settings()
     autodiscover()
