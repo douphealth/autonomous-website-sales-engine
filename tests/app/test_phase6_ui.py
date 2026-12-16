@@ -61,7 +61,7 @@ CONTRACT_PHASE7 = {
     ("GET", "/api/overview"), ("GET", "/api/activity"), ("GET", "/api/attention"), ("GET", "/api/leads"),
     ("GET", "/api/messages"), ("GET", "/api/revenue"),
     # What came of a reply (closes its inbox item) and an unsubscribe received by hand (phase 7 review fixes).
-    ("POST", "/api/leads/{id}/reply-outcome"), ("POST", "/api/leads/{id}/opt-out"),
+    ("POST", "/api/leads/{id}/reply-outcome"), ("POST", "/api/leads/{id}/opt-out"), ("POST", "/api/leads/{id}/time"),
 }
 #: Phase 8: pairing codes and per-device keys (the connect screen and the System page Devices card).
 CONTRACT_PHASE8 = {

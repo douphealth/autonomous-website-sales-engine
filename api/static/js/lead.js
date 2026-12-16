@@ -372,9 +372,14 @@ export class LeadDialog {
   }
 
   conversionsSection(conversions, lead) {
-    const optOut = lead.state === 'DISQUALIFIED' && lead.reason_code === 'OPTED_OUT' ? null
+    const minutes = h('input', { class: 'input', type: 'number', min: '1', max: '240', step: '1',
+      inputmode: 'numeric', 'aria-label': 'Minutes you spent on this business', placeholder: 'Minutes spent' });
+    const save = h('button', { class: 'btn btn--sm', type: 'submit' }, 'Log my time');
+    const logTime = h('form', { class: 'input-group', onsubmit: (e) => { e.preventDefault(); this.logTime(lead, minutes, save); } },
+      minutes, save);
+    const optOut = h('div', null, logTime, lead.state === 'DISQUALIFIED' && lead.reason_code === 'OPTED_OUT' ? null
       : h('div', { class: 'ld-actions' }, h('button', { class: 'btn btn--sm btn--danger-ghost', type: 'button',
-        onclick: (e) => this.optOut(lead, e.currentTarget) }, 'Do not contact this business'));
+        onclick: (e) => this.optOut(lead, e.currentTarget) }, 'Do not contact this business')));
     if (!conversions.length) {
       return section('Conversions', h('p', { class: 'muted', text: 'No replies, intents or payments yet.' }), optOut);
     }
@@ -413,6 +418,24 @@ export class LeadDialog {
         await this.api.replyOutcome(lead.id, outcome);
         toast(`Recorded: ${label}.`, 'ok');
         this.app.refreshAttention();
+        this.load();
+      } catch (err) {
+        toast(err.message, 'danger');
+      }
+    });
+  }
+
+  /** Minutes the owner spent on this business: the pilot report's owner-time cost per positive reply. */
+  async logTime(lead, input, button) {
+    const value = Number(input.value);
+    if (!Number.isInteger(value) || value < 1 || value > 240) {
+      toast('Enter whole minutes from 1 to 240.', 'danger');
+      return;
+    }
+    await withBusy(button, async () => {
+      try {
+        await this.api.ownerTime(lead.id, value);
+        toast(`Logged ${value} minute${value === 1 ? '' : 's'}.`, 'ok');
         this.load();
       } catch (err) {
         toast(err.message, 'danger');

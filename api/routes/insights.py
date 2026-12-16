@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
 from wse.app import insights as queries
+from wse.app.pilot import pilot_report
 
 from ..auth import require_api
 from ..schemas import LeadOut, LeadSort, MessageOut
@@ -257,6 +258,13 @@ async def overview(session: SessionDep,
     """Totals, the cumulative funnel, conversion rates, a daily series of ``days`` UTC days and the top professions
     and regions, across every campaign."""
     return await queries.overview(session, days=days)
+
+
+@router.get("/pilot-report")
+async def pilot(session: SessionDep, campaign: Annotated[list[str] | None, Query()] = None) -> dict[str, Any]:
+    """The supervised pilot's live funnel per channel with 95% intervals, owner time, spend and the stop rules
+    (docs/PILOT_PLAN.md). Practice sends and test payments are never counted."""
+    return await pilot_report(session, campaigns=campaign or [])
 
 
 @router.get("/activity", response_model=ActivityPage)

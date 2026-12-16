@@ -50,6 +50,7 @@ from .devices import DEFAULT_TTL, MAX_TTL, MIN_TTL, create_pairing_code
 from .discovery.imported import export_legacy
 from .models import Campaign, CampaignStatus
 from .outreach.pitch import pitch_campaign
+from .pilot import pilot_report
 from .pipeline import (
     TERMINAL_CAMPAIGN,
     PipelineDeps,
@@ -113,6 +114,8 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--n", type=_positive_int, default=100, help="sample size (default 100)")
     export.add_argument("--seed", type=int, default=1, help="random seed (default 1)")
     export.add_argument("--campaign", action="append", default=[], help="limit to this campaign id (repeatable)")
+    report = sub.add_parser("pilot-report", help="the supervised pilot's live funnel, owner time and stop rules")
+    report.add_argument("--campaign", action="append", default=[], help="limit to this campaign id (repeatable)")
     legacy = sub.add_parser("legacy-export",
                             help="write the legacy evidence store's verified leads to a file for an import campaign")
     legacy.add_argument("--store", type=Path, default=Path("data/wse.sqlite3"), help="legacy store (read-only)")
@@ -400,6 +403,10 @@ async def run_cli(argv: Sequence[str] | None = None, *, out: Out = emit, setting
                 await session.commit()
             out(json.dumps(report, indent=1))
             return 0 if report["status"] == "ok" else 1
+        if args.command == "pilot-report":
+            async with factory() as session:
+                out(json.dumps(await pilot_report(session, campaigns=args.campaign), indent=1))
+            return 0
         if args.command == "audit-export":
             async with factory() as session:
                 pool = await calibration.candidates(session, args.campaign)
