@@ -370,6 +370,25 @@ async def _screen_bounce(session: AsyncSession, reply: InboundReply, settings: S
     return dataclasses.replace(reply, bounced_addresses=tuple(kept))
 
 
+async def concerns_outreach(session: AsyncSession, reply: InboundReply, settings: Settings) -> bool:
+    """True when an inbound email is about our outreach: a bounce naming an address we emailed or referencing one
+    of our messages, or mail that answers one of our messages or comes from an address we emailed. A mailbox poll
+    (wse.app.outreach.mailbox) passes only these on, so the owner's other mail never enters the engine."""
+    if reply.is_bounce:
+        screened = await _screen_bounce(session, reply, settings)
+        if not screened.is_bounce:
+            return True  # an inferred "bounce" that is really a reply from one of our recipients
+        if screened.bounced_addresses:
+            return True
+        message, _lead = await _match(session, screened)  # in_reply_to only: no addresses are left
+        return message is not None
+    if reply.in_reply_to:
+        message, _lead = await _match(session, dataclasses.replace(reply, sender=""))
+        if message is not None:
+            return True
+    return bool(reply.sender) and await _is_recipient(session, reply.sender)
+
+
 def _lead_names(lead: BusinessLead | None) -> list[str]:
     if lead is None or not lead.name:
         return []
@@ -533,7 +552,8 @@ async def remove_preview(session: AsyncSession, lead: BusinessLead) -> str:
 
 
 __all__ = [
-    "DSN_SENDER", "InboundReply", "ReplyResult", "SIGNATURE_HEADER", "UnsubscribeResult", "fetch_resend_received",
+    "DSN_SENDER", "InboundReply", "ReplyResult", "SIGNATURE_HEADER", "UnsubscribeResult", "concerns_outreach",
+    "fetch_resend_received",
     "handle_reply", "is_dsn_sender", "parse_reply_payload", "process_reply", "remove_preview", "sign_generic",
     "unsubscribe", "verify_reply_signature", "verify_svix",
 ]

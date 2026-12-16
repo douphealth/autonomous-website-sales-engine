@@ -44,6 +44,7 @@ from wse.app.outreach import (
     build_channels,
     guards,
     make_unsubscribe_token,
+    orchestrator,
     queue_outreach,
     record_sms_consent,
     rerender,
@@ -54,7 +55,6 @@ from wse.app.outreach import (
     unsubscribe_url,
     verify_unsubscribe_token,
 )
-from wse.app.outreach import orchestrator
 from wse.app.outreach.orchestrator import warmup_cap
 from wse.app.outreach.payments import apply_payment_event
 from wse.app.outreach.tokens import LINK_TOKEN, body_link_valid

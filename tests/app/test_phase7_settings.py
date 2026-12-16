@@ -306,7 +306,8 @@ async def test_going_live_needs_every_blocker_cleared(settings: Settings,
         assert (await api.client.get("/api/config")).json()["dry_run"] is True
         # Everything live sending needs, applied in the same request: allowed.
         ready = await api.client.patch("/api/settings", json={"values": {
-            **BUSINESS, "SMTP_HOST": "smtp.example.com", "REPLY_WEBHOOK_SECRET": "fixture-reply-secret-0042",
+            **BUSINESS, "SMTP_HOST": "smtp.example.com", "IMAP_HOST": "imap.example.com",
+            "REPLY_WEBHOOK_SECRET": "fixture-reply-secret-0042",
             "PUBLIC_BASE_URL": "https://engine.example.com", "DRY_RUN": False}})
         assert ready.status_code == 200, ready.text
         assert field_map(ready.json())["DRY_RUN"]["value"] is False
@@ -436,7 +437,7 @@ async def test_setup_checklist(settings: Settings, session_factory: async_sessio
         await api.client.patch("/api/settings", json={"values": {
             **BUSINESS, "RESEND_API_KEY": "re_fixture_key", "REPLY_WEBHOOK_SECRET": "fixture-reply-secret-0042",
             "SMTP_HOST": "smtp.example.com", "SMTP_USER": "owner@studio.example.com",
-            "SMTP_PASSWORD": "fixture-smtp-password",
+            "SMTP_PASSWORD": "fixture-smtp-password", "IMAP_HOST": "imap.example.com",
             "PUBLIC_BASE_URL": "https://engine.example.com", "STRIPE_PAYMENT_LINK": "https://buy.stripe.com/test_x",
             "ALERT_WEBHOOK_URL": ALERT_URL}})
         await api.client.patch("/api/autopilot", json={"enabled": True, "regions": ["Austin, TX"],

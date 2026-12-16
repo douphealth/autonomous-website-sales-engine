@@ -1,10 +1,7 @@
 name: Free OSM verification pilot
+# Manual only: this job calls live third-party services (Overture/Overpass/the web), so it never runs on
+# a push (owner decision, December 2026).
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'overpass_pilot.py'
-      - '.github/workflows/osm-pilot.yml'
   workflow_dispatch:
 permissions:
   contents: read

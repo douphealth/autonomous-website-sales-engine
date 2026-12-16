@@ -48,6 +48,9 @@ def app_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     monkeypatch.setenv("WSE_DATA_DIR", str(data))
     monkeypatch.setenv(DOTENV_ENV, "")
     monkeypatch.setenv("DATABASE_URL", POSTGRES_URL or sqlite_url(data / "app.sqlite3"))
+    # Unset means $0 (no paid call) in production; most tests drive stand-in paid providers, so they get a budget.
+    # Tests of the caps set their own.
+    monkeypatch.setenv("PAID_SPEND_CAP_USD_PER_DAY", "1000")
     reset_settings_cache()
     yield data
     reset_settings_cache()

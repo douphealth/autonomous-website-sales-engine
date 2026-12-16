@@ -45,7 +45,7 @@ from ..models import (
 from ..selftest import real_leads, test_lead_ids
 from ..settings import Settings
 from ..states import InvalidTransition, LeadState, ReasonCode, can_transition, transition
-from . import guards
+from . import guards, reputation
 from .channels import DryRunChannel, OutboundMessage, OutreachChannel, build_channels, e164
 from .errors import ChannelError, OutreachNotEligible
 from .templates import VARIANT_WELCOME, RenderedMessage, pitch_context, render, render_email
@@ -395,7 +395,8 @@ async def rerender(session: AsyncSession, message_id: str, settings: Settings, *
                    now: datetime | None = None) -> OutreachMessage:
     """Re-render an unsent QUEUED/APPROVED/BLOCKED message in place with the current settings (operator identity,
     signed unsubscribe link, preview URL), for example after a live gate blocked it. Keeps its id and
-    idempotency key; the status becomes QUEUED (or APPROVED when REQUIRE_APPROVAL is off; a practice first touch made live always waits for approval, marked PRACTICE_BACKLOG). Does not commit.
+    idempotency key; the status becomes QUEUED (or APPROVED when REQUIRE_APPROVAL is off; a practice first touch
+    made live always waits for approval, marked PRACTICE_BACKLOG). Does not commit.
     Raises :class:`OutreachNotEligible` (missing, not_pending, state, suppressed, compliance)."""
     now = now or utcnow()
     message = await session.get(OutreachMessage, message_id, populate_existing=True)
@@ -752,6 +753,11 @@ async def send_due(session: AsyncSession, settings: Settings, *,
         stmt = stmt.where(OutreachMessage.dry_run.is_(True))
     else:  # the owner's self-test business is never sent anything for real (wse.app.selftest)
         stmt = stmt.where(OutreachMessage.lead_id.not_in(test_lead_ids()))
+        paused = await reputation.pause_reason(session, settings, now)
+        if paused is not None:  # bounces or complaints ran high: only a paying customer's welcome email goes out
+            report.note(paused)
+            await session.commit()
+            stmt = stmt.where(OutreachMessage.variant == VARIANT_WELCOME)
     if campaign_id is not None:
         stmt = stmt.where(OutreachMessage.campaign_id == campaign_id)
     if lead_ids is not None:
@@ -935,5 +941,6 @@ __all__ = [
     "WARMUP_START", "WARMUP_STEP", "approve", "cancel_pending", "has_stop_event", "idempotency_key",
     "latest_preview", "live_contact_made", "not_welcome", "queue_after_rehearsal", "queue_outreach",
     "release_stale_claims", "rerender",
-    "resolve_unknown_delivery", "reverify_pending", "PRACTICE_BACKLOG", "STALE_VERDICT_AFTER", "verdict_age", "schedule_followups", "send_due", "sequence_key", "warmup_cap",
+    "resolve_unknown_delivery", "reverify_pending", "PRACTICE_BACKLOG", "STALE_VERDICT_AFTER", "verdict_age",
+    "schedule_followups", "send_due", "sequence_key", "warmup_cap",
 ]

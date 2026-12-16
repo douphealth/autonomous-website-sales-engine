@@ -1,11 +1,7 @@
 name: Overture pilot
+# Manual only: this job calls live third-party services (Overture/Overpass/the web), so it never runs on
+# a push (owner decision, December 2026).
 on:
-  push:
-    branches: [main]
-    paths:
-      - '**.py'
-      - 'requirements.txt'
-      - '.github/workflows/pilot.yml'
   workflow_dispatch:
 permissions:
   contents: read

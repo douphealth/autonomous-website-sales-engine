@@ -48,6 +48,7 @@ from .alerts import prune_events, record_error
 from .autopilot import approve_drafts, autopilot_tick
 from .backups import maybe_daily_backup
 from .models import Campaign, CampaignStatus, Channel, OutreachMessage, OutreachStatus, SystemState, utcnow
+from .outreach.mailbox import poll_mailbox
 from .outreach.orchestrator import release_stale_claims, schedule_followups, send_due
 from .outreach.templates import VARIANT_WELCOME
 from .pipeline import campaign_job_id, campaign_settings, enqueue_campaign, lease_expired
@@ -83,6 +84,7 @@ class TickReport:
     stale_reservations: int = 0
     unpublished: int = 0
     linked: int = 0
+    mailbox: int = 0
     errors: int = 0
 
 
@@ -101,6 +103,13 @@ async def run_tick(settings: Settings, session_factory: async_sessionmaker[Async
         report.errors += 1
         problems.append(f"linking leads to the business registry failed ({type(exc).__name__})")
         log.error("scheduler: linking leads to the business registry failed (%s)", type(exc).__name__)
+    try:  # before sending: a bounce or opt-out in the pitch mailbox stops the next message to that address
+        polled = await poll_mailbox(settings, session_factory, now=now)
+        report.mailbox = polled.relevant if polled is not None else 0
+    except Exception as exc:
+        report.errors += 1
+        problems.append(f"reading the pitch mailbox for bounces and replies failed ({type(exc).__name__})")
+        log.error("scheduler: reading the pitch mailbox failed (%s)", type(exc).__name__)
     try:
         async with session_factory() as session:
             active = list((await session.execute(select(Campaign.id, Campaign.limits).where(

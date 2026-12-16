@@ -109,6 +109,10 @@ def live_blockers(settings: Settings, *, published_previews: int = 0) -> list[st
         # Resend's policy prohibits cold outreach, so a Resend key alone sends only the welcome email.
         blockers.append("no mailbox for pitches: set SMTP_HOST (your own business mailbox; Resend's rules forbid "
                         "cold email, so it only sends the welcome email to paying customers)")
+    elif not settings.imap_host:
+        # Bounces, complaints and replies to SMTP pitches land only in that mailbox: without IMAP nothing stops a
+        # follow-up to an address that bounced or a business that asked to be left alone.
+        blockers.append("set IMAP_HOST so the engine reads bounces and replies to your pitches")
     if not has_signing_secret(settings):
         blockers.append("set REPLY_WEBHOOK_SECRET (signs unsubscribe links and verifies the reply webhook)")
     if not guards.is_public_https(settings.public_base_url):

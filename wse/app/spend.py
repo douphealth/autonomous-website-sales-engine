@@ -6,14 +6,14 @@ process or another worker, can never together go over a cap:
 
 * ``autopilot_cap_usd`` (the autopilot's ``paid_budget_usd_per_day``) bounds today's paid calls of autopilot
   campaigns, AI copywriting included;
-* ``global_cap_usd`` (``PAID_SPEND_CAP_USD_PER_DAY``, unset = no engine-wide cap) bounds every paid call today.
+* ``global_cap_usd`` (``PAID_SPEND_CAP_USD_PER_DAY``, unset = 0: no paid call) bounds every paid call today.
 
 A cap of 0 means no paid call at all. After the call, :meth:`Reservation.settle` records the billed amount,
 :meth:`Reservation.release` frees it when the provider certainly did not bill, and :meth:`Reservation.unknown`
 keeps the reserved amount when the outcome is unknown (timeout, lost connection), so a cap is never under-counted.
 
 The caps and the database come from the running campaign's :func:`spend_scope`. A paid call made with no scope
-(for example a one-off command-line check) is not recorded and not capped.
+is refused (fails closed): it is neither made nor recorded.
 """
 from __future__ import annotations
 
