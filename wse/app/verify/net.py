@@ -389,6 +389,8 @@ UNVERIFIABLE_ERRORS = frozenset({
 #: so every time (no certificate for the name), and the probe moves on to plain http at once. The
 #: lead-level retry gives it another chance later.
 NOT_RETRIED_ERRORS = frozenset({"tls_handshake_eof"})
+#: A host that did not answer in time (see ``fetch(retry_timeouts=False)``).
+TIMEOUT_ERRORS = frozenset({"timeout", "connect_timeout"})
 _DNS_CODES = {
     DnsStatus.NXDOMAIN: "dns_nxdomain", DnsStatus.NODATA: "dns_nodata", DnsStatus.BADNAME: "dns_badname",
     DnsStatus.SERVFAIL: "dns_servfail", DnsStatus.TIMEOUT: "dns_timeout", DnsStatus.ERROR: "dns_error",
@@ -906,7 +908,7 @@ class SafeHttpClient:
         await self._client.aclose()
 
     async def fetch(self, url: str, *, max_bytes: int | None = None,
-                    stop_redirect: Callable[[str], bool] | None = None) -> FetchResult:
+                    stop_redirect: Callable[[str], bool] | None = None, retry_timeouts: bool = True) -> FetchResult:
         """GET ``url`` following up to ``max_redirects`` validated redirects.
 
         Never raises for network problems: the result carries ``error`` (a code from
@@ -914,6 +916,10 @@ class SafeHttpClient:
         final ``status``. When ``stop_redirect(next_url)`` is true the redirect is not followed and
         ``location`` is set. Cookies set along the redirect chain are sent back within this fetch only
         (cookie-check redirects work as on a first browser visit) and dropped afterwards.
+
+        ``retry_timeouts=False``: a request that got no answer in ``timeout_s`` is not repeated within this fetch.
+        Repeating it at once tripled the wait for a dead host and told nothing new; the caller tries another
+        address or comes back minutes later. Quick failures (5xx, 429, resets) are still retried.
         """
         limit = max_bytes or self.max_bytes
         started = time.monotonic()
@@ -927,7 +933,7 @@ class SafeHttpClient:
                 if code:
                     result.error = code
                     break
-                attempt = await self._attempt_with_retries(current, limit, deadline, result, jar)
+                attempt = await self._attempt_with_retries(current, limit, deadline, result, jar, retry_timeouts)
                 result.final_url = current
                 location = attempt.headers.get("location", "")
                 if not attempt.error and attempt.status in REDIRECT_STATUSES and location:
@@ -950,7 +956,7 @@ class SafeHttpClient:
         return result
 
     async def _attempt_with_retries(self, url: str, limit: int, deadline: float, result: FetchResult,
-                                    jar: httpx.Cookies) -> _Attempt:
+                                    jar: httpx.Cookies, retry_timeouts: bool = True) -> _Attempt:
         attempt = _Attempt(error="deadline_exceeded")
         for number in range(1, self.max_retries + 2):
             remaining = deadline - time.monotonic()
@@ -968,6 +974,8 @@ class SafeHttpClient:
                 finally:
                     self.stats["in_flight"] -= 1
             if not attempt.retryable or number > self.max_retries:
+                return attempt
+            if not retry_timeouts and attempt.error in TIMEOUT_ERRORS:
                 return attempt
             delay = backoff_delay(number, self.backoff_base_s, cap_s=RETRY_SLEEP_CAP_S, rng=self._rng)
             if attempt.status in (429, 503):
@@ -1022,6 +1030,7 @@ __all__ = [
     "DEFINITIVE_DNS", "DEFINITIVE_ERRORS", "NOT_RETRIED_ERRORS", "REDACTED_LOGGERS", "TRANSIENT_DNS",
     "TRANSIENT_ERRORS", "UNVERIFIABLE_ERRORS", "AiodnsResolver", "DnsAnswer", "DnsStatus", "FetchClass",
     "FetchResult", "GuardedResolver", "LoopbackTestHook", "NetFailure", "Resolver", "SafeHttpClient",
+    "TIMEOUT_ERRORS",
     "address_allowed", "classify_connect_error", "combine_answers", "hostname", "install_log_redaction",
     "is_public_address", "normalize_host", "redacted_logs", "to_net_failure", "validate_url",
 ]

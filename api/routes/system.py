@@ -44,6 +44,11 @@ TEST_ALERT = Alert("test", "Test alert from your Sales Engine",
                    "your attention.")
 
 
+#: ``ConfigOut.features``: today (/api/leads/today), to_check (/api/leads/to-check and .../site-check), settling (the
+#: campaign field), marks (/api/leads/{id}/mark), absence_check (on every lead row), leads_2000 (limit of /api/leads).
+FEATURES = ("today", "to_check", "settling", "marks", "absence_check", "leads_2000")
+
+
 def _backend(settings: Settings) -> str:
     try:
         return make_url(settings.database_url).get_backend_name()
@@ -96,7 +101,7 @@ async def config(state: StateDep, session: SessionDep) -> ConfigOut:
         dry_run=settings.dry_run, require_approval=settings.require_approval,
         professions=[ProfessionOut(key=p.key, label=p.label, family=p.family.value)
                      for p in professions.PROFESSIONS.values() if p.key in SOURCES],
-        providers=providers(settings), live_ready=not blockers, live_blockers=blockers)
+        providers=providers(settings), live_ready=not blockers, live_blockers=blockers, features=list(FEATURES))
 
 
 @router.get("/openapi.json", include_in_schema=False)
@@ -174,4 +179,4 @@ async def backup(state: StateDep) -> dict[str, Any]:
     return {"ok": result.ok, "file": result.file, "size_bytes": result.size_bytes, "error": result.error}
 
 
-__all__ = ["providers", "public", "router"]
+__all__ = ["FEATURES", "providers", "public", "router"]

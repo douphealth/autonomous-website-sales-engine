@@ -29,11 +29,13 @@ from urllib.parse import urlparse
 
 import httpx
 
+from wse import config
 from wse.sources.overture import COLUMNS as ENGINE_COLUMNS
 from wse.sources.overture import point
 
 from ..settings import Settings
 from ..taxonomy import OvertureMatch, ProfessionSources
+from .area_cache import AreaCache, TradeFilter
 from .base import (
     OPEN,
     PERMANENTLY_CLOSED,
@@ -92,7 +94,8 @@ def _indices_list(pc: Any, list_array: Any, value_set: Any) -> set[int]:
     return set(pc.filter(parents, hit).to_pylist())
 
 
-def _candidate_indices(pa: Any, pc: Any, batch: Any, names: set[str], sources: ProfessionSources) -> list[int]:
+def _candidate_indices(pa: Any, pc: Any, batch: Any, names: set[str],
+                       sources: ProfessionSources | TradeFilter) -> list[int]:
     """Rows whose category fields can match (a superset check; :meth:`ProfessionSources.match_overture` decides)."""
     exact = pa.array(sorted(sources.overture_categories), type=pa.string())
     hits: set[int] = set()
@@ -292,9 +295,10 @@ class OvertureAdapter:
             release, notes = await resolve_release(settings, client=self._client)
         requests = 1 if self._verify_release else 0  # the catalog request (S3 reads are not counted)
         started = time.monotonic()
+        cache = AreaCache(config.data_dir() / "cache" / "overture", default_reader, COLUMNS, _candidate_indices)
         try:
             scan = await asyncio.to_thread(scan_places, request.bbox, release, request.profession,
-                                           self._reader_factory or default_reader)
+                                           self._reader_factory or cache)
         except SourceUnavailable as exc:  # report the catalog request made before the read failed
             raise SourceUnavailable(str(exc), requests=exc.requests + requests, cost_usd=exc.cost_usd) from None
         except Exception as exc:
@@ -304,6 +308,8 @@ class OvertureAdapter:
         businesses, skipped = convert_rows(scan.rows, release, request.profession)
         notes.update({"release": release, "rows_scanned": scan.scanned, "rows_matched": len(scan.rows),
                       "scan_s": round(time.monotonic() - started, 2)})
+        if self._reader_factory is None:
+            notes["area_cache"] = cache.state  # "hit": the rows of an earlier campaign in this area were used again
         return AdapterResult(source=SOURCE, businesses=businesses, requests=requests, skipped=skipped, notes=notes)
 
 

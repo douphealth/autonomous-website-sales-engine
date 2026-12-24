@@ -5,6 +5,10 @@
     python -m wse.app.cli status <campaign_id>
     python -m wse.app.cli professions
     python -m wse.app.cli pair [--minutes N] [--json]
+    python -m wse.app.cli domain-book --source <domain-vertices.txt.gz | ->
+
+``domain-book`` builds the local index that lets the free checks settle more businesses (wse.app.verify.domainbook)
+from Common Crawl's public domain list; ``-`` reads the download from standard input, so it is never stored.
 
 ``pair`` makes a single-use pairing code (valid 15 minutes by default, 1 to 60) for connecting a browser or phone
 to this engine, and prints it with ready links to the connect screen: the engine's own dashboard when
@@ -120,12 +124,35 @@ def build_parser() -> argparse.ArgumentParser:
                             help="write the legacy evidence store's verified leads to a file for an import campaign")
     legacy.add_argument("--store", type=Path, default=Path("data/wse.sqlite3"), help="legacy store (read-only)")
     legacy.add_argument("--out", required=True, type=Path, help="JSON file to write (copy it to <data>/imports/)")
+    book = sub.add_parser("domain-book", help="build the local domain index for the free website checks (once)")
+    what = book.add_mutually_exclusive_group(required=True)
+    what.add_argument("--source", help="Common Crawl's domain-vertices.txt.gz, or - for standard input")
+    what.add_argument("--url", action="store_true", help="only print the public address of that file")
     scored = sub.add_parser("audit-score", help="score a filled-in audit worksheet against its private mapping")
     scored.add_argument("--worksheet", required=True, type=Path)
     scored.add_argument("--mapping", required=True, type=Path)
     scored.add_argument("--max-false-absence", type=float, default=0.10,
                         help="owner's pilot threshold for the false-absence rate (default 0.10)")
     return parser
+
+
+def _domain_book(source: str | None, out: Out) -> int:
+    from .verify import domainbook
+
+    if source is None:
+        out(domainbook.source_url())
+        return 0
+    try:
+        if source == "-":
+            report = domainbook.build(sys.stdin.buffer, domainbook.book_path())
+        else:
+            with open(source, "rb") as stream:
+                report = domainbook.build(stream, domainbook.book_path())
+    except (OSError, ValueError) as exc:
+        out(f"error: {exc}")
+        return 1
+    out(json.dumps(report, indent=1))
+    return 0
 
 
 def _pair_minutes(raw: str) -> int:
@@ -385,6 +412,8 @@ async def run_cli(argv: Sequence[str] | None = None, *, out: Out = emit, setting
     if args.command == "legacy-export":  # reads the legacy store only; needs no campaign database
         out(json.dumps(export_legacy(args.store, args.out), indent=1))
         return 0
+    if args.command == "domain-book":  # writes one file in the data folder; needs no campaign database
+        return _domain_book(args.source, out)  # --url: no source
     s = settings or get_settings()
     autodiscover()
     # hide_parameters: a database error never carries row values (business names, contacts) into a message or log.

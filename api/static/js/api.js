@@ -33,6 +33,10 @@ export const ROUTES = Object.freeze({
   optOut: 'POST /api/leads/{id}/opt-out',
   ownerTime: 'POST /api/leads/{id}/time',
   allLeads: 'GET /api/leads',
+  leadsToday: 'GET /api/leads/today',
+  leadsToCheck: 'GET /api/leads/to-check',
+  siteCheck: 'POST /api/leads/{id}/site-check',
+  markLead: 'POST /api/leads/{id}/mark',
   allMessages: 'GET /api/messages',
   overview: 'GET /api/overview',
   activity: 'GET /api/activity',
@@ -65,10 +69,27 @@ export const ROUTES = Object.freeze({
 export const RUNTIME_CONFIG_PATH = './config.json';
 
 /**
+ * The same configuration when the Pages build wrote it into the page itself (one request less at
+ * every start), or null: then config.json is asked, as before.
+ */
+export function builtConfig() {
+  const doc = globalThis.document;
+  const meta = doc && typeof doc.querySelector === 'function' ? doc.querySelector('meta[name="wse-config"]') : null;
+  if (!meta || typeof meta.getAttribute !== 'function') return null;
+  try {
+    return parseRuntimeConfig(JSON.parse(meta.getAttribute('content')));
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Read config.json: {apiUrl} with apiUrl an https:// origin (or loopback http) preset by the
  * deployment, or '' when the file is missing, unreadable or holds no usable address.
  */
 export async function loadRuntimeConfig() {
+  const built = builtConfig();
+  if (built) return built;
   try {
     const res = await fetch(RUNTIME_CONFIG_PATH, {
       cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', headers: { Accept: 'application/json' },
@@ -370,6 +391,20 @@ export class ApiClient {
 
   /** Leads across all campaigns: {state, q, profession, campaign_id, sort, limit, offset}. */
   allLeads(query, signal) { return this.request('allLeads', { query, signal }); }
+
+  // The next four exist only when GET /api/config lists the feature: today, to_check, marks (app.has).
+
+  /** Leads ready to contact, best first: {items: [{rank, lead, action, why, message?, marks?}], total, to_check}. */
+  leadsToday(limit, signal) { return this.request('leadsToday', { query: { limit }, signal }); }
+
+  /** Businesses only a person can settle: {items: [{lead, why, search_url, maybe}], total}. */
+  leadsToCheck(limit, signal) { return this.request('leadsToCheck', { query: { limit }, signal }); }
+
+  /** What the owner found in a normal search: result no_website | has_website (with an optional address). */
+  siteCheck(id, result, url) { return this.request('siteCheck', { id, body: url ? { result, url } : { result } }); }
+
+  /** The owner's note on a lead: seen | called | not_interested | none. */
+  markLead(id, mark) { return this.request('markLead', { id, body: { mark } }); }
 
   /** Messages across all campaigns: {status, channel, campaign_id, limit, offset}. */
   allMessages(query, signal) { return this.request('allMessages', { query, signal }); }

@@ -298,8 +298,10 @@ export class Connect {
     byId('connect-intro').textContent = already
       ? 'Open the dashboard now: the code in this link stays unused, so it still works on the device it was made for.'
       : invite ? 'Your pairing code is filled in below. Press Connect to finish.'
-        : retry ? 'This browser has a saved connection to this engine. Once the problem below is fixed, press Connect; '
-          + 'no new code is needed.'
+        : retry ? 'This browser has a saved connection to this engine. '
+          // A server whose engine is just restarting answers without the engine's own headers: it looks like a refusal.
+          + (probe.kind === 'cors' ? 'If it worked before, the engine is probably restarting: wait a minute, then press Connect; '
+            : 'Once the problem below is fixed, press Connect; ') + 'no new code is needed.'
         : old ? INTRO_OLD : fixed ? INTRO_CODE : INTRO_ADDRESS;
     this.linkWarn = Boolean(invite || warn);
     byId('connect-invite').hidden = !this.linkWarn || Boolean(already);

@@ -13,7 +13,8 @@
   - ``opted_out``: see :func:`record_opt_out`.
 
   ``won`` and ``not_interested`` are also accepted for a PITCHED lead (a prospect who answered by phone);
-  ``handled`` only for a REPLIED one. Repeating an outcome changes nothing.
+  ``handled`` only for a REPLIED one. With ``before_pitch``, ``not_interested`` is accepted as soon as the business has
+  a preview (the owner called it before anything was sent from here). Repeating an outcome changes nothing.
 * :func:`record_opt_out` records an unsubscribe request the owner received by hand (a reply in their own inbox, a
   phone call): the lead, its email address and phone, every address the engine wrote to, and the business's own
   email domain when evidenced (:func:`~wse.app.outreach.guards.suppress_contact`) are suppressed, unsent messages
@@ -42,6 +43,8 @@ ReplyOutcome = Literal["handled", "won", "not_interested", "opted_out"]
 REPLY_OUTCOMES: tuple[str, ...] = ("handled", "won", "not_interested", "opted_out")
 SOURCE = "dashboard"
 _TARGET = {"handled": LeadState.PITCHED, "won": LeadState.CLOSED, "not_interested": LeadState.DISQUALIFIED}
+#: A lead with a preview and nothing sent yet.
+BEFORE_PITCH = (LeadState.PREVIEW_BUILT, LeadState.ENRICHED, LeadState.OUTREACH_QUEUED)
 
 
 class OutcomeNotAllowed(ValueError):
@@ -119,7 +122,7 @@ async def record_opt_out(session: AsyncSession, lead: BusinessLead, *, note: str
 
 
 async def record_reply_outcome(session: AsyncSession, lead: BusinessLead, outcome: str, *,
-                               note: str | None = None) -> ManualResult:
+                               note: str | None = None, before_pitch: bool = False) -> ManualResult:
     """Record what came of a reply (see the module docstring). Raises :class:`OutcomeNotAllowed` for an outcome
     that does not fit the lead's state and ``ValueError`` for an unknown outcome. Does not commit."""
     if outcome not in REPLY_OUTCOMES:
@@ -130,7 +133,9 @@ async def record_reply_outcome(session: AsyncSession, lead: BusinessLead, outcom
     state, target = LeadState(lead.state), _TARGET[outcome]
     if state == target:  # recorded already (or nothing to do)
         return ManualResult(changed=False, state=str(state))
-    allowed_from = (LeadState.REPLIED,) if outcome == "handled" else (LeadState.REPLIED, LeadState.PITCHED)
+    allowed_from = {LeadState.REPLIED} if outcome == "handled" else {LeadState.REPLIED, LeadState.PITCHED}
+    if before_pitch and outcome == "not_interested":
+        allowed_from |= set(BEFORE_PITCH)
     if state not in allowed_from or not can_transition(state, target):
         raise OutcomeNotAllowed(f"this business has no reply waiting for an answer (it is {state.value})")
     detail = _detail(outcome, note)

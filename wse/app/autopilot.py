@@ -21,8 +21,9 @@ ARQ worker. While enabled it:
    processes never pitch the same campaign; a pitch that crashed is retried after :data:`PITCH_RETRY_AFTER`.
 2. starts the next due region x profession pairs (never run first, then the oldest last run older than
    ``refresh_days``, or, when the pair's last campaign failed, after :data:`RETRY_AFTER`: 1 h, 6 h, then 24 h; a
-   pair whose last campaign still runs is skipped) while fewer than ``max_running`` autopilot campaigns run and
-   fewer than ``daily_new_campaigns`` started today (UTC). Campaigns are created like ``POST /api/campaigns``
+   pair whose last campaign still runs is skipped) while fewer than ``max_running`` autopilot campaigns run (one that
+   only repeats the checks of a few stragglers does not count: :func:`holding_ids`) and fewer than
+   ``daily_new_campaigns`` started today (UTC). Campaigns are created like ``POST /api/campaigns``
    (``limits.max_leads``; a dry run unless the owner is live with nothing blocking, so the pipeline's duplicate
    check ignores practice history), carry ``limits["_autopilot"]`` and get an ``autopilot_runs`` row in the same
    transaction, then are enqueued (a campaign whose enqueue was lost is resumed by the scheduler's next tick). Their
@@ -82,7 +83,15 @@ from .outreach.aftersale import delivered_lead_ids
 from .outreach.orchestrator import approve, reverify_pending
 from .outreach.pitch import LiveNotReady, PitchMode, PitchSummary, current_live_blockers, pitch_campaign
 from .outreach.templates import VARIANT_WELCOME
-from .pipeline import RUN_KEY, campaign_settings, create_campaign, enqueue_campaign, parse_region, waiting_on_retries
+from .pipeline import (
+    RUN_KEY,
+    campaign_settings,
+    create_campaign,
+    enqueue_campaign,
+    parse_region,
+    settling,
+    waiting_on_retries,
+)
 from .queue import JobQueue
 from .settings import Settings
 from .states import LeadState
@@ -529,6 +538,30 @@ async def running_ids(session: AsyncSession) -> list[str]:
         .where(Campaign.status.in_(ACTIVE)).order_by(AutopilotRun.started_at)))
 
 
+#: The largest share of its businesses a campaign may still have waiting for a retry without holding up the next
+#: campaign. More than that is an outage rather than a few stragglers: starting another search would not help.
+STRAGGLER_SHARE = 0.25
+
+
+async def holding_ids(session: AsyncSession, settings: Settings) -> list[str]:
+    """The running campaigns that use up a ``max_running`` slot: all except those that have been through every
+    business and only repeat the checks of a few that did not answer (:func:`wse.app.pipeline.settling`).
+
+    Regression: one unreachable website kept its campaign RUNNING, and with ``max_running`` 1 the next campaign
+    waiting, until its last retry (about 35 minutes)."""
+    out: list[str] = []
+    for campaign_id in await running_ids(session):
+        campaign = await session.get(Campaign, campaign_id)
+        wait = await settling(session, campaign, settings) if campaign is not None else None
+        if wait is not None:
+            total = int(await session.scalar(select(func.count()).select_from(BusinessLead)
+                                             .where(BusinessLead.campaign_id == campaign_id)) or 0)
+            if wait.waiting <= total * STRAGGLER_SHARE:
+                continue
+        out.append(campaign_id)
+    return out
+
+
 async def started_since(session: AsyncSession, since: datetime) -> int:
     return int(await session.scalar(select(func.count()).select_from(AutopilotRun)
                                      .where(AutopilotRun.started_at >= since)) or 0)
@@ -685,7 +718,7 @@ async def _start_due(settings: Settings, session_factory: async_sessionmaker[Asy
         result.message = "Add at least one area and one trade first."
         return
     async with session_factory() as session:
-        running = len(await running_ids(session))
+        running = len(await holding_ids(session, settings))
         started_today = await started_since(session, day_start(now))
         free = min(config.max_running - running, config.daily_new_campaigns - started_today)
         pairs = await pair_queue(session, config, now)
@@ -1032,11 +1065,13 @@ async def describe(session: AsyncSession, settings: Settings, *, now: datetime |
     config = await load_config(session)
     runtime = await _runtime(session)
     running = await running_ids(session)
+    holding = len(await holding_ids(session, settings)) if running else 0
     pairs = await pair_queue(session, config, now)
     started_today = await started_since(session, day_start(now))
     last_run_at = await session.scalar(select(func.max(AutopilotRun.started_at)))
     blockers = await current_live_blockers(session, settings) if not settings.dry_run else []
-    state, message, next_run_at = _state(config, settings, running, started_today, pairs, blockers, runtime, now)
+    state, message, next_run_at = _state(config, settings, running, holding, started_today, pairs, blockers, runtime,
+                                         now)
     return {
         **config.as_dict(),
         "status": {"state": state, "message": message, "next_run_at": next_run_at, "running_campaign_ids": running,
@@ -1046,9 +1081,10 @@ async def describe(session: AsyncSession, settings: Settings, *, now: datetime |
     }
 
 
-def _state(config: AutopilotConfig, settings: Settings, running: Sequence[str], started_today: int,
+def _state(config: AutopilotConfig, settings: Settings, running: Sequence[str], holding: int, started_today: int,
            pairs: Sequence[PairInfo], blockers: Sequence[str], runtime: Mapping[str, Any], now: datetime
            ) -> tuple[str, str, datetime | None]:
+    """``holding``: how many of the ``running`` campaigns use up a ``max_running`` slot (:func:`holding_ids`)."""
     if not config.enabled:
         hint = "Turn it on to find, build and pitch on its own." if config.configured else (
             "Add the areas and trades you want, then turn it on.")
@@ -1070,7 +1106,7 @@ def _state(config: AutopilotConfig, settings: Settings, running: Sequence[str], 
     last_tick = _parse(runtime.get("last_tick_at"))
     next_tick = max(now, last_tick + interval) if last_tick is not None else now
     due = [p for p in pairs if p.due]
-    free = min(config.max_running - len(running), config.daily_new_campaigns - started_today)
+    free = min(config.max_running - holding, config.daily_new_campaigns - started_today)
     if running:
         n = len(running)
         text = f"Working on {n} campaign{'s' if n != 1 else ''} right now."

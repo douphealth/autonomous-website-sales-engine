@@ -38,7 +38,7 @@ import re
 import time
 import uuid
 from collections import Counter
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -46,15 +46,17 @@ from typing import Any, Literal, cast
 from urllib.parse import quote
 
 import httpx
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, case, func, select, update
 from sqlalchemy.engine import CursorResult, make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .. import config as engine_config
 from . import professions
 from .alerts import Alert, notify, record_error
+from .db import release_connection
 from .discovery import DiscoveryAdapter, run_discovery
 from .discovery.base import DiscoveryError
+from .discovery.imported import import_path
 from .enrich import HunterClient, enrich_lead
 from .geocoding import DEFAULT_MAX_AREA_SQ_DEG, GeocodeError, GeocodeUnavailable, Region, check_area, parse_bbox
 from .models import (
@@ -74,12 +76,12 @@ from .outreach.orchestrator import cancel_pending
 from .outreach.pitch import open_call_tasks, queue_lead_outreach
 from .previews import Copywriter, SuppressedLeadError, build_preview
 from .queue import JobContext, JobQueue, backoff_delay, job
-from .settings import SECRET_FIELDS, Settings, mask_url_password
+from .settings import SECRET_FIELDS, Settings, get_settings, mask_url_password
 from .settings_store import effective_settings
 from .spend import SpendScope, spend_scope
 from .states import LeadState, ReasonCode, transition
 from .taxonomy import SOURCES
-from .verify.candidates import CandidateScan, DomainIndexLookup, default_domain_index, scan_candidates
+from .verify.candidates import DomainIndexLookup, default_domain_index
 from .verify.net import Resolver, SafeHttpClient
 from .verify.scoring import (
     Target,
@@ -90,9 +92,16 @@ from .verify.scoring import (
     review_signals,
     source_count,
 )
-from .verify.search import SearchCheck, SearchProvider, search_check, search_from_settings
-from .verify.service import LEAD_RETRY_BASE_S, LEAD_RETRY_CAP_S, VERIFIER_VERSION, _evidence_rows, shared, verify_lead
-from .verify.sites import BusinessFacts, check_listed, parent_site, profile_urls
+from .verify.search import SearchProvider, search_from_settings
+from .verify.service import (
+    VERIFIER_VERSION,
+    _evidence_rows,
+    check_website,
+    lead_retry_delay_s,
+    shared,
+    verify_lead,
+)
+from .verify.sites import BusinessFacts, profile_urls
 
 log = logging.getLogger("wse.app.pipeline")
 
@@ -109,6 +118,10 @@ MAX_DISCOVERY_ATTEMPTS = 3
 #: Consecutive unexpected campaign-run errors tolerated before the campaign fails.
 MAX_RUN_ERRORS = 5
 MAX_ROUNDS = 8
+#: Website checks that run at once, as a multiple of the worker concurrency (which bounds previews, contact lookups
+#: and messages): a check mostly waits for other servers, so a few slow hosts must not hold up everybody else's. The
+#: HTTP and DNS limits (``HTTP_CONCURRENCY``, ``DNS_CONCURRENCY``) still bound the requests in flight.
+CHECKS_PER_WORKER = 3
 MAX_STEPS_PER_LEAD = 8
 MAX_REGION_LEN = 200
 #: Backoff after a failed lead step (doubles per consecutive failure, capped), so a short outage (a locked SQLite
@@ -269,12 +282,17 @@ LIMITS: Mapping[str, LimitCheck] = {
     "verify_retry_base_s": ((int, float), 0.0, 86_400.0),
     "step_retry_base_s": ((int, float), 0.0, 86_400.0),
     "lead_concurrency": (int, 1, 64),
+    "poor_sites": (bool, None, None),
+    "import_file": (str, None, None),
 }
-SOURCE_NAMES = frozenset({"overture", "osm", "google"})
+SOURCE_NAMES = frozenset({"overture", "osm", "google", "import"})
 
 
 def validate_limits(raw: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Checked copy of campaign limits; raises ``ValueError`` naming the bad key."""
+    """Checked copy of campaign limits; raises ``ValueError`` naming the bad key.
+
+    Regression: ``import_file``, the source ``import`` and ``poor_sites`` were read by discovery and verification but
+    refused here, so the documented campaign over an imported file (docs/PILOT_PLAN.md) could not be created."""
     out: dict[str, Any] = {}
     for key, value in (raw or {}).items():
         if key not in LIMITS:
@@ -291,10 +309,14 @@ def validate_limits(raw: Mapping[str, Any] | None) -> dict[str, Any]:
             if len(names) != len(value) or not names or not set(names) <= SOURCE_NAMES:
                 raise ValueError(f"limit sources must list some of {', '.join(sorted(SOURCE_NAMES))}")
             value = sorted(set(names))
+        elif key == "import_file":
+            import_path(value)  # a plain .json name inside the data folder's imports/, or ValueError
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
             if value != value or (low is not None and value < low) or (high is not None and value > high):
                 raise ValueError(f"limit {key} must be between {low} and {high}, got {value!r}")
         out[key] = value
+    if "import" in out.get("sources", ()) and "import_file" not in out:
+        raise ValueError("limit sources names import: set import_file to the file's name too")
     return out
 
 
@@ -387,11 +409,11 @@ async def resume_campaign(session: AsyncSession, campaign_id: str) -> bool:
     info.pop("discovery_attempts", None)
     _with_run(campaign, info)
     await session.flush()
-    for row in await lead_rows(session, campaign_id):
-        if row.pipeline.get("failures") or row.pipeline.get("retry_at"):
-            lead = await session.get(BusinessLead, row.id)
-            if lead is not None:
-                _clear_failures(lead)
+    failed = [row.id for row in await lead_rows(session, campaign_id)
+              if row.pipeline.get("failures") or row.pipeline.get("retry_at")]
+    for start in range(0, len(failed), 500):  # in blocks: one query per failed lead held the write lock for long
+        for lead in await session.scalars(select(BusinessLead).where(BusinessLead.id.in_(failed[start:start + 500]))):
+            _clear_failures(lead)
     await session.flush()
     return await _set_status(session, campaign_id, CampaignStatus.RUNNING, TERMINAL_CAMPAIGN, error=None,
                              finished_at=None, started_at=campaign.started_at or utcnow())
@@ -566,6 +588,26 @@ class LeadRow:
             return None if held else "queue"
         return None
 
+    def waits_for_retry(self) -> bool:
+        """Tried at least once and waiting for (or in the middle of) another try: a website that did not answer, a
+        re-check, a failed step."""
+        if self.pipeline.get("failures"):
+            return True
+        if self.state == _S.VERIFYING:
+            return self.next_attempt_at is not None
+        info = self.provenance.get("reverify")
+        return isinstance(info, Mapping) and bool(info.get("attempts"))
+
+    def retry_at(self) -> datetime | None:
+        """When the next try is due (None: at once, or unknown)."""
+        info = self.provenance.get("reverify")
+        raw = self.pipeline.get("retry_at") or (info.get("next_attempt_at") if isinstance(info, Mapping) else None)
+        if isinstance(raw, str):
+            with contextlib.suppress(ValueError):
+                at = datetime.fromisoformat(raw)
+                return at if at.tzinfo is not None else at.replace(tzinfo=UTC)
+        return self.next_attempt_at if self.state == _S.VERIFYING else None
+
     def pending(self, settings: Settings) -> bool:
         """Still in the pipeline (keeps the campaign RUNNING): unverified, waiting for a retry (a verify retry, a
         re-check or the backoff after a failed step), or not yet through preview and enrichment. Held, stalled and
@@ -586,12 +628,23 @@ class LeadRow:
 ROW_PROVENANCE_KEYS = ("pipeline", "reverify")
 
 
+#: The order in which leads that were not checked yet are looked at (they have no score before their check): a
+#: business whose listing names no website and gives a phone number first, because it is the likeliest lead and the
+#: quickest to check; one with a listed website, which mostly turns out to have one, last.
+_CHECK_ORDER = case((and_(BusinessLead.listed_website.is_(None), BusinessLead.phone.is_not(None)), 0),
+                    (BusinessLead.listed_website.is_(None), 1), else_=2)
+
+
 async def lead_rows(session: AsyncSession, campaign_id: str) -> list[LeadRow]:
+    """The campaign's leads in the pipeline's own states, the most worthwhile first.
+
+    Regression: unchecked leads were taken in the order of their random ids, so the first usable business of a run
+    came whenever chance had it, behind businesses that have a website."""
     rows = await session.execute(
         select(BusinessLead.id, BusinessLead.state, BusinessLead.reason_code, BusinessLead.website_status,
                BusinessLead.next_attempt_at, *(BusinessLead.provenance[key] for key in ROW_PROVENANCE_KEYS))
         .where(BusinessLead.campaign_id == campaign_id, BusinessLead.state.in_(sorted(WORK_STATES)))
-        .order_by(BusinessLead.commercial_score.desc().nulls_last(), BusinessLead.id))
+        .order_by(BusinessLead.commercial_score.desc().nulls_last(), _CHECK_ORDER, BusinessLead.id))
     out: list[LeadRow] = []
     for r in rows:
         provenance = {key: value for key, value in zip(ROW_PROVENANCE_KEYS, r[5:], strict=True) if value is not None}
@@ -601,11 +654,29 @@ async def lead_rows(session: AsyncSession, campaign_id: str) -> list[LeadRow]:
 
 @dataclass(frozen=True, slots=True)
 class RetryWait:
-    """A RUNNING campaign whose only remaining pipeline work is retries that are not due yet: ``ready`` leads can be
-    pitched now (ENRICHED or OUTREACH_QUEUED) while ``waiting`` leads wait (see :func:`waiting_on_retries`)."""
+    """A RUNNING campaign whose only remaining pipeline work is retries: ``ready`` leads can be pitched now (ENRICHED
+    or OUTREACH_QUEUED) while ``waiting`` leads wait, the next one until ``next_at`` (see :func:`settling`)."""
 
     ready: tuple[str, ...]
     waiting: int
+    next_at: datetime | None = None
+
+
+def _retry_wait(rows: Sequence[LeadRow], settings: Settings) -> RetryWait | None:
+    pending = [row for row in rows if row.pending(settings)]
+    if not pending or not all(row.waits_for_retry() for row in pending):
+        return None
+    return RetryWait(ready=tuple(row.id for row in rows if row.state in (_S.ENRICHED, _S.OUTREACH_QUEUED)),
+                     waiting=len(pending), next_at=min((at for row in pending if (at := row.retry_at())), default=None))
+
+
+async def settling(session: AsyncSession, campaign: Campaign, settings: Settings) -> RetryWait | None:
+    """The stragglers of a RUNNING campaign that has been through all its businesses once and only repeats the checks
+    that could not finish (a website that did not answer, a failed step), else None. Everything else about the
+    campaign is done: the dashboard says so, and the autopilot does not keep its next campaign waiting for them."""
+    if campaign.status != CampaignStatus.RUNNING or not run_info(campaign).get("discovery"):
+        return None  # not started, or discovery not finished: the lead list is not complete yet
+    return _retry_wait(await lead_rows(session, campaign.id), campaign_settings(campaign, settings))
 
 
 async def waiting_on_retries(session: AsyncSession, campaign: Campaign, settings: Settings,
@@ -621,11 +692,10 @@ async def waiting_on_retries(session: AsyncSession, campaign: Campaign, settings
         return None  # not started, or discovery not finished: the lead list is not complete yet
     effective = campaign_settings(campaign, settings)
     rows = await lead_rows(session, campaign.id)
-    waiting = sum(1 for row in rows if row.pending(effective))
-    if not waiting or any(row.step(effective, now) is not None for row in rows):
-        return None  # finished (the COMPLETED pitch handles it), or work is due now (the run is still going)
-    ready = tuple(row.id for row in rows if row.state in (_S.ENRICHED, _S.OUTREACH_QUEUED))
-    return RetryWait(ready=ready, waiting=waiting) if ready else None
+    if any(row.step(effective, now) is not None for row in rows):
+        return None  # work is due now (the run is still going)
+    wait = _retry_wait(rows, effective)  # None: finished (the COMPLETED pitch handles it)
+    return wait if wait is not None and wait.ready else None
 
 
 # ------------------------------------------------------------------------------------------------ re-verification
@@ -675,18 +745,10 @@ async def reverify_lead(session: AsyncSession, lead: BusinessLead, settings: Set
     tools = _verifier(settings, deps)
     client = tools.client
     index = default_domain_index() if isinstance(deps.domain_index, str) else deps.domain_index
+    await release_connection(session)  # network waits: no pooled connection held (as verify_lead does)
     try:
-        listed = await check_listed(client, facts, lead.listed_website)
-        exclude = [k for k in (listed.key,) if k]
-        parent = parent_site(listed)
-        scan = CandidateScan()
-        search: SearchCheck | None = None
-        if not (listed.probe and listed.probe.first_party):
-            scan = await scan_candidates(client, tools.resolver, facts, index=index, exclude=exclude,
-                                         seeds=[parent] if parent else [])
-            if tools.search is not None and not any(p.first_party for p in scan.probes):
-                search = await search_check(client, tools.search, facts,
-                                            exclude=exclude + [p.target for p in scan.probes])
+        listed, scan, search = await check_website(client, tools.resolver, facts, lead.listed_website, index=index,
+                                                   search=tools.search, poor_sites=poor_sites_from(limits))
     finally:
         await tools.aclose()
     sources = source_count(lead.source, provenance)
@@ -721,10 +783,8 @@ async def reverify_lead(session: AsyncSession, lead: BusinessLead, settings: Set
         await cancel_pending(session, lead.id, reason="website re-verification")
         await transition(session, lead, LeadState.DISQUALIFIED, reason, detail=detail, values=values)
         return "disqualified" if decision.target is Target.DISQUALIFY else "unresolved"
-    delay = backoff_delay(attempt, float(limits.get("verify_retry_base_s") or LEAD_RETRY_BASE_S),
-                          cap_s=LEAD_RETRY_CAP_S)
-    provenance["reverify"] = {**(flag or {}), "attempts": attempt,
-                              "next_attempt_at": (now + timedelta(seconds=delay)).isoformat()}
+    due = now + timedelta(seconds=lead_retry_delay_s(attempt, limits))
+    provenance["reverify"] = {**(flag or {}), "attempts": attempt, "next_attempt_at": due.isoformat()}
     lead.provenance = provenance
     await session.flush()
     return "retry"
@@ -745,8 +805,14 @@ class _Run:
     #: Set when another process took over this campaign's run lease.
     lease_lost: asyncio.Event | None = None
     shots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(SCREENSHOT_CONCURRENCY))
+    #: Leads that may be at a website check, and at any other step, at the same time (None: no limit).
+    checks: asyncio.Semaphore | None = None
+    builds: asyncio.Semaphore | None = None
     _checked_at: float = -1e9
     _stopped: bool = False
+
+    def slot(self, checking: bool) -> contextlib.AbstractAsyncContextManager[Any]:
+        return (self.checks if checking else self.builds) or contextlib.nullcontext()
 
     async def stopped(self, *, force: bool = False) -> bool:
         """True once the campaign stops taking work (re-read every few seconds)."""
@@ -837,38 +903,53 @@ async def _record_failure(run: _Run, lead_id: str, step: str, exc: BaseException
     log.warning("lead %s: step %s failed (%s)", lead_id, step, type(exc).__name__)
 
 
-async def process_lead(run: _Run, lead_id: str) -> str:
-    """Take one lead through as many steps as it can go now; returns the last step's outcome label."""
+#: Steps that wait for other servers most of the time (their own, larger slot: see :data:`CHECKS_PER_WORKER`).
+CHECK_STEPS = frozenset({"verify", "reverify"})
+
+
+async def process_lead(run: _Run, lead_id: str, *, checking: bool = False) -> str:
+    """Take one lead through as many steps as it can go now; returns the last step's outcome label. ``checking``:
+    its first step is a website check. Checks and the other steps have slots of their own, so a confirmed business
+    gets its preview at once instead of waiting behind everybody else's website checks."""
     outcome = "idle"
     for _ in range(MAX_STEPS_PER_LEAD):
-        if await run.stopped():
-            return "stopped"
-        async with run.session_factory() as session:
-            lead = await session.get(BusinessLead, lead_id)
-            if lead is None:
-                return "gone"
-            row = LeadRow(lead.id, LeadState(lead.state), lead.reason_code, WebsiteStatus(lead.website_status),
-                          dict(lead.provenance or {}), lead.next_attempt_at)
-            step = row.step(run.settings, utcnow())
-            if step is None:
-                return outcome
-            try:
-                moved = await _step(session, lead, step, run)
-                _clear_failures(lead)  # failures count consecutively: a step that worked resets them
-                await session.commit()
-            except SuppressedLeadError:
-                await session.commit()  # keeps the move to DISQUALIFIED (SUPPRESSED)
-                return "suppressed"
-            except Exception as exc:  # one lead's failure never stops the campaign
-                await session.rollback()
-                await _record_failure(run, lead_id, step, exc)
-                return "error"
-        if step == "preview" and moved:
-            await capture_screenshots(run, lead_id)  # best effort, outside any transaction
-        outcome = step
+        async with run.slot(checking):
+            if await run.stopped():
+                return "stopped"
+            step, moved, label = await _advance(run, lead_id)
+        if step is None:
+            return label or outcome
+        outcome, checking = step, False
         if not moved:
             return outcome
     return outcome
+
+
+async def _advance(run: _Run, lead_id: str) -> tuple[str | None, bool, str | None]:
+    """One step of one lead: ``(step, moved on, None)``, or ``(None, False, why it ended)`` (None: nothing to do)."""
+    async with run.session_factory() as session:
+        lead = await session.get(BusinessLead, lead_id)
+        if lead is None:
+            return None, False, "gone"
+        row = LeadRow(lead.id, LeadState(lead.state), lead.reason_code, WebsiteStatus(lead.website_status),
+                      dict(lead.provenance or {}), lead.next_attempt_at)
+        step = row.step(run.settings, utcnow())
+        if step is None:
+            return None, False, None
+        try:
+            moved = await _step(session, lead, step, run)
+            _clear_failures(lead)  # failures count consecutively: a step that worked resets them
+            await session.commit()
+        except SuppressedLeadError:
+            await session.commit()  # keeps the move to DISQUALIFIED (SUPPRESSED)
+            return None, False, "suppressed"
+        except Exception as exc:  # one lead's failure never stops the campaign
+            await session.rollback()
+            await _record_failure(run, lead_id, step, exc)
+            return None, False, "error"
+    if step == "preview" and moved:
+        await capture_screenshots(run, lead_id)  # best effort, outside any transaction
+    return step, moved, None
 
 
 #: Served names (``api.serialize.SCREENSHOT_NAMES``): desktop, then mobile.
@@ -931,21 +1012,21 @@ async def capture_screenshots(run: _Run, lead_id: str) -> bool:
     return True
 
 
-async def _process_all(run: _Run, lead_ids: Sequence[str], concurrency: int) -> Counter[str]:
-    gate = asyncio.Semaphore(max(1, concurrency))
+async def _process_all(run: _Run, lead_ids: Sequence[str], concurrency: int, *, to_check: Collection[str] = (),
+                       check_concurrency: int | None = None) -> Counter[str]:
+    """Take every lead as far as it goes now, in the given order. ``to_check``: the leads whose first step is a
+    website check (``check_concurrency`` of them at once; the other steps: ``concurrency``)."""
+    run.builds = asyncio.Semaphore(max(1, concurrency))
+    run.checks = asyncio.Semaphore(max(1, check_concurrency or concurrency))
     counts: Counter[str] = Counter()
 
     async def one(lead_id: str) -> None:
-        async with gate:
-            if await run.stopped():
-                counts["stopped"] += 1
-                return
-            try:
-                counts[await process_lead(run, lead_id)] += 1
-            except Exception as exc:  # e.g. no database connection free in time: recorded, tried next run
-                counts["crashed"] += 1
-                log.error("lead %s: task crashed (%s)", lead_id, type(exc).__name__)
-                await _record_failure(run, lead_id, "run", exc, count=False)
+        try:
+            counts[await process_lead(run, lead_id, checking=lead_id in to_check)] += 1
+        except Exception as exc:  # e.g. no database connection free in time: recorded, tried next run
+            counts["crashed"] += 1
+            log.error("lead %s: task crashed (%s)", lead_id, type(exc).__name__)
+            await _record_failure(run, lead_id, "run", exc, count=False)
 
     results = await asyncio.gather(*(one(lead_id) for lead_id in lead_ids), return_exceptions=True)
     for result in results:
@@ -1126,17 +1207,22 @@ async def _run_leased_scoped(settings: Settings, session_factory: async_sessionm
             report.status = "discovery_pending"
             return report
         concurrency = int(limits.get("lead_concurrency") or settings.worker_concurrency)
+        # A campaign's own lead_concurrency bounds its checks too.
+        checks = concurrency if limits.get("lead_concurrency") else min(
+            max(concurrency, settings.http_concurrency), concurrency * CHECKS_PER_WORKER)
         previous: set[str] | None = None
         while report.rounds < MAX_ROUNDS and not await run.stopped(force=True):
             async with session_factory() as session:
                 rows = await lead_rows(session, campaign_id)
             now = utcnow()
-            work = [row.id for row in rows if row.step(effective, now) is not None]
+            work = {row.id: step for row in rows if (step := row.step(effective, now)) is not None}
             if not work or set(work) == previous:
                 break
             previous = set(work)
             report.rounds += 1
-            report.outcomes.update(await _process_all(run, work, concurrency))
+            report.outcomes.update(await _process_all(
+                run, list(work), concurrency, check_concurrency=checks,
+                to_check={lead_id for lead_id, step in work.items() if step in CHECK_STEPS}))
         async with session_factory() as session:
             rows = await lead_rows(session, campaign_id)
             report.pending = sum(1 for row in rows if row.pending(effective))
@@ -1313,8 +1399,10 @@ async def campaign_stats(session: AsyncSession, campaign_ids: Sequence[str]) -> 
     return out
 
 
-def campaign_snapshot(campaign: Campaign, stats: CampaignStats | None = None) -> dict[str, Any]:
-    """The Campaign JSON of the API contract (datetimes as aware ``datetime`` objects)."""
+def campaign_snapshot(campaign: Campaign, stats: CampaignStats | None = None, wait: RetryWait | None = None
+                      ) -> dict[str, Any]:
+    """The Campaign JSON of the API contract (datetimes as aware ``datetime`` objects). ``wait``: its stragglers
+    (:func:`settling`)."""
     stats = stats or CampaignStats()
     prof = professions.PROFESSIONS.get(campaign.profession) or professions.resolve(campaign.profession)
     discovery = run_info(campaign).get("discovery")
@@ -1336,12 +1424,19 @@ def campaign_snapshot(campaign: Campaign, stats: CampaignStats | None = None) ->
         "started_at": campaign.started_at, "finished_at": campaign.finished_at, "funnel": dict(stats.funnel),
         "stages": dict(stats.stages), "disqualified_by_reason": dict(stats.disqualified_by_reason),
         "sources": sources, "messages": dict(stats.messages), "cost_usd": cost,
+        "settling": None if wait is None else {"count": wait.waiting, "ready": len(wait.ready),
+                                               "next_at": wait.next_at},
     }
 
 
-async def campaign_snapshots(session: AsyncSession, campaigns: Sequence[Campaign]) -> list[dict[str, Any]]:
+async def campaign_snapshots(session: AsyncSession, campaigns: Sequence[Campaign], settings: Settings | None = None
+                             ) -> list[dict[str, Any]]:
     stats = await campaign_stats(session, [c.id for c in campaigns])
-    return [campaign_snapshot(c, stats.get(c.id)) for c in campaigns]
+    settings = settings or get_settings()
+    out = []
+    for campaign in campaigns:  # settling() reads the leads of a RUNNING campaign only (a few at most)
+        out.append(campaign_snapshot(campaign, stats.get(campaign.id), await settling(session, campaign, settings)))
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ schema
@@ -1398,5 +1493,5 @@ __all__ = [
     "enqueue_rebuild", "ensure_schema", "get_deps", "lead_rows", "needs_reverify", "parse_region", "preview_rebuild",
     "process_lead", "profession_key", "public_limits", "rebuild_job_id", "rebuild_preview", "release_run_lease",
     "resume_campaign", "reverify_lead", "run_campaign", "run_info", "safe_error", "set_deps", "validate_limits",
-    "RetryWait", "waiting_on_retries",
+    "RetryWait", "settling", "waiting_on_retries",
 ]

@@ -1,42 +1,61 @@
-"""Lead routes: ``GET /api/leads/{id}`` (with what the prospect wrote in each reply),
+"""Lead routes: ``GET /api/leads/today`` (whom to contact first), ``GET /api/leads/to-check`` and
+``POST /api/leads/{id}/site-check`` (businesses only a person can settle), ``POST /api/leads/{id}/mark`` (the owner's
+notes: seen, called, not interested), ``GET /api/leads/{id}`` (with what the prospect wrote in each reply),
 ``POST /api/leads/{id}/rebuild-preview``, ``POST /api/leads/{id}/reply-outcome`` (what came of a reply: closes its
 inbox item) and ``POST /api/leads/{id}/opt-out`` (an unsubscribe request received by hand)."""
 from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 
+from wse.app import worklist
+from wse.app.insights import profession_info
 from wse.app.models import (
     AppEvent,
     BusinessLead,
     Campaign,
+    CampaignStatus,
     ConversionEvent,
     ConversionKind,
     LeadTransition,
     OutreachMessage,
     PreviewSite,
-    WebsiteStatus,
 )
 from wse.app.models import VerificationEvidence as Evidence
-from wse.app.outreach.guards import has_independent_absence_check
 from wse.app.outreach.manual import OutcomeNotAllowed, record_opt_out, record_reply_outcome
 from wse.app.pilot import record_owner_time
-from wse.app.pipeline import enqueue_rebuild
+from wse.app.pipeline import enqueue_campaign, enqueue_rebuild
 from wse.app.previews.build import BUILDABLE, REBUILD_ONLY
 from wse.app.previews.suppression import suppression_kind
 from wse.app.states import LeadState
 
 from ..auth import require_api
-from ..schemas import LeadActionOut, LeadDetail, OptOutIn, OwnerTimeIn, QueuedOut, ReplyOutcomeIn
+from ..schemas import (
+    LeadActionOut,
+    LeadDetail,
+    MarkIn,
+    OptOutIn,
+    OwnerTimeIn,
+    QueuedOut,
+    ReplyOutcomeIn,
+    SiteCheckIn,
+    SiteCheckOut,
+    ToCheckOut,
+    TodayOut,
+)
 from ..serialize import (
+    absence_check,
+    absence_checks,
     latest_previews,
     lead_detail_out,
+    lead_out,
     message_out,
     preview_served,
+    preview_urls,
     public_preview_url,
     qa_summary,
     screenshot_url,
@@ -46,12 +65,94 @@ from . import SessionDep, StateDep
 router = APIRouter(prefix="/api", dependencies=[Depends(require_api)], tags=["leads"])
 
 
-def absence_check(lead: BusinessLead, evidence: list[Evidence]) -> str:
-    """Regression: a lead qualified on the free checks alone looked as verified as one a web search confirmed. Only a
-    NO_SITE verdict claims absence; a broken, parked or social-only listing is an observed fact."""
-    if lead.website_status != WebsiteStatus.NO_SITE:
-        return "not_applicable"
-    return "web_search" if has_independent_absence_check(lead, evidence) else "free_checks_only"
+WorkLimit = Annotated[int, Query(ge=1, le=100)]
+
+
+def _work_lead(item: worklist.Item, url: str | None, absence: str | None = None) -> dict[str, Any]:
+    key, label = profession_info(item.campaign.profession)
+    return {**lead_out(item.lead, url, absence), "campaign_id": item.campaign.id, "campaign_name": item.campaign.name,
+            "profession": key, "profession_label": label, "dry_run": bool(item.campaign.dry_run)}
+
+
+# Declared before /leads/{lead_id}, which would take "today" for a lead id.
+@router.get("/leads/today", response_model=TodayOut)
+async def leads_today(state: StateDep, session: SessionDep, limit: WorkLimit = 20) -> dict[str, Any]:
+    """The businesses to contact first, across every campaign, each with the reason in plain words: checked, with a
+    preview, not contacted yet. The order uses facts only (:mod:`wse.app.worklist`)."""
+    page = await worklist.today(session, limit=limit)
+    leads = [item.lead for item in page.items]
+    urls = await preview_urls(session, leads, state.settings)
+    absence = await absence_checks(session, leads)
+    written = await worklist.latest_messages(session, [lead.id for lead in leads])
+    items = [{"rank": n, "lead": _work_lead(item, urls.get(item.lead.id), absence[item.lead.id]),
+              "action": item.action, "why": list(item.why), "marks": worklist.marks(item.lead),
+              "message": message_out(written[item.lead.id], item.lead.name) if item.lead.id in written else None}
+             for n, item in enumerate(page.items, start=1)]
+    return {"items": items, "total": page.total, "to_check": await worklist.count_to_check(session)}
+
+
+@router.get("/leads/to-check", response_model=ToCheckOut)
+async def leads_to_check(session: SessionDep, limit: WorkLimit = 20) -> dict[str, Any]:
+    """Businesses the free checks could not settle, with a search link the owner opens by hand."""
+    page = await worklist.to_check(session, limit=limit)
+    return {"items": [{"lead": _work_lead(item, None), "campaign_name": item.campaign.name, "why": item.why[0],
+                       "search_url": item.search_url, "maybe": list(item.maybe)} for item in page.items],
+            "total": page.total}
+
+
+@router.post("/leads/{lead_id}/site-check", response_model=SiteCheckOut,
+             responses={409: {"description": "the business is not waiting for a check"}})
+async def site_check(lead_id: str, body: SiteCheckIn, state: StateDep, session: SessionDep) -> dict[str, Any]:
+    """Record what you found when you looked the business up yourself. ``no_website``: it goes on to its preview and
+    contact steps (approvals, limits and the neutral wording apply as always). ``has_website``: it is ruled out."""
+    lead = await session.get(BusinessLead, lead_id)
+    if lead is None:
+        raise HTTPException(404, "lead not found")
+    try:
+        changed = await worklist.record_site_check(session, lead, body.result, url=body.url)
+    except worklist.SiteCheckRefused as exc:
+        await session.rollback()
+        raise HTTPException(409, str(exc)) from None
+    lead_state, campaign_id = str(lead.state), lead.campaign_id
+    build = changed and lead.state == LeadState.ACTIVE_NO_SITE
+    running = False
+    if changed:
+        campaign = await session.get(Campaign, campaign_id)
+        running = campaign is not None and campaign.status == CampaignStatus.RUNNING
+        session.add(AppEvent(source="audit", kind="site_check", keys=[body.result], campaign_id=campaign_id,
+                             message=f"A website check by hand was recorded: {body.result} (by dashboard)"))
+    await session.commit()
+    if build and running:  # the campaign's own run takes it on (two jobs would build the same preview)
+        await enqueue_campaign(state.queue, campaign_id)
+    elif build:
+        await enqueue_rebuild(state.queue, lead_id)
+    return {"ok": True, "state": lead_state, "changed": changed, "queued": build}
+
+
+@router.post("/leads/{lead_id}/mark", response_model=LeadActionOut,
+             responses={409: {"description": "the mark does not fit the lead's state"}})
+async def mark(lead_id: str, body: MarkIn, session: SessionDep) -> dict[str, Any]:
+    """Your own note on a business: ``seen`` or ``called`` keep the time (nothing else changes; the outcome of a live
+    call still belongs in the call list), ``none`` takes them back, ``not_interested`` rules the business out for
+    every campaign and cancels what was waiting for it, whether or not anything was sent yet."""
+    lead = await session.get(BusinessLead, lead_id)
+    if lead is None:
+        raise HTTPException(404, "lead not found")
+    if body.mark != "not_interested":
+        changed = await worklist.record_mark(session, lead, body.mark)
+        await session.commit()
+        return {"ok": True, "state": str(lead.state), "changed": changed, "suppressed": 0}
+    try:
+        result = await record_reply_outcome(session, lead, "not_interested", before_pitch=True)
+    except OutcomeNotAllowed as exc:
+        await session.rollback()
+        raise HTTPException(409, str(exc)) from None
+    if result.changed:
+        session.add(AppEvent(source="audit", kind="reply_outcome", keys=["not_interested"],
+                             campaign_id=lead.campaign_id,
+                             message="A business was marked as not interested (by dashboard)"))
+    await session.commit()
+    return {"ok": True, "state": result.state, "changed": result.changed, "suppressed": result.suppressed}
 
 
 @router.get("/leads/{lead_id}", response_model=LeadDetail)
@@ -80,9 +181,10 @@ async def lead_detail(lead_id: str, state: StateDep, session: SessionDep) -> dic
         .join(Campaign, Campaign.id == BusinessLead.campaign_id)
         .where(BusinessLead.business_id == lead.business_id, BusinessLead.id != lead.id)
         .order_by(BusinessLead.created_at, BusinessLead.id))).all() if lead.business_id else []
+    absence = absence_check(lead, evidence)
     return {
-        "lead": lead_detail_out(lead, url),
-        "absence_check": absence_check(lead, evidence),
+        "lead": lead_detail_out(lead, url, absence),
+        "absence_check": absence,
         "transitions": [{"from_state": str(t.from_state) if t.from_state is not None else None,
                          "to_state": str(t.to_state), "reason_code": t.reason_code, "detail": dict(t.detail or {}),
                          "at": t.at} for t in transitions],

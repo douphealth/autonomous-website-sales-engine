@@ -242,9 +242,17 @@ class Decision:
 _VIA_ORDER = {"listed": 0, "candidate": 1, "search": 2}
 
 
+def _is_poor(probe: SiteProbe) -> bool:
+    return bool(probe.quality and probe.quality.get("poor"))
+
+
 def _best_first_party(probes: list[SiteProbe]) -> SiteProbe | None:
+    """The first-party site that settles the lead: a good one before an outdated one, then the surest identity.
+
+    Regression: an abandoned old site was picked before the business's newer, good one on another domain (the surest
+    identity won whatever its quality), so a business with a fine website was offered a redesign."""
     found = [p for p in probes if p.verdict is Verdict.FIRST_PARTY]
-    found.sort(key=lambda p: (p.identity != "verified_first_party", _VIA_ORDER.get(p.via, 9)))
+    found.sort(key=lambda p: (_is_poor(p), p.identity != "verified_first_party", _VIA_ORDER.get(p.via, 9)))
     return found[0] if found else None
 
 

@@ -1,9 +1,10 @@
-// Setup page: a progress ring, the checklist (each step expands to why, how and its own settings),
+// Setup page: one service at a time (js/services.js) and, below it, a progress ring, the checklist (each step expands to why, how and its own settings),
 // the guarded go-live switch, and every dashboard-editable setting grouped below.
 
 import { append, byId, clear, errorState, extLink, h, icon, skeleton, switchControl, toast } from './dom.js';
 import { friendlyBlockers, knownLiveBlockers, paidKeyBudgetHint, settingsIndex, splitSteps } from './helpers.js';
 import { progressRing } from './charts.js';
+import { Services } from './services.js';
 import { blockerNotice, confirmLive, paidSearchKeys, saveSettings, settingsForm } from './widgets.js';
 
 const STATUS = {
@@ -19,6 +20,7 @@ export class SetupView {
     this.expanded = new Set();
     this.openGroups = new Set();
     this.initialized = false;
+    this.services = new Services(app, this);
   }
 
   heading() {
@@ -74,6 +76,7 @@ export class SetupView {
         : this.app.live ? 'Live sending is on.' : 'You are in dry run: practise safely while you finish the steps below.';
       const list = clear(byId('setup-list'));
       for (const item of items) list.append(this.item(item, s));
+      this.services.render();
     }
     this.renderSettings();
   }
@@ -202,6 +205,7 @@ export class SetupView {
   /** Expand one checklist step or settings group ("group:<key>") and bring it into view. */
   openStep(key) {
     let head;
+    byId('setup-more').open = true;
     if (key.startsWith('group:')) {
       const group = key.slice('group:'.length);
       this.openGroups.add(group);

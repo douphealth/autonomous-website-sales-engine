@@ -10,6 +10,8 @@ means a guess was wrong. Resolving candidates are fetched and identity-checked.
 from __future__ import annotations
 
 import asyncio
+import logging
+import sqlite3
 import threading
 import time
 from collections.abc import Sequence
@@ -23,14 +25,19 @@ from wse.text import registrable, tokens
 from .net import DnsAnswer, DnsStatus, Resolver, SafeHttpClient
 from .sites import BusinessFacts, SiteProbe, probe_site, site_key
 
+log = logging.getLogger("wse.app.verify.candidates")
+
 PRIMARY_TLDS = ("com",)
 #: Extra TLDs tried for the strongest few labels only (bounded DNS cost per lead).
 SECONDARY_TLDS = ("net", "us", "org", "biz")
 SECONDARY_LABELS = 3
 MAX_LABELS = 8
-MAX_CANDIDATES = 24
+#: Names looked at per lead: the guesses (at most 20) plus what a local index adds (at most 18, see domainbook).
+MAX_CANDIDATES = 40
 #: Index hits kept per label (ordered by the engine's TLD priority).
 INDEX_TLDS_PER_LABEL = 3
+#: How long the other candidates may still answer once a probable first-party site (name, not phone) was found.
+PROBABLE_GRACE_S = 4.0
 _ENGINE_STATE_VARIANTS = frozenset({"with_state", "with_state_long"})
 
 US_STATES = {
@@ -117,7 +124,10 @@ def candidate_domains(facts: BusinessFacts, labels: Sequence[tuple[str, str]],
 
 
 class DomainIndexLookup(Protocol):
-    """Local index of known (crawled) domains; returns candidates for the given labels."""
+    """Local index of known (crawled) domains; returns candidates for the given labels.
+
+    An index that can tell which businesses it covers also has ``search(facts, labels) -> (candidates, covered)``
+    (:class:`wse.app.verify.domainbook.DomainBook`): only a covered business then counts as checked."""
 
     async def lookup(self, labels: Sequence[tuple[str, str]]) -> list[Candidate]: ...
 
@@ -164,15 +174,34 @@ class LocalDomainIndex:
         return await asyncio.to_thread(self._lookup_sync, list(labels))
 
 
-_DEFAULT_INDEX: dict[tuple[str, str], LocalDomainIndex | None] = {}
+_DEFAULT_INDEX: dict[tuple[str, str], DomainIndexLookup | None] = {}
 _DEFAULT_INDEX_LOCK = threading.Lock()
+_BOOK: tuple[tuple[str, int], DomainIndexLookup] | None = None
 
 
-def default_domain_index() -> LocalDomainIndex | None:
-    """The engine's local Common Crawl indexes when their files exist (paths from ``WSE_DATA_DIR``)."""
+def default_domain_index() -> DomainIndexLookup | None:
+    """What this server has: the domain book (:mod:`wse.app.verify.domainbook`), else the engine's Common Crawl
+    indexes, else None (paths from ``WSE_DATA_DIR``). A book built while the engine runs is used at once."""
+    global _BOOK
+    from .domainbook import DomainBook, book_path
+
     domain_path, builder_path = legacy_domains.index_path(), legacy_domains.builder_index_path()
     key = (str(domain_path), str(builder_path))
     with _DEFAULT_INDEX_LOCK:
+        book = book_path()
+        try:
+            stamp = (str(book), book.stat().st_mtime_ns)
+        except OSError:
+            stamp = None
+        if stamp is not None:
+            if _BOOK is None or _BOOK[0] != stamp:
+                try:
+                    _BOOK = (stamp, DomainBook(book))
+                except (ValueError, sqlite3.Error) as exc:  # made by another version, or damaged: work without it
+                    log.warning("the domain book cannot be used (%s)", type(exc).__name__)
+                    _BOOK = None
+            if _BOOK is not None:
+                return _BOOK[1]
         if key not in _DEFAULT_INDEX:
             index = LocalDomainIndex(domain_path, builder_path)
             _DEFAULT_INDEX[key] = index if index.available else None
@@ -187,6 +216,8 @@ class CandidateScan:
     probes: list[SiteProbe] = field(default_factory=list)
     index_used: bool = False
     latency_ms: int = 0
+    #: Candidates left unread because the business's own site was already found.
+    not_needed: int = 0
 
     @property
     def transient_dns(self) -> int:
@@ -208,12 +239,15 @@ class CandidateScan:
         return max(0.0, (self.definitive_dns - self.transient_probes) / len(self.candidates))
 
     def detail(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "candidates": [{"domain": c.domain, "variant": c.variant, "source": c.source,
                             "dns": self.dns.get(c.domain, "skipped")} for c in self.candidates],
             "index_used": self.index_used, "probed": len(self.probes), "transient_dns": self.transient_dns,
             "transient_probes": self.transient_probes, "completeness": round(self.completeness, 3),
         }
+        if self.not_needed:
+            out["not_needed"] = self.not_needed
+        return out
 
 
 async def _resolve_candidate(resolver: Resolver, domain: str) -> tuple[str, str | None]:
@@ -230,16 +264,56 @@ async def _resolve_candidate(resolver: Resolver, domain: str) -> tuple[str, str 
     return answer.status.value, None
 
 
+def _settles(probe: SiteProbe) -> bool:
+    """The business's own site beyond doubt (its phone number is on it) and in good order: nothing another
+    candidate shows can change the verdict. An outdated site does not settle it: a newer one may exist."""
+    return (probe.first_party and probe.identity == "verified_first_party"
+            and not (probe.quality and probe.quality.get("poor")))
+
+
+async def _probe_until_settled(http: SafeHttpClient, facts: BusinessFacts, hosts: Sequence[str]) -> list[SiteProbe]:
+    """Probe every host at once; results in ``hosts`` order. The rest is cancelled as soon as one probe settles the
+    business (:func:`_settles`), or :data:`PROBABLE_GRACE_S` after a probable first-party site in good order.
+
+    Regression: every candidate was waited for, so one dead host among the guesses held a business whose website
+    had already been found. An absence claim still waits for every probe: only a found site ends the scan early."""
+    loop = asyncio.get_running_loop()
+    tasks = [asyncio.create_task(probe_site(http, facts, host, via="candidate")) for host in hosts]
+    waiting: set[asyncio.Task[SiteProbe]] = set(tasks)
+    deadline: float | None = None
+    try:
+        while waiting:
+            timeout = None if deadline is None else max(0.0, deadline - loop.time())
+            done, waiting = await asyncio.wait(waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                break  # the grace period is over
+            probes = [task.result() for task in done]  # a probe's own crash is raised, as before
+            if any(_settles(p) for p in probes):
+                break
+            if deadline is None and any(p.first_party and not (p.quality and p.quality.get("poor")) for p in probes):
+                deadline = loop.time() + PROBABLE_GRACE_S
+    finally:
+        for task in waiting:
+            task.cancel()
+        if waiting:
+            await asyncio.wait(waiting)
+    return [task.result() for task in tasks if not task.cancelled() and task.exception() is None]
+
+
 async def scan_candidates(http: SafeHttpClient, resolver: Resolver, facts: BusinessFacts, *,
                           index: DomainIndexLookup | None = None, exclude: Sequence[str] = (),
                           seeds: Sequence[str] = ()) -> CandidateScan:
     started = time.monotonic()
     labels = candidate_labels(facts)
     hits: list[Candidate] = []
-    if index is not None and labels:
+    index_used = index is not None
+    search = getattr(index, "search", None)
+    if search is not None:
+        hits, index_used = await search(facts, labels)
+    elif index is not None and labels:
         hits = await index.lookup(labels)
     scan = CandidateScan(candidates=candidate_domains(facts, labels, hits, exclude=exclude, seeds=seeds),
-                         index_used=index is not None)
+                         index_used=index_used)
     resolved = await asyncio.gather(*(_resolve_candidate(resolver, c.domain) for c in scan.candidates))
     to_probe: list[str] = []
     for candidate, (outcome, host) in zip(scan.candidates, resolved, strict=True):
@@ -247,8 +321,8 @@ async def scan_candidates(http: SafeHttpClient, resolver: Resolver, facts: Busin
         if host is not None:
             to_probe.append(host)
     if to_probe:
-        scan.probes = list(await asyncio.gather(*(probe_site(http, facts, host, via="candidate")
-                                                  for host in to_probe)))
+        scan.probes = await _probe_until_settled(http, facts, to_probe)
+        scan.not_needed = len(to_probe) - len(scan.probes)
     scan.latency_ms = int((time.monotonic() - started) * 1000)
     return scan
 

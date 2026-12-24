@@ -3,8 +3,9 @@
 The Git-connected Pages project builds from the public repository alone and publishes the
 campaign control plane UI (api/static) with noindex, no-referrer, DENY-framing headers and a
 strict Content-Security-Policy. It must publish nothing else: no repository code, no data/, no
-secrets. These tests run the real build in a temporary copy, so the working tree's dist/ is never
-touched.
+secrets. The scripts are bundled into one start file and one file for each part loaded later, under
+static/f/ with a hash of their content in the name. These tests run the real build in a temporary
+copy, so the working tree's dist/ is never touched.
 
 site-shell/ is no longer part of the Pages build; it stays the export root for the engine's
 Direct Upload previews (`python -m wse export-demos`), so its noindex guarantees are checked here
@@ -12,6 +13,7 @@ too.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -30,10 +32,15 @@ UI_FILES = {
     "index.html", "app.css", "app.js", "favicon.svg",
     "js/api.js", "js/autopilot.js", "js/campaign.js", "js/campaigns.js", "js/charts.js", "js/connect.js",
     "js/dom.js", "js/helpers.js", "js/inbox.js", "js/lead.js", "js/leads.js", "js/outreach.js", "js/overview.js",
-    "js/revenue.js", "js/scale.js", "js/selftest.js", "js/setup.js", "js/system.js", "js/welcome.js", "js/widgets.js",
+    "js/revenue.js", "js/scale.js", "js/search.js", "js/selftest.js", "js/services.js", "js/setup.js", "js/store.js",
+    "js/system.js", "js/texts.js", "js/today.js", "js/vlist.js", "js/welcome.js", "js/widgets.js",
 }
-PUBLISHED = {("index.html" if f == "index.html" else f"static/{f}") for f in UI_FILES} | {
-    "_headers", "robots.txt", "404.html", "config.json"}
+# What is published under a fixed name; the rest is static/f/<name>.<hash>.js|css.
+FIXED = {"index.html", "static/favicon.svg", "_headers", "robots.txt", "404.html", "config.json"}
+FINGERPRINTED = re.compile(r"^static/f/([a-z-]+)\.([0-9a-f]{12})\.(js|css)$")
+# The pages and dialogs app.js loads when they are needed.
+LATER = {"autopilot", "campaign", "campaigns", "inbox", "lead", "leads", "outreach", "overview", "revenue", "selftest",
+         "setup", "system"}
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: http: https:; "
        "connect-src 'self' http: https:; frame-src http: https:; object-src 'none'; base-uri 'none'; "
        "frame-ancestors 'none'")
@@ -129,18 +136,86 @@ class NodeBuildTests(unittest.TestCase):
 
     # ----- what is published -----
 
-    def test_build_publishes_the_ui_at_the_paths_fastapi_serves(self) -> None:
+    def published(self) -> dict[str, str]:
+        """The fingerprinted files of the last build: "app.js" -> path in dist."""
+        found = {}
+        for rel in tree(self.dist) - FIXED:
+            match = FINGERPRINTED.match(rel)
+            self.assertIsNotNone(match, f"{rel} is neither a known nor a fingerprinted file")
+            assert match is not None
+            name, digest, kind = match.groups()
+            self.assertEqual(digest, hashlib.sha256((self.dist / rel).read_bytes()).hexdigest()[:12], rel)
+            self.assertNotIn(f"{name}.{kind}", found)
+            found[f"{name}.{kind}"] = rel
+        return found
+
+    def test_build_publishes_one_start_file_and_fingerprinted_parts(self) -> None:
         self.dist.mkdir()
         (self.dist / "stale.html").write_text("old", encoding="utf-8")
         result = self.build()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(tree(self.dist), PUBLISHED)   # stale output removed, nothing else added
-        self.assertEqual((self.dist / "index.html").read_bytes(), lf((STATIC / "index.html").read_bytes()))
-        for rel in UI_FILES - {"index.html"}:
-            self.assertEqual((self.dist / "static" / rel).read_bytes(), lf((STATIC / rel).read_bytes()), rel)
+        self.assertTrue(FIXED <= tree(self.dist))
+        self.assertFalse((self.dist / "stale.html").exists())   # stale output removed
+        found = self.published()
+        self.assertTrue({"app.js", "app.css"} | {f"{name}.js" for name in LATER} <= set(found), found)
         index = (self.dist / "index.html").read_text(encoding="utf-8")
-        self.assertIn('<script type="module" src="/static/app.js"></script>', index)
+        self.assertIn(f'<script type="module" src="/{found["app.js"]}"></script>', index)
+        self.assertIn(f'<link rel="stylesheet" href="/{found["app.css"]}">', index)
+        self.assertEqual(index.count("<script"), 1)
+        self.assertNotIn("/static/app.", index)
         self.assertIn('<meta name="robots" content="noindex, nofollow">', index)
+        self.assertIn(f'href="/{found["app.css"]}"', (self.dist / "404.html").read_text(encoding="utf-8"))
+        self.assertEqual((self.dist / "static" / "favicon.svg").read_bytes(), lf((STATIC / "favicon.svg").read_bytes()))
+        # The start file names every part, so a part is never asked for under an old name.
+        start = (self.dist / found["app.js"]).read_text(encoding="utf-8")
+        for name, rel in found.items():
+            if name not in ("app.js", "app.css"):
+                self.assertIn(f"/{rel}", start)
+
+    def test_every_module_is_published_exactly_once(self) -> None:
+        result = self.build()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        code = "\n".join((self.dist / rel).read_text(encoding="utf-8")
+                         for name, rel in self.published().items() if name.endswith(".js"))
+        modules = {Path(rel).stem for rel in UI_FILES if rel.endswith(".js")}
+        for name in modules:
+            self.assertEqual(code.count(f"$M['{name}'] = (() => {{"), 1, name)
+
+    def test_the_same_source_gives_the_same_names_and_a_change_a_new_one(self) -> None:
+        self.assertEqual(self.build().returncode, 0)
+        first = self.published()
+        self.assertEqual(self.build().returncode, 0)
+        self.assertEqual(self.published(), first)
+        self.edit("js/revenue.js", "export class", "export const changed = 1;\nexport class")
+        self.assertEqual(self.build().returncode, 0)
+        second = self.published()
+        self.assertEqual({name for name in first if first[name] != second[name]}, {"revenue.js", "app.js"})
+
+    def test_the_page_knows_the_engine_without_a_request(self) -> None:
+        self.assertEqual(self.build("https://engine.example.com").returncode, 0)
+        index = (self.dist / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<meta name="wse-config" content="'
+                      '{&quot;api_url&quot;:&quot;https://engine.example.com&quot;}">', index)
+        self.assertIn('<link rel="preconnect" href="https://engine.example.com" crossorigin>', index)
+        self.assertEqual(self.build().returncode, 0)
+        index = (self.dist / "index.html").read_text(encoding="utf-8")
+        self.assertIn('<meta name="wse-config" content="{&quot;api_url&quot;:&quot;&quot;}">', index)
+        self.assertNotIn("preconnect", index)
+
+    def test_build_refuses_a_module_form_it_cannot_bundle(self) -> None:
+        for old, new in (("export class", "export default class"),
+                         ("export class", "export * from './dom.js';\nexport class"),
+                         ("export class", "import * as all from './dom.js';\nexport class"),
+                         ("export class", "import { x } from './nothing.js';\nexport class")):
+            with self.subTest(change=new[:40]):
+                path = self.src / "js" / "revenue.js"
+                original = path.read_bytes()
+                self.edit("js/revenue.js", old, new)
+                try:
+                    self.assert_refused("js/revenue.js")
+                    self.assertFalse(self.dist.exists())
+                finally:
+                    path.write_bytes(original)
 
     def test_build_writes_security_headers_robots_and_a_real_404(self) -> None:
         result = self.build()
@@ -153,6 +228,9 @@ class NodeBuildTests(unittest.TestCase):
         self.assertTrue(all(len(line) <= 2000 for line in headers.splitlines()))
         # The dashboard reads config.json on every load, so a changed engine address applies at once.
         self.assertRegex(headers, r"(?m)^/config\.json\n  Cache-Control: no-cache$")
+        # Files with a hash in their name never change: a browser keeps them. No other path is kept.
+        self.assertRegex(headers, r"(?m)^/static/f/\*\n  Cache-Control: public, max-age=31536000, immutable$")
+        self.assertEqual(headers.count("Cache-Control:"), 2)
         robots = (self.dist / "robots.txt").read_text(encoding="utf-8")
         self.assertEqual(robots, "User-agent: *\nDisallow: /\n")
         page = (self.dist / "404.html").read_text(encoding="utf-8")
@@ -217,8 +295,7 @@ class NodeBuildTests(unittest.TestCase):
             ("app.css", ":root {", "@import url(https://fonts.example/x.css);\n:root {", "external"),
             ("js/dom.js", "export function clear(el) {", "export function clear(el) {\n  el.innerHTML = '';",
              "sink"),
-            ("app.js", "wire();\nconnect.boot();", "wire();\nconnect.boot();\nfetch('https://collector.example/x');",
-             "external"),
+            ("app.js", "wire();\n", "wire();\nfetch('https://collector.example/x');\n", "external"),
             # A fake key, split in the source so the repository secret scan (tests.yml) does not flag it.
             ("js/helpers.js", "export function isId",
              "const k = '" + "sk_" + "live_abcdefghijklmnop';\nexport function isId", "secret"),

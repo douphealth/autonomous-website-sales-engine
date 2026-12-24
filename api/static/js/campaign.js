@@ -5,6 +5,7 @@ import {
   LEAD_STATES, backoffDelay, campaignSignature, exportFilename, formatCount, formatDateTime, formatUSD,
   humanize, isTerminalStatus, percent, relativeTime, telHref,
 } from './helpers.js';
+import { plain } from './texts.js';
 import {
   announce, byId, clear, confirmDialog, emptyState, extLink, h, icon, pill, scoreBar, toast, withBusy,
 } from './dom.js';
@@ -13,7 +14,8 @@ import { CallList, OutreachPanel } from './outreach.js';
 const POLL_MS = 3000;
 const STALL_MS = 45000;
 const LEADS_REFRESH_MS = 4000;
-const PAGE_SIZE = 50;
+// On a phone every business is a card: 20 of them are enough for one page.
+const PAGE_SIZE = globalThis.matchMedia && globalThis.matchMedia('(max-width: 760px)').matches ? 20 : 50;
 
 const FUNNEL = [
   { key: 'discovered', label: 'Discovered', cumulative: true },
@@ -601,12 +603,12 @@ export class CampaignView {
         h('td', { class: 'col-name', 'data-label': 'Business' },
           h('button', { class: 'linklike', type: 'button', onclick: () => this.app.openLead(lead.id) }, lead.name),
           (place || lead.reason_code)
-            ? h('span', { class: 'cell-sub', text: [place, lead.reason_code ? humanize(lead.reason_code) : ''].filter(Boolean).join(' · ') })
+            ? h('span', { class: 'cell-sub', text: [place, lead.reason_code ? plain(humanize(lead.reason_code)) : ''].filter(Boolean).join(' · ') })
             : null),
         h('td', { 'data-label': 'Phone' }, phone),
-        h('td', { 'data-label': 'Website', title: lead.listed_website || null }, pill(lead.website_status)),
-        h('td', { class: 'num', 'data-label': 'Confidence' }, scoreBar(lead.confidence_score, 'Confidence')),
-        h('td', { class: 'num', 'data-label': 'Commercial' }, scoreBar(lead.commercial_score, 'Commercial score')),
+        h('td', { class: 'col-extra', 'data-label': 'Website', title: lead.listed_website || null }, pill(lead.website_status)),
+        h('td', { class: 'num col-extra', 'data-label': 'Confidence' }, scoreBar(lead.confidence_score, 'Confidence')),
+        h('td', { class: 'num col-extra', 'data-label': 'Commercial' }, scoreBar(lead.commercial_score, 'Commercial score')),
         h('td', { 'data-label': 'Stage' }, pill(lead.state)),
         h('td', { 'data-label': 'Preview' }, lead.preview_url ? extLink(lead.preview_url, 'Open') : h('span', { class: 'muted', text: '–' }))));
     }

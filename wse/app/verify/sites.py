@@ -30,6 +30,7 @@ import functools
 import os
 import re
 import time
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -54,7 +55,7 @@ from wse.text import (
 from wse.verify import identity as legacy_identity
 from wse.verify.page import Page, parse
 
-from .net import NOT_RETRIED_ERRORS, FetchClass, FetchResult, SafeHttpClient, hostname
+from .net import NOT_RETRIED_ERRORS, TIMEOUT_ERRORS, FetchClass, FetchResult, SafeHttpClient, hostname
 
 if TYPE_CHECKING:
     from wse.app.models import BusinessLead
@@ -500,15 +501,18 @@ async def probe_site(http: SafeHttpClient, facts: BusinessFacts, domain: str, *,
                           latency_ms=int((time.monotonic() - started) * 1000), **kw)
         return probe
 
-    for index, url in enumerate(urls):
+    pending = deque(urls)
+    while pending:
+        url = pending.popleft()
         host = hostname(url)
         if host in dead_hosts or (host.startswith("www.") and host[4:] in nx_hosts):
             continue  # no address (RFC 8020: nothing exists below an NXDOMAIN name)
-        result = await http.fetch(url, stop_redirect=lambda target: external_kind(target) is not None)
+        result = await http.fetch(url, stop_redirect=lambda target: external_kind(target) is not None,
+                                  retry_timeouts=False)
         results.append(result)
         cls = result.fetch_class
         if cls is FetchClass.REDIRECT_STOPPED:
-            if url == start_url and index < len(urls) - 1 and deep_redirect is None:
+            if url == start_url and pending and deep_redirect is None:
                 deep_redirect = result  # a deep link to a profile: the business's home page decides first
                 continue
             kind = external_kind(result.location) or Verdict.UNRELATED
@@ -524,6 +528,12 @@ async def probe_site(http: SafeHttpClient, facts: BusinessFacts, domain: str, *,
             transient += 1
             if transient >= MAX_TRANSIENT_ATTEMPTS:
                 break
+            # Regression: a firewall that drops port 443 instead of refusing it used up both slow attempts on https
+            # (apex, then www), so a site that works on plain http was never read and its business stayed unresolved.
+            twin = _scheme_twin(url)
+            if result.error in TIMEOUT_ERRORS and twin in pending:
+                pending.remove(twin)
+                pending.appendleft(twin)
 
     if page_result is None:
         verdict, sample = _aggregate_failures([r for r in results if r is not deep_redirect])
