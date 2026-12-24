@@ -146,8 +146,10 @@ export class LeadDialog {
     const lead = data.lead || {};
     byId('ld-title').textContent = lead.name || 'Lead';
     byId('ld-sub').textContent = [lead.city, lead.region].filter(Boolean).join(', ');
-    append(clear(byId('ld-pills')), pill(lead.state), pill(lead.website_status),
-      lead.reason_code ? h('span', { class: 'pill pill--outline', title: lead.reason_code, text: humanize(lead.reason_code) }) : null,
+    // How "no website" was reached says more than the bare status and its reason, which would repeat it.
+    const told = lead.website_status === 'NO_SITE' && Boolean(ABSENCE_PILL[data.absence_check]);
+    append(clear(byId('ld-pills')), pill(lead.state), told ? null : pill(lead.website_status),
+      lead.reason_code && !(told && ['NO_WEBSITE_EVIDENCE', 'QUEUED'].includes(lead.reason_code)) ? h('span', { class: 'pill pill--outline', title: lead.reason_code, text: humanize(lead.reason_code) }) : null,
       ABSENCE_PILL[data.absence_check] ? h('span', ABSENCE_PILL[data.absence_check]) : null);
 
     const previews = Array.isArray(data.previews) ? data.previews : [];
@@ -166,7 +168,8 @@ export class LeadDialog {
       this.sameBusinessSection(Array.isArray(data.same_business) ? data.same_business : []),
       this.messagesSection(Array.isArray(data.messages) ? data.messages : []),
       this.conversionsSection(Array.isArray(data.conversions) ? data.conversions : [], lead));
-    clear(byId('ld-body')).append(h('div', { class: 'ld-grid' }, main, side));
+    // On a phone the preview and the letters come first, the facts below them.
+    clear(byId('ld-body')).append(h('div', { class: 'ld-grid' }, side, main));
   }
 
   /** An outdated site's address, score and the problems the pitch can cite (POOR_SITE leads only). */
@@ -279,7 +282,7 @@ export class LeadDialog {
         kvList([
           ['Version', `v${preview.version}${sorted.length > 1 ? ` of ${sorted.length}` : ''}`],
           ['Template', preview.template ? humanize(preview.template) : null],
-          ['Copy', preview.copy_source ? humanize(preview.copy_source) : null],
+          ['Text', preview.copy_source === 'template' ? 'Standard text' : preview.copy_source ? humanize(preview.copy_source) : null],
           ['QA', preview.qa_passed ? pill('qa', 'Passed', 'ok') : pill('qa', 'Failed', 'danger')],
           ['Built', preview.created_at ? formatDateTime(preview.created_at) : null],
         ], 'kv kv--compact'),

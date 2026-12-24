@@ -35,7 +35,8 @@ UI_FILES = {
     "index.html", "app.css", "app.js", "favicon.svg",
     "js/api.js", "js/autopilot.js", "js/campaign.js", "js/campaigns.js", "js/charts.js", "js/connect.js",
     "js/dom.js", "js/helpers.js", "js/inbox.js", "js/lead.js", "js/leads.js", "js/outreach.js", "js/overview.js",
-    "js/revenue.js", "js/scale.js", "js/selftest.js", "js/setup.js", "js/system.js", "js/welcome.js", "js/widgets.js",
+    "js/revenue.js", "js/scale.js", "js/search.js", "js/selftest.js", "js/services.js", "js/setup.js", "js/store.js",
+    "js/system.js", "js/texts.js", "js/today.js", "js/vlist.js", "js/welcome.js", "js/widgets.js",
 }
 JS_FILES = sorted(p for p in UI_FILES if p.endswith(".js"))
 CONTENT_TYPES = {".js": "javascript", ".css": "text/css", ".svg": "image/svg+xml"}
@@ -80,7 +81,13 @@ CONTRACT_ORDERS = {
     ("POST", "/api/leads/{id}/order/final-site"), ("POST", "/api/leads/{id}/order/verify-delivery"),
     ("GET", "/api/leads/{id}/order/package"),
 }
-CONTRACT = CONTRACT_PHASE6 | CONTRACT_PHASE7 | CONTRACT_PHASE8 | CONTRACT_SELF_TEST | CONTRACT_ORDERS
+#: The owner's two lists (wse/app/worklist.py): called only when GET /api/config names the feature.
+CONTRACT_WORKLIST = {
+    ("GET", "/api/leads/today"), ("GET", "/api/leads/to-check"), ("POST", "/api/leads/{id}/site-check"),
+    ("POST", "/api/leads/{id}/mark"),
+}
+CONTRACT = (CONTRACT_PHASE6 | CONTRACT_PHASE7 | CONTRACT_PHASE8 | CONTRACT_SELF_TEST | CONTRACT_ORDERS
+            | CONTRACT_WORKLIST)
 
 SVG_NAMESPACE = "http://www.w3.org/2000/svg"
 LOOPBACK_HOST = re.compile(r"^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d+)?$", re.I)

@@ -183,6 +183,26 @@ async def blocking_keys(session: AsyncSession, keys: Iterable[str], campaign_id:
     return {key: blocked[bid] for key, bid in owners.items() if bid in blocked}
 
 
+async def held_elsewhere(session: AsyncSession, leads: Iterable[tuple[str, str, str]], *, now: datetime | None = None
+                         ) -> set[str]:
+    """Of ``(lead id, business id, campaign id)``: the leads whose business another campaign holds or ruled out (the
+    rule of :func:`blocking_keys`)."""
+    now = now or utcnow()
+    wanted = list(leads)
+    business_ids = sorted({business_id for _, business_id, _ in wanted})
+    holders: dict[str, set[str]] = {}
+    for start in range(0, len(business_ids), _CHUNK):
+        rows = await session.execute(
+            select(BusinessLead.business_id, BusinessLead.campaign_id, BusinessLead.state, BusinessLead.reason_code,
+                   BusinessLead.state_changed_at, Campaign.status)
+            .join(Campaign, Campaign.id == BusinessLead.campaign_id)
+            .where(BusinessLead.business_id.in_(business_ids[start:start + _CHUNK])))
+        for business_id, campaign_id, state, reason, changed_at, status in rows:
+            if _blocks(LeadState(state), reason, changed_at, CampaignStatus(status), now):
+                holders.setdefault(str(business_id), set()).add(str(campaign_id))
+    return {lead_id for lead_id, business_id, campaign_id in wanted if holders.get(business_id, set()) - {campaign_id}}
+
+
 async def sibling_lead_ids(session: AsyncSession, lead_id: str | None) -> list[str]:
     """Ids of the other leads (any campaign) of ``lead_id``'s business; empty when it is not linked."""
     if not lead_id:
@@ -215,5 +235,5 @@ async def siblings_by_lead(session: AsyncSession, lead_ids: Iterable[str]) -> di
             for lead_id in wanted if lead_id in business_of}
 
 
-__all__ = ["LINK_BATCH", "NON_BLOCKING_REASONS", "PERMANENT_REASONS", "REUSE_DAYS", "blocking_keys",
+__all__ = ["LINK_BATCH", "NON_BLOCKING_REASONS", "PERMANENT_REASONS", "REUSE_DAYS", "blocking_keys", "held_elsewhere",
            "identity_keys", "link_lead", "link_leads", "link_unlinked", "sibling_lead_ids", "siblings_by_lead"]

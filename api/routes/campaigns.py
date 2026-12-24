@@ -43,7 +43,7 @@ from ..schemas import (
     PitchIn,
     PitchOut,
 )
-from ..serialize import csv_safe, lead_out, lead_sources, message_out, preview_urls
+from ..serialize import absence_checks, csv_safe, lead_out, lead_sources, message_out, preview_urls
 from . import SessionDep, StateDep
 
 log = logging.getLogger("api.campaigns")
@@ -107,7 +107,8 @@ async def query_leads(session: AsyncSession, state: AppState, campaign_id: str, 
                  BusinessLead.id]
     rows = list(await session.scalars(stmt.order_by(*order).limit(limit).offset(offset)))
     urls = await preview_urls(session, rows, state.settings)
-    return {"total": total, "items": [lead_out(lead, urls.get(lead.id)) for lead in rows]}
+    absence = await absence_checks(session, rows)
+    return {"total": total, "items": [lead_out(lead, urls.get(lead.id), absence[lead.id]) for lead in rows]}
 
 
 @router.post("/campaigns", status_code=201, response_model=CampaignOut)

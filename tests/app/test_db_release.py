@@ -108,7 +108,7 @@ async def test_a_crashed_lead_task_leaves_an_error_on_the_lead(
     _, sf = pooled
     campaign, lead = await _seed(sf)
 
-    async def crash(_run: object, _lead_id: str) -> str:
+    async def crash(_run: object, _lead_id: str, *, checking: bool) -> str:
         raise TimeoutError("QueuePool limit reached")  # what a pool timeout looked like
 
     monkeypatch.setattr(pipeline, "process_lead", crash)

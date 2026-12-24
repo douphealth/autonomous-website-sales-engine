@@ -115,6 +115,7 @@
           <div class="input-group">
             <input id="connect-token" class="connect__code" name="credential" type="text" autocomplete="off" autocapitalize="characters" autocorrect="off" spellcheck="false" placeholder="XXXX-XXXX" aria-describedby="connect-token-help connect-token-error">
             <button id="connect-token-show" class="btn btn--ghost btn--sm" type="button" aria-pressed="false" aria-controls="connect-token" hidden>Show</button>
+            <button id="connect-paste" class="btn btn--sm" type="button" aria-controls="connect-token" hidden>Paste</button>
           </div>
           <p id="connect-token-help" class="help">8 letters and numbers. A code works once and expires soon: 15 minutes unless it was made for longer.</p>
           <p id="connect-token-error" class="field-error" hidden></p>
@@ -130,6 +131,15 @@
       </form>
 
       <div class="connect__help">
+        <section class="connect__get" aria-labelledby="connect-get-title">
+          <h2 id="connect-get-title" class="connect__get-title">Get your code in one minute</h2>
+          <ol class="connect__steps">
+            <li><strong>Is another phone or computer already connected?</strong> On it, open <strong>More</strong> &rsaquo; <strong>Add a phone or computer</strong>, and open the link it shows on this device. Done.</li>
+            <li><strong>Otherwise</strong> open your server&rsquo;s black window (PuTTY, or &ldquo;Console&rdquo; at your server company), paste this one line and press Enter:
+              <span class="connect__line"><code id="connect-line">sales-engine pair</code><button id="connect-copy-line" class="btn btn--sm" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-copy"></use></svg><span id="connect-copy-label">Copy this one line</span></button></span>
+              It answers with 8 letters and numbers. Type them above. You can also paste the whole answer or the whole link.</li>
+          </ol>
+        </section>
         <details class="connect__more">
           <summary><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-key"></use></svg><span>Where do I get a code?</span><svg class="icon connect__chev" aria-hidden="true" focusable="false"><use href="#i-chevron-down"></use></svg></summary>
           <ul class="connect__ways">
@@ -166,12 +176,13 @@
 
 <div id="app" class="shell" hidden>
   <aside class="sidebar" id="sidebar">
-    <a class="brand sidebar__brand" href="#/overview">
+    <a class="brand sidebar__brand" href="#/today">
       <svg class="logo" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><rect class="logo__bg" width="32" height="32" rx="9"/><path class="logo__ink" d="M8 9.5h16l-6.2 7.4v5.8l-3.6 1.8v-7.6z"/></svg>
       <span class="brand__name">Sales Engine</span>
     </a>
     <nav class="nav" aria-label="Main">
       <ul class="nav__list">
+        <li><a class="nav__link" href="#/today" data-page="today"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-check-circle"></use></svg><span>Today</span></a></li>
         <li><a class="nav__link" href="#/overview" data-page="overview"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-grid"></use></svg><span>Overview</span></a></li>
         <li><a class="nav__link" href="#/inbox" data-page="inbox"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-inbox"></use></svg><span>Inbox</span><span class="badge" id="badge-inbox" hidden></span></a></li>
         <li><a class="nav__link" href="#/autopilot" data-page="autopilot"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-bolt"></use></svg><span>Autopilot</span><span class="nav__dot" id="dot-autopilot" hidden></span></a></li>
@@ -195,7 +206,7 @@
 
   <div class="shell__main">
     <header class="topbar">
-      <a class="brand topbar__brand" href="#/overview" aria-label="Sales Engine overview">
+      <a class="brand topbar__brand" href="#/today" aria-label="Sales Engine, first screen">
         <svg class="logo" viewBox="0 0 32 32" aria-hidden="true" focusable="false"><rect class="logo__bg" width="32" height="32" rx="9"/><path class="logo__ink" d="M8 9.5h16l-6.2 7.4v5.8l-3.6 1.8v-7.6z"/></svg>
       </a>
       <p class="topbar__page" id="topbar-page"></p>
@@ -212,11 +223,61 @@
         <svg class="icon offline-banner__icon" aria-hidden="true" focusable="false"><use href="#i-alert"></use></svg>
         <div class="offline-banner__text">
           <p class="offline-banner__title">Your engine isn&rsquo;t answering</p>
-          <p>Check that the server or computer running it is on. On a server, <code>sales-engine status</code> shows whether the engine runs (not found? run <code>sudo bash /opt/sales-engine/deploy/vps/install.sh</code> once first); on a Windows PC, keep the engine&rsquo;s window open. The dashboard keeps trying on its own.</p>
+          <p>It may be restarting. The dashboard keeps trying on its own.</p>
+          <details class="offline-banner__more"><summary>What to do if this stays</summary><p>Check that the server or computer running it is on. On a server, <code>sales-engine status</code> shows whether the engine runs (not found? run <code>sudo bash /opt/sales-engine/deploy/vps/install.sh</code> once first); on a Windows PC, keep the engine&rsquo;s window open.</p></details>
           <p id="offline-banner-when" class="offline-banner__when"></p>
         </div>
         <button id="offline-retry" class="btn btn--sm" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg><span>Try again</span></button>
       </div>
+
+      <!-- ============================== Today: the first screen ============================== -->
+      <section id="view-today" class="view" data-view="today" aria-labelledby="td-title" hidden>
+        <a id="td-mode" class="td-mode" href="#/setup" hidden><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-shield"></use></svg><span><strong>Practice mode.</strong> Nothing is sent to anyone.</span><svg class="icon td-mode__chev" aria-hidden="true" focusable="false"><use href="#i-chevron-right"></use></svg></a>
+        <header class="page-head td-head">
+          <div class="page-head__text">
+            <h1 id="td-title" tabindex="-1">Today</h1>
+            <p id="td-sub" class="lead"></p>
+          </div>
+          <div class="td-fresh"><p id="td-when" class="muted"></p><button id="td-refresh" class="btn btn--sm btn--icon" type="button" aria-label="Refresh"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-refresh"></use></svg></button></div>
+        </header>
+        <div id="td-error"></div>
+        <div id="td-replies"></div>
+        <div id="td-running" class="td-running"></div>
+        <div id="td-search-above"></div>
+        <ul id="td-list" class="td-list" aria-labelledby="td-title"></ul>
+        <div id="td-more"></div>
+        <div id="td-check"></div>
+        <div id="td-done" class="td-done"></div>
+        <div id="td-search-below">
+          <form id="td-search" class="card td-search" novalidate aria-labelledby="td-search-title">
+            <h2 id="td-search-title" class="card__title">Find more businesses</h2>
+            <div class="td-search__row">
+              <div class="field">
+                <label for="td-trade">Trade</label>
+                <select id="td-trade" name="trade"></select>
+              </div>
+              <div class="field">
+                <label for="td-place">Town and state</label>
+                <input id="td-place" name="place" list="td-places" maxlength="300" autocomplete="off" spellcheck="false" enterkeyhint="search" placeholder="Austin, TX" aria-describedby="td-place-error td-search-note">
+                <datalist id="td-places"></datalist>
+              </div>
+              <button id="td-start" class="btn btn--primary btn--lg" type="submit"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-search"></use></svg><span>Start</span></button>
+            </div>
+            <p id="td-place-error" class="field-error" role="alert" hidden></p>
+            <p id="td-search-note" class="help">Up to 60 businesses, free of charge, in practice mode. US towns only.</p>
+          </form>
+        </div>
+        <nav class="td-go" aria-label="Everything else">
+          <h2 class="sr-only">Everything else</h2>
+          <ul class="td-go__list">
+          <li><a class="go" href="#/leads"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-users"></use></svg><span><strong>All leads</strong><span class="go__text">Everything your searches found</span></span><svg class="icon go__chev" aria-hidden="true" focusable="false"><use href="#i-chevron-right"></use></svg></a></li>
+          <li><a class="go" href="#/campaigns"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-target"></use></svg><span><strong>Searches</strong><span class="go__text">See or stop a search</span></span><svg class="icon go__chev" aria-hidden="true" focusable="false"><use href="#i-chevron-right"></use></svg></a></li>
+          <li><a class="go" href="#/setup"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-checklist"></use></svg><span><strong>Setup</strong> <span id="td-setup-left" class="td-go__left"></span><span class="go__text">Mailbox, payments, publishing</span></span><svg class="icon go__chev" aria-hidden="true" focusable="false"><use href="#i-chevron-right"></use></svg></a></li>
+          <li><a class="go" href="#/overview"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-grid"></use></svg><span><strong>Numbers</strong><span class="go__text">Results, costs and activity</span></span><svg class="icon go__chev" aria-hidden="true" focusable="false"><use href="#i-chevron-right"></use></svg></a></li>
+          <li><a class="go" href="#/system" data-add-device><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-phone"></use></svg><span><strong>Add a phone or computer</strong><span class="go__text">With a link or an 8-letter code</span></span><svg class="icon go__chev" aria-hidden="true" focusable="false"><use href="#i-chevron-right"></use></svg></a></li>
+          </ul>
+        </nav>
+      </section>
 
       <!-- ============================== Overview ============================== -->
       <section id="view-overview" class="view" data-view="overview" aria-labelledby="ov-title" hidden>
@@ -780,6 +841,7 @@
             <svg class="icon field__icon" aria-hidden="true" focusable="false"><use href="#i-search"></use></svg>
             <input id="al-q" type="search" maxlength="200" placeholder="Search name, city, phone" autocomplete="off" spellcheck="false">
           </div>
+          <button id="al-open-filters" class="btn filters__toggle" type="button" aria-expanded="false" aria-controls="al-filters"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-sliders"></use></svg><span>Filters</span><span id="al-filters-used" class="badge"></span></button>
           <div class="field field--inline">
             <label for="al-state">Stage</label>
             <select id="al-state"><option value="">All stages</option></select>
@@ -802,6 +864,7 @@
             </select>
           </div>
         </form>
+        <p id="al-summary" class="muted al-summary" aria-live="polite"></p>
         <div id="al-error"></div>
         <div class="table-wrap">
           <table class="table table--leads table--all" aria-describedby="al-summary">
@@ -819,13 +882,6 @@
             </thead>
             <tbody id="al-body"></tbody>
           </table>
-        </div>
-        <div class="pager">
-          <p id="al-summary" class="muted" aria-live="polite"></p>
-          <div class="pager__buttons">
-            <button id="al-prev" class="btn btn--sm" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chevron-left"></use></svg><span>Previous</span></button>
-            <button id="al-next" class="btn btn--sm" type="button"><span>Next</span><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-chevron-right"></use></svg></button>
-          </div>
         </div>
       </section>
 
@@ -926,10 +982,17 @@
         <header class="page-head">
           <div class="page-head__text">
             <h1 id="setup-title" tabindex="-1">Setup</h1>
-            <p class="lead">Each step unlocks more of the engine. Change anything here; it applies right away, no restart needed.</p>
+            <p class="lead">One service at a time. What you save works at once, and you can change it later.</p>
           </div>
         </header>
         <div id="setup-error"></div>
+        <section id="services" class="services" aria-labelledby="services-title" hidden>
+          <h2 id="services-title" class="sr-only">Services</h2>
+          <div id="services-list"></div>
+        </section>
+        <details id="setup-more" class="setup-more">
+          <summary class="setup-more__head"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-sliders"></use></svg><span><strong>All steps and all settings</strong><span class="muted">For everything else, one by one.</span></span><svg class="icon setup-more__chev" aria-hidden="true" focusable="false"><use href="#i-chevron-down"></use></svg></summary>
+          <div class="setup-more__body">
         <section class="card card--raised setup-hero" aria-labelledby="setup-headline">
           <div id="setup-ring" class="setup-hero__ring"></div>
           <div class="setup-hero__text">
@@ -945,6 +1008,8 @@
           </div>
           <div id="settings-groups" class="settings__groups"></div>
         </section>
+          </div>
+        </details>
       </section>
 
       <!-- ============================== Self-test ============================== -->
@@ -1077,10 +1142,10 @@
   </div>
 
   <nav class="tabbar" aria-label="Main menu">
-    <a class="tabbar__link" href="#/overview" data-page="overview"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-grid"></use></svg><span>Overview</span></a>
-    <a class="tabbar__link" href="#/inbox" data-page="inbox"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-inbox"></use></svg><span>Inbox</span><span class="badge" id="tabbar-badge-inbox" hidden></span></a>
-    <a class="tabbar__link" href="#/autopilot" data-page="autopilot"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-bolt"></use></svg><span>Autopilot</span></a>
+    <a class="tabbar__link" href="#/today" data-page="today"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-check-circle"></use></svg><span>Today</span></a>
+    <a class="tabbar__link" href="#/leads" data-page="leads"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-users"></use></svg><span>Leads</span></a>
     <a class="tabbar__link" href="#/campaigns" data-page="campaigns"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-target"></use></svg><span>Campaigns</span></a>
+    <a class="tabbar__link" href="#/inbox" data-page="inbox"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-inbox"></use></svg><span>Inbox</span><span class="badge" id="tabbar-badge-inbox" hidden></span></a>
     <button class="tabbar__link" type="button" id="tabbar-more" aria-haspopup="dialog" aria-controls="more-menu"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-more"></use></svg><span>More</span><span class="badge badge--dot" id="tabbar-badge-more" hidden></span></button>
   </nav>
 </div>
@@ -1091,12 +1156,14 @@
     <button class="btn btn--icon btn--ghost" id="more-close" type="button" aria-label="Close menu"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-x"></use></svg></button>
   </div>
   <ul class="sheet__list">
-    <li><a class="sheet__link" href="#/leads" data-page="leads"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-users"></use></svg><span>Leads</span></a></li>
+    <li><a class="sheet__link" href="#/overview" data-page="overview"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-grid"></use></svg><span>Overview</span></a></li>
+    <li><a class="sheet__link" href="#/autopilot" data-page="autopilot"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-bolt"></use></svg><span>Autopilot</span></a></li>
     <li><a class="sheet__link" href="#/outreach" data-page="outreach"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-message"></use></svg><span>Outreach</span></a></li>
     <li><a class="sheet__link" href="#/revenue" data-page="revenue"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-dollar"></use></svg><span>Revenue</span></a></li>
     <li><a class="sheet__link" href="#/setup" data-page="setup"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-checklist"></use></svg><span>Setup</span><span class="badge badge--warn" id="sheet-badge-setup" hidden></span></a></li>
     <li><a class="sheet__link" href="#/self-test" data-page="self-test"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-rocket"></use></svg><span>Self-test</span></a></li>
     <li><a class="sheet__link" href="#/system" data-page="system"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-server"></use></svg><span>System</span></a></li>
+    <li><a class="sheet__link" href="#/system" data-add-device><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-phone"></use></svg><span>Add a phone or computer</span></a></li>
   </ul>
   <button id="theme-toggle-sheet" class="btn btn--ghost btn--block" type="button"><svg class="icon" aria-hidden="true" focusable="false"><use href="#i-monitor"></use></svg><span id="theme-label-sheet">Theme: system</span></button>
 </dialog>

@@ -136,13 +136,16 @@ export function emptyState(title, text, ...extra) {
 // Toasts, announcements and the confirmation dialog
 // ---------------------------------------------------------------------------------------------
 
-export function toast(message, tone = 'info', timeoutMs = 6000) {
+/** action: {label, run} adds one button (Undo). */
+export function toast(message, tone = 'info', timeoutMs = 6000, action = null) {
   const host = document.getElementById('toasts');
   if (!host) return;
   const close = h('button', { class: 'toast__close', type: 'button', 'aria-label': 'Dismiss notification' },
     icon('x'));
   const node = h('div', { class: `toast toast--${tone}`, role: tone === 'danger' ? 'alert' : 'status' },
-    icon(tone === 'danger' ? 'alert' : tone === 'ok' ? 'check' : 'info'), h('p', { text: message }), close);
+    icon(tone === 'danger' ? 'alert' : tone === 'ok' ? 'check' : 'info'), h('p', { text: message }),
+    action ? h('button', { class: 'btn btn--sm toast__action', type: 'button', onclick: () => { node.remove(); action.run(); } }, action.label) : null,
+    close);
   const remove = () => node.remove();
   close.addEventListener('click', remove);
   host.append(node);

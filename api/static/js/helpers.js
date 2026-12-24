@@ -1044,7 +1044,7 @@ export function keyKind(token, auth = '') {
 // Hash routes: #/overview, #/campaigns/<id>, #/outreach/calls, ... with an optional /lead/<id>
 // ---------------------------------------------------------------------------------------------
 
-export const PAGES = ['overview', 'inbox', 'autopilot', 'campaigns', 'leads', 'outreach', 'revenue', 'setup',
+export const PAGES = ['today', 'overview', 'inbox', 'autopilot', 'campaigns', 'leads', 'outreach', 'revenue', 'setup',
   'self-test', 'system'];
 
 /**

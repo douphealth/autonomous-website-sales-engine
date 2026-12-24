@@ -10,12 +10,17 @@ from urllib.parse import quote
 from sqlalchemy import and_, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from wse.app.models import BusinessLead, OutreachMessage, PreviewSite
+from wse.app.models import BusinessLead, OutreachMessage, PreviewSite, VerificationEvidence, WebsiteStatus
+from wse.app.outreach.guards import PROBE_KINDS, has_independent_absence_check
 from wse.app.previews import preview_url
 from wse.app.settings import Settings
 from wse.app.states import LeadState
 
 SCREENSHOT_NAMES = {"desktop": "screenshot-desktop.png", "mobile": "screenshot-mobile.png"}
+#: Evidence that can never be a completed search (every lead has it): not worth loading for a list.
+_NO_SEARCH = sorted(PROBE_KINDS | {"candidate_dns", "decision"})
+#: Values per IN (...) query.
+_CHUNK = 500
 
 
 def public_preview_url(slug: str, published_url: str | None, settings: Settings) -> str:
@@ -49,13 +54,39 @@ async def preview_urls(session: AsyncSession, leads: Sequence[BusinessLead], set
     return {lead_id: public_preview_url(p.slug, p.published_url, settings) for lead_id, p in previews.items()}
 
 
-def lead_out(lead: BusinessLead, url: str | None) -> dict[str, Any]:
+def absence_check(lead: BusinessLead, evidence: Sequence[VerificationEvidence]) -> str:
+    """Regression: a lead qualified on the free checks alone looked as verified as one a web search confirmed. Only a
+    NO_SITE verdict claims absence; a broken, parked or social-only listing is an observed fact."""
+    if lead.website_status != WebsiteStatus.NO_SITE:
+        return "not_applicable"
+    return "web_search" if has_independent_absence_check(lead, evidence) else "free_checks_only"
+
+
+async def absence_checks(session: AsyncSession, leads: Sequence[BusinessLead]) -> dict[str, str]:
+    """:func:`absence_check` for a whole list: two queries per 500 businesses without a website, not one per lead."""
+    out = {lead.id: absence_check(lead, ()) for lead in leads}
+    claimed = {lead.id: lead for lead in leads if lead.website_status == WebsiteStatus.NO_SITE}
+    ids = sorted(claimed)
+    for start in range(0, len(ids), _CHUNK):
+        searched = list(await session.scalars(select(VerificationEvidence.lead_id).distinct().where(
+            VerificationEvidence.lead_id.in_(ids[start:start + _CHUNK]), VerificationEvidence.kind.not_in(_NO_SEARCH))))
+        rows: dict[str, list[VerificationEvidence]] = {lead_id: [] for lead_id in searched}
+        if rows:
+            for row in await session.scalars(select(VerificationEvidence).where(
+                    VerificationEvidence.lead_id.in_(searched))):
+                rows[row.lead_id].append(row)
+        out |= {lead_id: absence_check(claimed[lead_id], evidence) for lead_id, evidence in rows.items()}
+    return out
+
+
+def lead_out(lead: BusinessLead, url: str | None, absence: str | None = None) -> dict[str, Any]:
+    """``absence``: its :func:`absence_check` (without one, a no-website lead counts as "free_checks_only")."""
     return {
         "id": lead.id, "slug": lead.slug, "name": lead.name, "city": lead.city, "region": lead.region,
         "postcode": lead.postcode, "phone": lead.phone, "email": lead.email, "listed_website": lead.listed_website,
         "state": str(lead.state), "reason_code": lead.reason_code, "website_status": str(lead.website_status),
         "confidence_score": lead.confidence_score, "commercial_score": lead.commercial_score, "preview_url": url,
-        "updated_at": lead.updated_at,
+        "updated_at": lead.updated_at, "absence_check": absence or absence_check(lead, ()),
     }
 
 
@@ -80,9 +111,9 @@ def website_audit_out(lead: BusinessLead) -> dict[str, Any] | None:
             "issues": issues, "checked_at": audit.get("checked_at")}
 
 
-def lead_detail_out(lead: BusinessLead, url: str | None) -> dict[str, Any]:
-    return {**lead_out(lead, url), "street": lead.street, "country": lead.country, "lat": lead.lat, "lon": lead.lon,
-            "socials": list(lead.socials or []), "operating_status": lead.operating_status,
+def lead_detail_out(lead: BusinessLead, url: str | None, absence: str | None = None) -> dict[str, Any]:
+    return {**lead_out(lead, url, absence), "street": lead.street, "country": lead.country, "lat": lead.lat,
+            "lon": lead.lon, "socials": list(lead.socials or []), "operating_status": lead.operating_status,
             "sources": lead_sources(lead), "website_audit": website_audit_out(lead)}
 
 
@@ -155,6 +186,6 @@ def csv_safe(value: Any) -> str:
     return "'" + text if dangerous else text
 
 
-__all__ = ["CSV_DANGEROUS", "SCREENSHOT_NAMES", "csv_safe", "latest_previews", "lead_detail_out", "lead_out",
-           "lead_sources", "message_out", "preview_served", "preview_urls", "public_preview_url", "qa_summary",
-           "screenshot_file", "screenshot_url"]
+__all__ = ["CSV_DANGEROUS", "SCREENSHOT_NAMES", "absence_check", "absence_checks", "csv_safe", "latest_previews",
+           "lead_detail_out", "lead_out", "lead_sources", "message_out", "preview_served", "preview_urls",
+           "public_preview_url", "qa_summary", "screenshot_file", "screenshot_url"]

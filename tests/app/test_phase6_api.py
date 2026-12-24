@@ -68,9 +68,10 @@ PREVIEW_HTML = ("<!doctype html><html lang=\"en\"><head><title>Unofficial previe
                 "</body></html>")
 CAMPAIGN_KEYS = {"id", "name", "region_query", "region_label", "bbox", "profession", "profession_label", "status",
                  "dry_run", "limits", "error", "created_at", "started_at", "finished_at", "funnel", "stages",
-                 "disqualified_by_reason", "sources", "messages", "cost_usd"}
+                 "disqualified_by_reason", "sources", "messages", "cost_usd", "settling"}
 LEAD_KEYS = {"id", "slug", "name", "city", "region", "postcode", "phone", "email", "listed_website", "state",
-             "reason_code", "website_status", "confidence_score", "commercial_score", "preview_url", "updated_at"}
+             "reason_code", "website_status", "confidence_score", "commercial_score", "preview_url", "updated_at",
+             "absence_check"}
 MESSAGE_KEYS = {"id", "lead_id", "lead_name", "channel", "to_address", "subject", "body", "variant", "touch",
                 "status", "dry_run", "provider", "error", "scheduled_at", "sent_at", "created_at"}
 
@@ -601,7 +602,7 @@ async def test_export_csv_is_formula_safe_and_json_matches(api: Api) -> None:
     assert json_response.headers["content-disposition"].endswith('-leads.json"')
     records = json_response.json()
     assert records[0]["name"].startswith("=HYPERLINK") and records[1]["sources"] == ["fixture", "osm", "overture"]
-    assert set(records[0]) >= LEAD_KEYS | {"street", "country", "sources"}
+    assert set(records[0]) >= LEAD_KEYS - {"absence_check"} | {"street", "country", "sources"}
     assert (await api.client.get(f"/api/campaigns/{campaign.id}/export", params={"format": "xml"})).status_code == 422
 
 

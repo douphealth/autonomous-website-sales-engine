@@ -96,6 +96,9 @@ ALLOWED: Mapping[LeadState, frozenset[LeadState]] = MappingProxyType({
 TERMINAL: frozenset[LeadState] = frozenset(s for s, targets in ALLOWED.items() if not targets)
 SELF_LOOPS: frozenset[LeadState] = frozenset(s for s, targets in ALLOWED.items() if s in targets)
 
+#: Verdicts that only say the checks could not settle the website question: never an opt-out, a website or a closure.
+UNSETTLED_REASONS: frozenset[ReasonCode] = frozenset({ReasonCode.LOW_CONFIDENCE, ReasonCode.UNRESOLVED})
+
 #: Columns ``transition(values=...)`` may set alongside the state change.
 _PROTECTED_COLUMNS = frozenset({"id", "campaign_id", "state", "state_changed_at", "reason_code", "retry_count",
                                 "created_at", "updated_at"})
@@ -153,18 +156,10 @@ async def transition(
     Does not commit.
     """
     from sqlalchemy import inspect as sa_inspect
-    from sqlalchemy import update
-    from sqlalchemy.engine import CursorResult
-
-    from .models import BusinessLead, LeadTransition
 
     to_state = LeadState(to)
     reason_code = ReasonCode(reason)
-    extra = dict(values or {})
-    bad = sorted(set(extra) & _PROTECTED_COLUMNS)
-    unknown = sorted(set(extra) - set(BusinessLead.__table__.columns.keys()))
-    if bad or unknown:
-        raise ValueError(f"transition(values=...) cannot set {', '.join(bad + unknown)}")
+    extra = _checked_values(values)
 
     insp = sa_inspect(lead)
     if insp.session is not session.sync_session:
@@ -185,6 +180,42 @@ async def transition(
         if to_state == from_state:
             return False  # already there and no self-loop: idempotent no-op
         raise InvalidTransition(from_state, to_state)
+    return await _move(session, lead, lead_id, from_state, to_state, reason_code, extra, detail)
+
+
+async def settle_by_owner(session: AsyncSession, lead: BusinessLead, to: LeadState, reason: ReasonCode, *,
+                          detail: Mapping[str, Any] | None = None, values: Mapping[str, Any] | None = None) -> bool:
+    """The one move out of DISQUALIFIED, which :data:`ALLOWED` keeps terminal for all automatic work: the owner
+    looked up a business whose website question the checks left open (:data:`UNSETTLED_REASONS`, nothing else) and
+    answers it. ``to``: ACTIVE_NO_SITE (no website) or DISQUALIFIED (it has one). The same compare-and-set as
+    :func:`transition`, whose rules for ``lead``, ``values`` and the result apply."""
+    if to not in (LeadState.ACTIVE_NO_SITE, LeadState.DISQUALIFIED):
+        raise InvalidTransition(LeadState.DISQUALIFIED, to)
+    if lead.state != LeadState.DISQUALIFIED or lead.reason_code not in {r.value for r in UNSETTLED_REASONS}:
+        return False
+    return await _move(session, lead, lead.id, LeadState.DISQUALIFIED, to, reason, _checked_values(values), detail,
+                       from_reason=str(lead.reason_code))
+
+
+def _checked_values(values: Mapping[str, Any] | None) -> dict[str, Any]:
+    from .models import BusinessLead
+
+    extra = dict(values or {})
+    bad = sorted(set(extra) & _PROTECTED_COLUMNS)
+    unknown = sorted(set(extra) - set(BusinessLead.__table__.columns.keys()))
+    if bad or unknown:
+        raise ValueError(f"transition(values=...) cannot set {', '.join(bad + unknown)}")
+    return extra
+
+
+async def _move(session: AsyncSession, lead: BusinessLead, lead_id: Any, from_state: LeadState, to_state: LeadState,
+                reason_code: ReasonCode, extra: Mapping[str, Any], detail: Mapping[str, Any] | None, *,
+                from_reason: str | None = None) -> bool:
+    """The compare-and-set itself: the row must still be in ``from_state`` (with ``from_reason``, when given)."""
+    from sqlalchemy import update
+    from sqlalchemy.engine import CursorResult
+
+    from .models import BusinessLead, LeadTransition
 
     # ``seen`` is the row version this decision was based on. The new stamp is strictly after it, even
     # when the clock is coarse (about 15 ms on some Windows builds), so the version always changes and
@@ -204,6 +235,8 @@ async def transition(
         .values(**updates)
         .execution_options(synchronize_session=False)
     )
+    if from_reason is not None:
+        stmt = stmt.where(BusinessLead.reason_code == from_reason)
     result = cast("CursorResult[Any]", await session.execute(stmt))
     won = result.rowcount == 1
     if won:

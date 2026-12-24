@@ -61,6 +61,7 @@ BASE = "http://127.0.0.1:8000"
 ENDPOINTS = ("/api/overview", "/api/activity", "/api/attention", "/api/leads", "/api/messages", "/api/revenue")
 LEAD_KEYS = {"id", "slug", "name", "city", "region", "postcode", "phone", "email", "listed_website", "state",
              "reason_code", "website_status", "confidence_score", "commercial_score", "preview_url", "updated_at",
+             "absence_check",
              "campaign_id", "campaign_name", "profession", "profession_label"}
 MESSAGE_KEYS = {"id", "lead_id", "lead_name", "channel", "to_address", "subject", "body", "variant", "touch",
                 "status", "dry_run", "provider", "error", "scheduled_at", "sent_at", "created_at", "campaign_id",
@@ -776,7 +777,7 @@ async def test_leads_across_campaigns_filters_and_sorting(api: Running, world: W
     assert second == ["Example Electric 3", "Example Electric 4", "Example Electric 5"]
     _, recent = await names(sort="updated_at", limit=1)
     assert recent == ["Example Plumbing 1"]  # closed on day 1 + 2 h, the latest move
-    for bad in ({"state": "nope"}, {"sort": "random"}, {"limit": "0"}, {"limit": "501"}, {"offset": "-1"}):
+    for bad in ({"state": "nope"}, {"sort": "random"}, {"limit": "0"}, {"limit": "2001"}, {"offset": "-1"}):
         assert (await api.client.get("/api/leads", params=bad)).status_code == 422
 
 

@@ -170,6 +170,12 @@ case "$*" in
     [ -z "${STUB_EXPORT_FAIL:-}" ] || { echo "Refused: disk full" >&2; exit 1; }
     [ -n "${BACKUP_PASSPHRASE:-}" ] || { echo "no passphrase in the environment" >&2; exit 3; }
     printf 'WSEBK1-encrypted-bytes' ;;
+  *"wse.app.cli domain-book --url")
+    [ -z "${STUB_NO_BOOK:-}" ] || { echo "invalid choice: 'domain-book'" >&2; exit 2; }
+    echo "https://data.example.test/vertices.txt.gz" ;;
+  *"wse.app.cli domain-book --source -")
+    [ "$(cat)" = "stub-domain-list" ] || { echo "error: the domain list is incomplete" >&2; exit 1; }
+    echo '{"domains": 3}' ;;
 esac
 """
 FAKE_KEY = "feedface" * 8
@@ -180,7 +186,10 @@ export STUB_UID=0 SUDO_USER=stub
 exec env "$@"
 """
 STUBS = {"docker": DOCKER_STUB, "id": '#!/usr/bin/env bash\necho "$STUB_UID"\n',
-         "curl": "#!/usr/bin/env bash\n[ -z \"${STUB_HEALTHY:-}\" ] || { echo '{\"ok\":true}'; exit 0; }\nexit 7\n",
+         "curl": "#!/usr/bin/env bash\n"
+                 "case \"$*\" in '-fL https://data.example.test/vertices.txt.gz') "
+                 "[ -n \"${STUB_OFFLINE:-}\" ] || { printf stub-domain-list; exit 0; } ;; esac\n"
+                 "[ -z \"${STUB_HEALTHY:-}\" ] || { echo '{\"ok\":true}'; exit 0; }\nexit 7\n",
          "openssl": f"#!/usr/bin/env bash\necho {FAKE_KEY}\n", "sleep": "#!/usr/bin/env bash\nexit 0\n",
          "sudo": SUDO_STUB}
 OLD_ENGINE_ERROR = ("usage: cli.py [-h] {campaign,status,professions} ...\ncli.py: error: argument command: "
@@ -612,6 +621,21 @@ def test_helper_export_backup_writes_a_private_encrypted_copy(tmp_path: Path) ->
     again = run_helper(tmp_path, "export-backup", EXPORT_DIR=exports.as_posix())
     assert again.returncode == 0
     assert (tmp_path / "app" / "backup-passphrase").read_text(encoding="ascii").strip() == passphrase  # kept
+
+
+def test_helper_builds_the_domain_book_from_a_stream(tmp_path: Path) -> None:
+    result = run_helper(tmp_path, "domain-book")
+    assert result.returncode == 0, result.stderr
+    assert '{"domains": 3}' in result.stdout and "Done" in result.stdout
+    assert any(c.endswith("exec -T engine python -m wse.app.cli domain-book --source -")
+               for c in docker_calls(tmp_path))
+    assert not list((tmp_path / "app").rglob("*vertices*"))  # streamed, never stored
+
+    offline = run_helper(tmp_path, "domain-book", STUB_OFFLINE="1")
+    assert offline.returncode == 1 and "works as before" in offline.stderr and "Done" not in offline.stdout
+    old = run_helper(tmp_path, "domain-book", STUB_NO_BOOK="1")
+    assert old.returncode == 1 and "sudo sales-engine update" in old.stderr
+    assert run_helper(tmp_path, "domain-book", "extra").returncode == 2
 
 
 def test_helper_export_backup_failure_leaves_no_partial_file(tmp_path: Path) -> None:

@@ -12,6 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, Strict
 LeadSort = Literal["commercial_score", "confidence_score", "name", "updated_at"]
 PitchMode = Literal["dry_run", "live"]
 CallOutcomeName = Literal["reached", "no_answer", "interested", "not_interested", "do_not_contact"]
+#: How a "no website" verdict was reached: ``web_search`` (a completed search found none, every probe a definitive
+#: negative), ``free_checks_only`` (the free checks alone: a review priority, never proof of absence) or
+#: ``not_applicable`` (the lead is not a no-website lead).
+AbsenceCheck = Literal["web_search", "free_checks_only", "not_applicable"]
 
 
 class _In(BaseModel):
@@ -37,6 +41,7 @@ class LeadOut(BaseModel):
     #: Absolute URL of the latest QA-passed preview, or null.
     preview_url: str | None
     updated_at: datetime
+    absence_check: AbsenceCheck = "not_applicable"
 
 
 class LeadPage(BaseModel):
@@ -134,10 +139,7 @@ class SameBusinessOut(BaseModel):
 
 class LeadDetail(BaseModel):
     lead: LeadDetailLead
-    #: How the "no website" verdict was reached: ``web_search`` (a completed search found none, every probe a definitive
-    #: negative), ``free_checks_only`` (the free checks alone: a review priority, never proof of absence) or
-    #: ``not_applicable`` (the lead is not a no-website lead).
-    absence_check: Literal["web_search", "free_checks_only", "not_applicable"] = "not_applicable"
+    absence_check: AbsenceCheck = "not_applicable"
     transitions: list[TransitionOut]
     evidence: list[EvidenceOut]
     previews: list[PreviewOut]
@@ -151,12 +153,98 @@ class QueuedOut(BaseModel):
     queued: bool
 
 
+class WorkLeadOut(LeadOut):
+    """A lead of any campaign, as the work lists show it."""
+
+    campaign_id: str
+    campaign_name: str | None
+    profession: str
+    profession_label: str
+    #: The campaign is a practice run: nothing is sent.
+    dry_run: bool
+
+
+class MarksOut(BaseModel):
+    """The owner's own notes on a lead (``POST /api/leads/{id}/mark``); they change nothing else."""
+
+    seen_at: datetime | None = None
+    called_at: datetime | None = None
+
+
+class MarkIn(_In):
+    #: seen, called: a note with the time; none: takes both back; not_interested: never pitch this business again.
+    mark: Literal["seen", "called", "not_interested", "none"]
+
+
+class TodayItem(BaseModel):
+    rank: int
+    lead: WorkLeadOut
+    #: call: a phone number is known; write: only an e-mail address; none: no contact yet.
+    action: Literal["call", "write", "none"]
+    #: Plain sentences, facts only, the most important first.
+    why: list[str]
+    #: The newest letter or call script written for it (waiting, or from a practice run), or null.
+    message: MessageOut | None = None
+    marks: MarksOut = MarksOut()
+
+
+class TodayOut(BaseModel):
+    items: list[TodayItem]
+    #: All businesses that are ready and not contacted yet.
+    total: int
+    #: Businesses waiting in ``GET /api/leads/to-check``.
+    to_check: int
+
+
+class ToCheckItem(BaseModel):
+    lead: WorkLeadOut
+    campaign_name: str | None
+    #: What the checks could not settle.
+    why: str
+    #: A web search for the business, to open by hand (the engine never opens it).
+    search_url: str
+    #: Sites the engine saw but could not judge.
+    maybe: list[str]
+
+
+class ToCheckOut(BaseModel):
+    items: list[ToCheckItem]
+    total: int
+
+
+class SiteCheckIn(_In):
+    #: What you found when you looked the business up yourself.
+    result: Literal["no_website", "has_website"]
+    #: Their website (optional, for the record).
+    url: str | None = Field(default=None, max_length=2048)
+
+
+class SiteCheckOut(BaseModel):
+    ok: bool
+    state: str
+    #: False when the same answer was recorded already.
+    changed: bool
+    #: Its preview is being built.
+    queued: bool
+
+
 # ------------------------------------------------------------------------------------------------ campaigns
 class SourceOut(BaseModel):
     status: str
     found: int
     requests: int
     cost_usd: float
+
+
+class SettlingOut(BaseModel):
+    """A running campaign that went through all its businesses and only repeats checks that could not finish."""
+
+    #: Businesses still waiting for another try.
+    count: int
+    #: Businesses ready for their pitch now.
+    ready: int
+    #: When the next try is due.
+    next_at: datetime | None
 
 
 class CampaignOut(BaseModel):
@@ -183,6 +271,7 @@ class CampaignOut(BaseModel):
     sources: dict[str, SourceOut] | None
     messages: dict[str, int]
     cost_usd: float
+    settling: SettlingOut | None = None
 
 
 class CampaignDetail(CampaignOut):
@@ -287,6 +376,8 @@ class ConfigOut(BaseModel):
     providers: ProvidersOut
     live_ready: bool
     live_blockers: list[str]
+    #: What this engine serves beyond the first version, so that the dashboard never asks an older one for it.
+    features: list[str] = []
 
 
 class ErrorOut(BaseModel):

@@ -74,6 +74,7 @@ The installer adds the `sales-engine` command to the server. Run it from any fol
 | `sudo sales-engine status` | Is the engine running and healthy, and the dashboard address |
 | `sudo sales-engine logs` | Follow the engine's log (Ctrl+C stops following; the engine keeps running) |
 | `sudo sales-engine update` | Download the latest version, rebuild and restart; settings and data are kept (section 4) |
+| `sudo sales-engine domain-book` | Once, optional: read a free public list of web addresses (about 1 GB, not stored) and keep the part the website check can use. More businesses can then be settled without a paid search key; the engine keeps running meanwhile |
 | `sudo sales-engine restart` | Restart the engine and Caddy, for example after editing the `.env` file |
 | `sales-engine help` | The list above |
 

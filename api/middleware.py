@@ -25,7 +25,9 @@ ALLOWED_HEADERS = ("Authorization", "Content-Type")
 #: Request headers browsers may always send (CORS-safelisted); allowed in preflights without listing.
 SAFELISTED = frozenset({"accept", "accept-language", "content-language", "content-type"})
 EXPOSED_HEADERS = "Content-Disposition"
-PREFLIGHT_MAX_AGE = "600"
+#: How long a browser remembers a preflight: two hours, the most Chromium keeps. Regression: with ten minutes a
+#: dashboard on Cloudflare Pages asked again before almost every request.
+PREFLIGHT_MAX_AGE = "7200"
 
 
 def _allowed(scope: Scope, origin: str | None) -> bool:

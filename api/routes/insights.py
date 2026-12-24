@@ -18,19 +18,23 @@ from wse.app.pilot import pilot_report
 
 from ..auth import require_api
 from ..schemas import LeadOut, LeadSort, MessageOut
-from ..serialize import lead_out, message_out, preview_urls
+from ..serialize import absence_checks, lead_out, message_out, preview_urls
 from . import SessionDep, StateDep
 
 router = APIRouter(prefix="/api", dependencies=[Depends(require_api)], tags=["insights"])
 
 Limit = Annotated[int, Query(ge=1, le=queries.MAX_PAGE)]
+#: A dashboard that shows one long list loads it with one request instead of four.
+LeadLimit = Annotated[int, Query(ge=1, le=4 * queries.MAX_PAGE)]
 Offset = Annotated[int, Query(ge=0)]
 ActivityKind = Literal["campaign_started", "campaign_completed", "campaign_failed", "lead_qualified", "preview_built",
                        "email_sent", "email_sent_dry_run", "reply", "payment", "opt_out", "call_outcome", "autopilot",
                        # Stripe billing after the sale (wse.app.outreach.billing).
                        "renewal", "renewal_failed", "subscription_ended", "refund", "chargeback"]
-AttentionKind = Literal["reply", "new_customer", "duplicate_charge", "approval",
-                         "call", "delivery_unknown", "campaign_failed", "setup"]
+#: Every kind ``wse.app.insights.attention`` makes (tests/app/test_efficiency.py compares them). Regression:
+#: "preview_viewed" was missing, so the whole list answered 500 once a business had opened its preview twice.
+AttentionKind = Literal["reply", "new_customer", "duplicate_charge", "approval", "call", "preview_viewed",
+                        "delivery_unknown", "campaign_failed", "setup"]
 AttentionAction = Literal["open_lead", "open_campaign", "approve", "open_calls", "resolve_message", "open_setup",
                           "mark_delivered"]
 
@@ -281,7 +285,7 @@ async def attention(state: StateDep, session: SessionDep) -> dict[str, Any]:
 
 
 @router.get("/leads", response_model=InsightLeadPage)
-async def leads(state: StateDep, session: SessionDep, limit: Limit = 50, offset: Offset = 0,
+async def leads(state: StateDep, session: SessionDep, limit: LeadLimit = 50, offset: Offset = 0,
                 sort: LeadSort = "commercial_score",
                 lead_state: Annotated[str | None, Query(alias="state", max_length=500)] = None,
                 q: Annotated[str | None, Query(max_length=200)] = None,
@@ -294,11 +298,13 @@ async def leads(state: StateDep, session: SessionDep, limit: Limit = 50, offset:
         raise _bad_request(exc) from None
     total, rows = await queries.leads_page(session, states=states, q=q, profession=profession,
                                            campaign_id=campaign_id or None, limit=limit, offset=offset, sort=sort)
-    urls = await preview_urls(session, [lead for lead, _, _ in rows], state.settings)
+    found = [lead for lead, _, _ in rows]
+    urls = await preview_urls(session, found, state.settings)
+    absence = await absence_checks(session, found)
     items = []
     for lead, campaign_name, campaign_profession in rows:
         key, label = queries.profession_info(campaign_profession)
-        items.append({**lead_out(lead, urls.get(lead.id)), "campaign_id": lead.campaign_id,
+        items.append({**lead_out(lead, urls.get(lead.id), absence[lead.id]), "campaign_id": lead.campaign_id,
                       "campaign_name": campaign_name, "profession": key, "profession_label": label})
     return {"total": total, "items": items}
 

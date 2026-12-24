@@ -10,6 +10,7 @@
 #   sudo sales-engine restart         restart both containers (also applies changes made to .env)
 #   sudo sales-engine restore         list the database backups; restore <name> puts one back
 #   sudo sales-engine export-backup   an encrypted copy of the database to download to another computer
+#   sudo sales-engine domain-book     once: build the list that lets the free website checks settle more businesses
 #
 # Without sudo it asks for it itself. install.sh also links it as /usr/bin/sales-engine, where sudo finds it on
 # every distribution. Optional: APP_DIR (default /opt/sales-engine). It never prints the access key (API_TOKEN).
@@ -42,6 +43,8 @@ Usage: sudo sales-engine <command>
   backup-passphrase
                    Show the passphrase that decrypts exported backups. Save it in your password manager: without
                    it an export cannot be opened.
+  domain-book      Build the local list of website names that lets the free checks settle more businesses. Once is
+                   enough. It reads about 1 GB from Common Crawl (public and free) and keeps only a small part of it.
   help             Show this help.
 EOF
 }
@@ -256,6 +259,20 @@ cmd_export_backup() {
   say "  python -m wse.app.backup_crypto decrypt latest.wsebk restored.sqlite3   (passphrase in BACKUP_PASSPHRASE)"
 }
 
+cmd_domain_book() {
+  need_admin domain-book
+  engine_running || die "the engine is not running. Start it with: sudo sales-engine restart"
+  local url
+  url="$(compose exec -T engine python -m wse.app.cli domain-book --url)" ||
+    die "this engine version has no domain book yet. Update it with: sudo sales-engine update"
+  say "Reading Common Crawl's public domain list (about 1 GB, not stored) and keeping what the trades need."
+  say "The engine keeps running. If this breaks off, nothing changes: just start it again."
+  # No --retry: a second try would be appended to the first in the pipe.
+  curl -fL "$url" | compose exec -T engine python -m wse.app.cli domain-book --source - ||
+    die "the list was not built (see above). The engine works as before; try again later"
+  say "Done. The next campaign uses it."
+}
+
 main() {
   ARGS=("$@")  # for the re-run through sudo
   local command="${1:-help}"
@@ -269,6 +286,7 @@ main() {
     restore) [ "$#" -le 1 ] || { usage >&2; exit 2; }; cmd_restore "$@" ;;
     export-backup) [ "$#" -eq 0 ] || { usage >&2; exit 2; }; cmd_export_backup ;;
     backup-passphrase) [ "$#" -eq 0 ] || { usage >&2; exit 2; }; cmd_backup_passphrase ;;
+    domain-book) [ "$#" -eq 0 ] || { usage >&2; exit 2; }; cmd_domain_book ;;
     help | -h | --help) usage ;;
     *) say "sales-engine: unknown command '$command'" >&2; echo >&2; usage >&2; exit 2 ;;
   esac
