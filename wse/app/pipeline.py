@@ -310,7 +310,7 @@ def validate_limits(raw: Mapping[str, Any] | None) -> dict[str, Any]:
                 raise ValueError(f"limit sources must list some of {', '.join(sorted(SOURCE_NAMES))}")
             value = sorted(set(names))
         elif key == "import_file":
-            import_path(value)  # a plain .json name inside the data folder's imports/, or ValueError
+            import_path(str(value))  # a plain .json name inside the data folder's imports/, or ValueError
         elif isinstance(value, (int, float)) and not isinstance(value, bool):
             if value != value or (low is not None and value < low) or (high is not None and value > high):
                 raise ValueError(f"limit {key} must be between {low} and {high}, got {value!r}")

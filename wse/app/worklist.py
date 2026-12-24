@@ -253,7 +253,8 @@ async def today(session: AsyncSession, *, limit: int = 20, now: datetime | None 
         if row.business_id is None or row.business_id not in seen:
             ids.append(row.id)
             seen.add(row.business_id or row.id)
-    total, items = len(ids), []
+    total = len(ids)
+    items: list[Item] = []
     for start in range(0, len(ids), limit):
         block = ids[start:start + limit]
         loaded = await _load(session, block)

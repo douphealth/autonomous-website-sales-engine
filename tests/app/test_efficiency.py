@@ -32,6 +32,7 @@ from wse.app.models import (
     AppEvent,
     AutopilotRun,
     BusinessLead,
+    Campaign,
     CampaignStatus,
     Channel,
     OutreachMessage,
@@ -154,7 +155,8 @@ class _DroppingWeb(LocalWeb):
 
 
 class _DroppingBackend(httpcore.AnyIOBackend):
-    async def connect_tcp(self, host: str, port: int, **kw: Any) -> httpcore.AsyncNetworkStream:
+    async def connect_tcp(  # type: ignore[override]  # passes every other argument on
+            self, host: str, port: int, **kw: Any) -> httpcore.AsyncNetworkStream:
         if port == HANGING_PORT:
             raise httpcore.ConnectTimeout("timed out")
         return await super().connect_tcp(host, port, **kw)
@@ -317,7 +319,7 @@ async def test_an_outage_or_unfinished_work_still_holds_the_next_campaign(
         await session.execute(sa.update(BusinessLead).where(BusinessLead.state == LeadState.VERIFYING)
                               .values(state=LeadState.DISCOVERED, next_attempt_at=None))
         await session.commit()
-        campaign = await session.get(pipeline.Campaign, many)
+        campaign = await session.get(Campaign, many)
         assert campaign is not None and await pipeline.settling(session, campaign, settings) is None
         assert await autopilot.holding_ids(session, settings) == [many]
 
@@ -593,6 +595,7 @@ async def test_the_book_finds_a_website_the_guesses_miss(
 def test_the_next_trade_in_an_area_reads_the_kept_rows(tmp_path: Path) -> None:
     pytest.importorskip("pyarrow")
     from tests.app import test_phase2_overture as overture_tests
+    from tests.app.test_phase2_support import BBOX
     from wse.app.discovery import area_cache, overture
     from wse.app.taxonomy import sources_for
 
@@ -605,8 +608,8 @@ def test_the_next_trade_in_an_area_reads_the_kept_rows(tmp_path: Path) -> None:
 
     def scan(trade: str, release: str = "r1") -> tuple[list[str], str]:
         cache = area_cache.AreaCache(tmp_path / "areas", source, overture.COLUMNS, overture._candidate_indices)
-        found = overture.scan_places(overture_tests.BBOX, release, sources_for(trade), cache)
-        direct = overture.scan_places(overture_tests.BBOX, release, sources_for(trade),
+        found = overture.scan_places(BBOX, release, sources_for(trade), cache)
+        direct = overture.scan_places(BBOX, release, sources_for(trade),
                                       overture_tests.table_reader(rows))
         assert found.rows == direct.rows  # the same businesses, kept or not
         return [str(r["id"]) for r in found.rows], cache.state
