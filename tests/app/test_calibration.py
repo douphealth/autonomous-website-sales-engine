@@ -8,7 +8,7 @@ from pathlib import Path
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from wse.app import calibration
+from wse.app import calibration, selftest
 from wse.app.calibration import Candidate
 from wse.app.cli import run_cli
 from wse.app.models import BusinessLead, SystemState, VerificationEvidence, WebsiteStatus
@@ -124,8 +124,10 @@ async def test_cli_exports_from_the_database_and_scores(session: AsyncSession, s
     searched = await seed_lead(session)
     free = await seed_lead(session)
     control = await seed_lead(session)
+    own_test = await seed_lead(session)  # the Self-test page's made-up business: nobody can check it against the world
+    await session.execute(update(BusinessLead).where(BusinessLead.id == own_test.id).values(source=selftest.SOURCE))
     for lead, status in ((searched, WebsiteStatus.NO_SITE), (free, WebsiteStatus.NO_SITE),
-                         (control, WebsiteStatus.VERIFIED_SITE)):
+                         (control, WebsiteStatus.VERIFIED_SITE), (own_test, WebsiteStatus.NO_SITE)):
         await session.execute(update(BusinessLead).where(BusinessLead.id == lead.id).values(website_status=status))
     session.add(VerificationEvidence(lead_id=searched.id, kind="search_query", source="serper", outcome="ok"))
     await session.commit()

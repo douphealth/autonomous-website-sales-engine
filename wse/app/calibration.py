@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import BusinessLead, VerificationEvidence, WebsiteStatus
 from .outreach.guards import has_independent_absence_check
+from .selftest import real_leads
 
 #: Strata, and the share of the sample each gets before rounding (controls keep at least CONTROL_SHARE).
 STRATA = ("no_site_search", "no_site_free", "listing_problem", "unresolved", "known_site")
@@ -110,7 +111,7 @@ def draw(candidates: Sequence[Candidate], n: int, seed: int) -> list[tuple[str, 
 
 
 async def candidates(session: AsyncSession, campaign_ids: Iterable[str] | None = None) -> list[Candidate]:
-    query = select(BusinessLead).where(BusinessLead.website_status != WebsiteStatus.UNKNOWN)
+    query = select(BusinessLead).where(BusinessLead.website_status != WebsiteStatus.UNKNOWN, real_leads())
     ids = list(campaign_ids or [])
     if ids:
         query = query.where(BusinessLead.campaign_id.in_(ids))
