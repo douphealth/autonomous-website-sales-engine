@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests.app.test_phase5_support import dry_settings
-from wse.app import backups, release_gates
+from wse.app import backups, release_gates, selftest
 from wse.app.models import ConversionEvent, ConversionKind, SystemState, utcnow
 from wse.app.outreach.pitch import current_live_blockers
 from wse.app.settings import Settings
@@ -79,8 +79,14 @@ async def test_stripe_needs_a_signed_test_payment_once_configured(session: Async
     await _evidence(session)
     live = _live(settings, stripe_secret_key="sk_test_fixture0000000000")
     blockers = await release_gates.evidence_blockers(session, live, txt=AUTHENTICATED)
-    assert blockers == ["no signed Stripe test payment has been processed: run the Self-test page with Stripe "
-                        "test keys before taking real payments"]
+    missing = ["no signed Stripe test payment has been processed: with Stripe test keys, pay the Self-test business's "
+               "claim page with a test card before taking real payments (the simulated payment does not count)"]
+    assert blockers == missing
+    # The Self-test page's "simulate payment" never touches Stripe: it cleared this gate without any proof.
+    session.add(ConversionEvent(kind=ConversionKind.PAYMENT, source=selftest.SOURCE, external_id="evt_selftest_1",
+                                payload={"livemode": False, "currency": "usd", "amount_total": 100}))
+    await session.commit()
+    assert await release_gates.evidence_blockers(session, live, txt=AUTHENTICATED) == missing
     session.add(ConversionEvent(kind=ConversionKind.PAYMENT, source="stripe", external_id="evt_test",
                                 payload={"livemode": False, "currency": "usd", "amount_total": 100}))
     await session.commit()

@@ -6,8 +6,9 @@
 * **lead accuracy** — the latest ``audit-score`` (a human-labelled, blinded sample with known-site controls) passed
   its threshold within :data:`CALIBRATION_MAX_AGE`; a model or the engine itself can never supply that evidence;
 * **backups** — with SQLite, a daily backup finished within :data:`BACKUP_MAX_AGE`;
-* **payments** — when Stripe is configured, at least one signed Stripe *test-mode* payment was processed (the
-  Self-test page does this with test keys), proving the webhook secret and checkout binding work end to end;
+* **payments** — when Stripe is configured, at least one signed Stripe *test-mode* payment was processed (a checkout
+  paid with test keys), proving the webhook secret and checkout binding work end to end. The Self-test page's simulated
+  payment never reaches Stripe or the webhook, so it is no such proof;
 * **sender authentication** — the sending domain (``OPERATOR_REPLY_EMAIL``) publishes SPF and DMARC records.
 
 Each blocker is a plain, secret-free sentence naming the owner action. Nothing here sends, charges or spends.
@@ -96,10 +97,11 @@ async def stripe_blocker(session: AsyncSession, settings: Settings) -> str | Non
         return None  # no online checkout: the claim page says so, and payment is arranged by hand
     tested = await session.scalar(select(ConversionEvent.id).where(
         ConversionEvent.kind == ConversionKind.PAYMENT,
+        ConversionEvent.source == "stripe",  # selftest.simulate_payment records its own source
         ConversionEvent.payload["livemode"].as_boolean().is_(False)).limit(1))
     if tested is None:
-        return ("no signed Stripe test payment has been processed: run the Self-test page with Stripe test keys "
-                "before taking real payments")
+        return ("no signed Stripe test payment has been processed: with Stripe test keys, pay the Self-test business's "
+                "claim page with a test card before taking real payments (the simulated payment does not count)")
     return None
 
 
